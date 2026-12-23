@@ -140,6 +140,29 @@ class _ApiKeyPayload(BaseModel):
         return v
 
 
+class _T212CredentialPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    api_key: str = Field(min_length=1, max_length=1024)
+    api_secret: str | None = Field(default=None, max_length=1024)
+
+    @field_validator("api_key")
+    @classmethod
+    def _strip_key(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("api_key must not be empty")
+        return v
+
+    @field_validator("api_secret")
+    @classmethod
+    def _strip_secret(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        return v or None
+
+
 class _DiscordPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -182,8 +205,8 @@ class _TelegramPayload(BaseModel):
 
 # Typed credential payloads per provider — no arbitrary dicts are stored.
 CREDENTIAL_PAYLOAD_MODELS: dict[str, type[BaseModel]] = {
-    "t212_demo": _ApiKeyPayload,
-    "t212_live": _ApiKeyPayload,
+    "t212_demo": _T212CredentialPayload,
+    "t212_live": _T212CredentialPayload,
     "openrouter": _ApiKeyPayload,
     "discord": _DiscordPayload,
     "telegram": _TelegramPayload,

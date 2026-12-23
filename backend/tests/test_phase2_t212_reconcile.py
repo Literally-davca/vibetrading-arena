@@ -20,6 +20,13 @@ from app.t212_guard.reconciler import check_live_position_discrepancies, reconci
 
 def test_t212_client_basic_auth_id_and_secret():
     import base64
+    from app.api.routes import CredentialUpsertRequest
+
+    req = CredentialUpsertRequest(
+        provider="t212_demo",
+        payload={"api_key": "my_key_id", "api_secret": "my_secret_val"},
+    )
+    assert req.payload == {"api_key": "my_key_id", "api_secret": "my_secret_val"}
 
     client = Trading212Client(api_key="my_key_id", api_secret="my_secret_val", env="demo")
     expected = "Basic " + base64.b64encode(b"my_key_id:my_secret_val").decode("ascii")

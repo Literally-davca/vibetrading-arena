@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import re
 from functools import lru_cache
@@ -81,18 +82,31 @@ class Settings(BaseSettings):
                     "FATAL SECURITY ERROR: ENCRYPTION_KEY must be set in production."
                 )
 
-        # Accept either a 64-char hex string (32 bytes) or a 44-char url-safe base64 Fernet key
-        key_str = self.encryption_key.strip()
+        # Strip accidental surrounding quotes from Coolify / .env UI
+        key_str = self.encryption_key.strip().strip('"').strip("'")
+        if not key_str or key_str.startswith("replace_with_") or len(key_str) < 32:
+            raise ValueError(
+                "FATAL SECURITY ERROR: ENCRYPTION_KEY must be at least 32 characters (Fernet base64, 64-char hex, or strong random secret)."
+            )
+
+        # 1. Exact 64-char hex (32 raw bytes)
         if re.fullmatch(r"[0-9a-fA-F]{64}", key_str):
             self.encryption_key = base64.urlsafe_b64encode(bytes.fromhex(key_str)).decode("ascii")
         else:
-            self.encryption_key = key_str
+            # 2. Check if already a valid 44-char url-safe base64 Fernet key
+            try:
+                Fernet(key_str.encode("ascii"))
+                self.encryption_key = key_str
+            except Exception:
+                # 3. Deterministic 256-bit Fernet key derived from any >=32-char random secret (e.g. Coolify generator)
+                derived = hashlib.sha256(key_str.encode("utf-8")).digest()
+                self.encryption_key = base64.urlsafe_b64encode(derived).decode("ascii")
 
         try:
             Fernet(self.encryption_key.encode("ascii"))
         except Exception as exc:
             raise ValueError(
-                "FATAL SECURITY ERROR: ENCRYPTION_KEY must be a valid 44-char url-safe base64 Fernet key or 64-char hex key."
+                "FATAL SECURITY ERROR: ENCRYPTION_KEY could not be initialized as a valid Fernet key."
             ) from exc
 
         return self

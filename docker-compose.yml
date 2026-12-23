@@ -50,6 +50,8 @@ services:
     volumes:
       - agy_profiles:/data/agy
       - db_backups:/data/backups
+    expose:
+      - "8000"
     healthcheck:
       test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)\""]
       interval: 30s
@@ -64,8 +66,8 @@ services:
     restart: unless-stopped
     depends_on:
       - backend
-    ports:
-      - "${APP_PORT:-8080}:80"
+    expose:
+      - "80"
 
   db-backup:
     image: postgres:16-alpine

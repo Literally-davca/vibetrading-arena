@@ -142,8 +142,9 @@ async def test_model_call_events_and_logs_cover_attempt_grounding_and_finish(
     names = [event["event"] for event in events]
     assert names == [
         "MODEL_PIPELINE_STARTED",
-        "PROVIDER_CHECK",
-        "PROVIDER_CHECK",
+        "PROVIDER_CHECK",  # agy
+        "PROVIDER_CHECK",  # anthropic
+        "PROVIDER_CHECK",  # openrouter
         "PROVIDER_SELECTED",
         "MODEL_CALL_STARTED",
         "MODEL_CALL_FINISHED",

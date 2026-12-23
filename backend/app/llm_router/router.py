@@ -53,6 +53,11 @@ Další kontrolu plánuj jen jako objekt v wakeups_to_schedule, například:
 focus je volitelné hlavní zaměření příští kontroly. Příští běh se na něj zaměří primárně, ale stále musí zkontrolovat celé portfolio a rizika; focus tedy není jediný úkol. Neplánuj kontrolu do minulosti."""
 
 
+DEVIL_JSON_CONTRACT = """VÝSTUPNÍ JSON ĎÁBLOVA ADVOKÁTA — PŘESNÝ TVAR (žádné další klíče, žádný markdown):
+{"approve_trade":true,"critical_flaws":["..."],"verdict_summary":"..."}
+Nejsi portfolio manažer a nevracíš obchodní rozhodnutí. Nikdy nevracej action, t212_ticker, yf_ticker, amount_czk, entry_price, bull_case ani bear_case. approve_trade je povinný boolean na nejvyšší úrovni: true jen když navržený BUY po kritickém posouzení obstojí, jinak false a konkrétní důvody uveď v critical_flaws."""
+
+
 class WakeupScheduleRequest(BaseModel):
     """One future agent check proposed by the model.
 
@@ -168,6 +173,44 @@ class DevilAdvocateSchema(BaseModel):
     critical_flaws: list[str] = Field(default_factory=list)
     verdict_summary: str = ""
 
+    @field_validator("approve_trade", mode="before")
+    @classmethod
+    def _coerce_approve(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            lowered = v.strip().lower()
+            if lowered in {"true", "yes", "approve", "approved", "schvaluji", "ano"}:
+                return True
+            if lowered in {"false", "no", "reject", "rejected", "neschvaluji", "ne"}:
+                return False
+        if isinstance(v, int) and v in (0, 1):
+            return bool(v)
+        return v
+
+    @field_validator("critical_flaws", mode="before")
+    @classmethod
+    def _coerce_flaws(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return [v] if v.strip() else []
+        if isinstance(v, list):
+            coerced = []
+            for item in v:
+                if isinstance(item, dict):
+                    text = next(
+                        (str(item[k]) for k in ("flaw", "risk", "issue", "text", "description")
+                         if item.get(k)),
+                        "",
+                    )
+                    coerced.append(text or json.dumps(item, ensure_ascii=False))
+                elif item is not None:
+                    coerced.append(str(item))
+            return [item for item in coerced if item.strip()]
+        return v
+
+    @field_validator("verdict_summary", mode="before")
+    @classmethod
+    def _coerce_summary(cls, v: Any) -> Any:
+        return "" if v is None else str(v)
+
 
 @dataclass
 class RouterRunResult:
@@ -230,6 +273,78 @@ def _extract_json_object(raw: str) -> str:
     if start > 0 and end > start:
         return cleaned[start:end + 1]
     return cleaned
+
+
+def _normalize_devil_payload(parsed: Any) -> Any:
+    """Tolerate review shapes free models emit, without inventing approval.
+
+    A returned AgentDecision (action/tickers/bull_case/bear_case) is *not*
+    a review: it has no approve_trade and must stay invalid so the caller
+    retries instead of defensively rejecting a trade nobody reviewed.
+    That echo was guaranteed for agy while every call was forced through
+    AgentDecisionSchema's --json-schema (see _invoke).
+    """
+    if not isinstance(parsed, dict):
+        return parsed
+    # agy envelope, same unwrap as decisions
+    if "conversation_id" in parsed and (
+        "structured_output" in parsed or "response" in parsed or "usage" in parsed
+    ):
+        structured = parsed.get("structured_output")
+        if isinstance(structured, dict) and structured:
+            parsed = structured
+        elif isinstance(parsed.get("response"), dict):
+            parsed = parsed["response"]
+        elif isinstance(parsed.get("response"), str):
+            try:
+                inner = json.loads(_extract_json_object(parsed["response"]))
+            except (json.JSONDecodeError, ValueError):
+                inner = None
+            if isinstance(inner, dict):
+                parsed = inner
+    for nested_key in ("devil_advocate", "bear_review", "review", "verdict"):
+        nested = parsed.get(nested_key)
+        if isinstance(nested, dict) and any(
+            k in nested for k in ("approve_trade", "approve", "approved")
+        ):
+            parsed = nested
+            break
+    normalized = dict(parsed)
+    if "approve_trade" not in normalized:
+        for alias in ("approve", "approved", "approveTrade", "trade_approved"):
+            if alias in normalized:
+                normalized["approve_trade"] = normalized[alias]
+                break
+    if "approve_trade" not in normalized:
+        for alias in ("verdict", "decision", "recommendation"):
+            value = normalized.get(alias)
+            if isinstance(value, str) and value.strip().lower() in {
+                "approve", "approved", "reject", "rejected",
+            }:
+                normalized["approve_trade"] = value.strip().lower().startswith("approve")
+                break
+    if not normalized.get("critical_flaws"):
+        for alias in ("flaws", "risks", "concerns", "critical_issues", "issues"):
+            if normalized.get(alias):
+                normalized["critical_flaws"] = normalized[alias]
+                break
+    if not normalized.get("verdict_summary"):
+        for alias in ("summary", "verdict", "rationale", "reason", "explanation"):
+            value = normalized.get(alias)
+            if isinstance(value, str) and value.strip():
+                normalized["verdict_summary"] = value
+                break
+    return {
+        key: normalized[key]
+        for key in ("approve_trade", "critical_flaws", "verdict_summary")
+        if key in normalized
+    }
+
+
+def parse_devil_advocate(raw: str) -> DevilAdvocateSchema:
+    """Parse a Bear review; raises ValueError/ValidationError if unusable."""
+    parsed = json.loads(_extract_json_object(raw))
+    return DevilAdvocateSchema.model_validate(_normalize_devil_payload(parsed))
 
 
 def validate_grounding(
@@ -797,7 +912,12 @@ class LLMRouter:
         )
         whitelist_by_yf = {w.yf_ticker: w.t212_ticker for w in wl_res.scalars().all()}
 
-        async def _invoke(sys_p: str, usr_p: str, call_kind: str) -> tuple[bool, str, str]:
+        async def _invoke(
+            sys_p: str,
+            usr_p: str,
+            call_kind: str,
+            json_schema: dict[str, Any] | None = None,
+        ) -> tuple[bool, str, str]:
             """One real provider call = one QuotaUsageLog row, logged immediately.
 
             Attempt, grounding retry and Devil's Advocate each burn quota, as
@@ -836,7 +956,11 @@ class LLMRouter:
                         user_id=season.user_id,
                         prompt=f"{sys_p}\n\n{usr_p}",
                         mcp_token=mcp_token,
-                        json_schema=AgentDecisionSchema.model_json_schema(),
+                        # Schema must match the call: forcing the decision
+                        # schema on the Devil's Advocate made agy return a
+                        # BUY decision instead of a review (no approve_trade),
+                        # so every BUY was defensively rejected.
+                        json_schema=json_schema or AgentDecisionSchema.model_json_schema(),
                     )
                 elif provider == "anthropic":
                     assert anthropic_key is not None
@@ -1035,24 +1159,60 @@ class LLMRouter:
                 f"Navržený obchod:\n{decision.model_dump_json(indent=2)}\n\n"
                 f"Kontext a data:\n{context_prompt}"
             )
-            da_ok, da_out, da_model = await _invoke(devil_advocate_prompt, da_user, "devil_advocate")
+            da_system = f"{devil_advocate_prompt}\n\n{DEVIL_JSON_CONTRACT}"
+            da_schema = DevilAdvocateSchema.model_json_schema()
+            da_ok, da_out, da_model = await _invoke(
+                da_system, da_user, "devil_advocate", json_schema=da_schema
+            )
             raw_outputs.append(da_out)
             if da_ok:
                 try:
-                    cleaned_da = da_out.strip()
-                    if cleaned_da.startswith("```"):
-                        cleaned_da = cleaned_da.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-                    devil_result = DevilAdvocateSchema.model_validate(json.loads(cleaned_da))
+                    devil_result = parse_devil_advocate(da_out)
                 except Exception as exc:
-                    devil_result = DevilAdvocateSchema(
-                        approve_trade=False,
-                        critical_flaws=[f"Devil's Advocate returned invalid JSON: {exc}"],
-                        verdict_summary="Rejected defensively due to unparseable Bear review.",
+                    # One retry with the parse error, mirroring the Grounding
+                    # Gate: a model echoing the decision back has not
+                    # reviewed anything, and rejecting on that alone blocked
+                    # every BUY. Only a second unparseable review rejects.
+                    record(
+                        "DEVIL_ADVOCATE_PARSE_FAILED",
+                        "warning",
+                        provider=provider,
+                        attempt=1,
+                        detail=str(exc),
                     )
+                    retry_user = (
+                        f"{da_user}\n\n[BEAR REVIEW ERROR — OPRAV SVŮJ JSON VÝSTUP]\n"
+                        f"Předchozí výstup nebyl platný Bear review: {exc}\n"
+                        "Nevracej obchodní rozhodnutí (action/tickery/bull_case/bear_case). "
+                        "Vrať pouze review dle následujícího tvaru.\n" + DEVIL_JSON_CONTRACT
+                    )
+                    da_ok2, da_out2, da_model2 = await _invoke(
+                        da_system, retry_user, "devil_advocate_retry", json_schema=da_schema
+                    )
+                    raw_outputs.append(da_out2)
+                    if da_ok2:
+                        try:
+                            devil_result = parse_devil_advocate(da_out2)
+                        except Exception as exc2:
+                            devil_result = DevilAdvocateSchema(
+                                approve_trade=False,
+                                critical_flaws=[
+                                    f"Devil's Advocate returned invalid JSON after retry: {exc2}"
+                                ],
+                                verdict_summary="Rejected defensively due to unparseable Bear review.",
+                            )
+                    else:
+                        devil_result = DevilAdvocateSchema(
+                            approve_trade=False,
+                            critical_flaws=[
+                                f"Devil's Advocate retry call failed: {da_out2 or da_model2}"
+                            ],
+                            verdict_summary="Rejected defensively.",
+                        )
             else:
                 devil_result = DevilAdvocateSchema(
                     approve_trade=False,
-                    critical_flaws=[f"Devil's Advocate call failed: {da_model}"],
+                    critical_flaws=[f"Devil's Advocate call failed: {da_out or da_model}"],
                     verdict_summary="Rejected defensively.",
                 )
 

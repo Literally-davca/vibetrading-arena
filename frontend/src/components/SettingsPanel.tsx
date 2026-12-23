@@ -35,6 +35,19 @@ export function SettingsPanel({
   const [newBudget, setNewBudget] = useState("1000");
   const [newMode, setNewMode] = useState("VIRTUAL_OVERRIDE");
   const [newAutopilot, setNewAutopilot] = useState(true);
+  const [newLossBudget, setNewLossBudget] = useState("200");
+  const [newRiskAppetite, setNewRiskAppetite] = useState("auto");
+
+  // Risk settings of the active season (loss budget + risk appetite)
+  const [riskLossBudget, setRiskLossBudget] = useState("");
+  const [riskAppetite, setRiskAppetite] = useState("auto");
+
+  useEffect(() => {
+    if (activeSeason) {
+      setRiskLossBudget(activeSeason.loss_budget_czk ?? "");
+      setRiskAppetite(activeSeason.risk_appetite_setting ?? "auto");
+    }
+  }, [activeSeason?.season_id, activeSeason?.loss_budget_czk, activeSeason?.risk_appetite_setting]);
 
   // Whitelist & T212 catalog
   const [whitelist, setWhitelist] = useState<any[]>([]);
@@ -128,10 +141,33 @@ export function SettingsPanel({
           initial_budget_czk: newBudget,
           mode: newMode,
           autopilot_enabled: newAutopilot,
+          loss_budget_czk: newLossBudget === "" ? null : newLossBudget,
+          risk_appetite: newRiskAppetite,
         }),
       });
       await onSeasonCreated(created);
       setStatusMsg(`Sezóna "${created.season_name}" (${created.duration_days} dní) vytvořena.`);
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveRiskSettings(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeSeason) return;
+    setBusy(true);
+    try {
+      await apiFetch(`/api/seasons/${activeSeason.season_id}/risk-settings`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          loss_budget_czk: riskLossBudget === "" ? null : riskLossBudget,
+          risk_appetite: riskAppetite,
+        }),
+      });
+      await onRefreshCore();
+      setStatusMsg("Riziko sezóny uloženo (rozpočet na ztrátu + rizikovost).");
     } catch (err: any) {
       setStatusMsg(err.message);
     } finally {
@@ -320,6 +356,34 @@ export function SettingsPanel({
                 ]}
               />
             </label>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block">
+                <span className="text-slate-400">Rozpočet na ztrátu za období (CZK)</span>
+                <input
+                  type="number"
+                  min={0}
+                  value={newLossBudget}
+                  onChange={(e) => setNewLossBudget(e.target.value)}
+                  className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
+                />
+                <span className="text-slate-500">Kolik si můžeš dovolit prodělat. Prázdné = 20 % rozpočtu.</span>
+              </label>
+              <label className="block">
+                <span className="text-slate-400">Rizikovost (automatická / override)</span>
+                <CustomSelect
+                  ariaLabel="Rizikovost nové sezóny"
+                  className="mt-1 w-full"
+                  value={newRiskAppetite}
+                  onChange={setNewRiskAppetite}
+                  options={[
+                    { value: "auto", label: "Automatická (podle rozpočtu na ztrátu)" },
+                    { value: "conservative", label: "Konzervativní (override)" },
+                    { value: "balanced", label: "Vyvážená (override)" },
+                    { value: "aggressive", label: "Agresivní (override)" },
+                  ]}
+                />
+              </label>
+            </div>
             <label className="flex items-center gap-2 pt-1">
               <input
                 type="checkbox"
@@ -457,6 +521,76 @@ export function SettingsPanel({
           </button>
         </form>
       </div>
+
+      {/* 2b. Risk settings of the active season */}
+      {activeSeason && (
+        <form onSubmit={handleSaveRiskSettings} className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+          <h2 className="text-sm font-semibold">
+            Riziko sezóny — rozpočet na ztrátu a rizikovost ({activeSeason.season_name})
+          </h2>
+          <p className="text-xs text-slate-400">
+            Rozpočet na ztrátu je maximální povolená ztráta za celé období; ideál
+            na konci je mít stejně nebo více než na začátku a hodnota nesmí
+            klesnout pod tvrdý floor (počáteční kapitál minus rozpočet).
+            Dokud z něj zbývá, agent smí riskovat a nákupy se povolují; po vyčerpání
+            (aktuální ztráta + otevřené riziko do stop-lossů) se nové nákupy blokují.
+            Cíl je vždy co největší výdělek; rizikovost se nastavuje automaticky
+            podle rozpočtu na ztrátu a určuje rozdělení peněz (velikost pozic) a
+            úroveň Ďáblova advokáta. Velký nevyčerpaný rozpočet = větší pozice a
+            měkčí Ďábel, jak se rozpočet čerpá, pozice se zmenšují a Ďábel
+            zpřísňuje. Ruční volba je jen volitelný override. Žádná povinná
+            expozice ani deadline — v špatném období může agent dál držet
+            hotovost, když to zdůvodní.
+          </p>
+          <div className="text-xs text-slate-300">
+            Zbývá riskovat:{" "}
+            <span className={Number(activeSeason.loss_budget_remaining_czk) > 0 ? "text-emerald-300" : "text-rose-300"}>
+              {activeSeason.loss_budget_remaining_czk} Kč
+            </span>{" "}
+            z {activeSeason.loss_budget_czk} Kč (ztráta {activeSeason.loss_budget_current_loss_czk} Kč
+            + otevřené riziko {activeSeason.loss_budget_open_risk_czk} Kč)
+            <br />
+            Tvrdý floor: {activeSeason.loss_floor_czk} Kč · ideální cíl na konci: aspoň{" "}
+            {activeSeason.target_end_equity_czk} Kč
+            <br />
+            Aktuální rizikovost: {activeSeason.risk_appetite_label} ({activeSeason.risk_derivation})
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+            <label className="block">
+              <span className="text-slate-400">Rozpočet na ztrátu za období (CZK)</span>
+              <input
+                type="number"
+                min={0}
+                value={riskLossBudget}
+                onChange={(e) => setRiskLossBudget(e.target.value)}
+                className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
+              />
+            </label>
+            <label className="block">
+              <span className="text-slate-400">Rizikovost (automatická / override)</span>
+              <CustomSelect
+                ariaLabel="Rizikovost sezóny"
+                className="mt-1 w-full"
+                value={riskAppetite}
+                onChange={setRiskAppetite}
+                options={[
+                  { value: "auto", label: "Automatická (podle rozpočtu na ztrátu, doporučeno)" },
+                  { value: "conservative", label: "Konzervativní override (jistota ≥ 0.65, pozice do 25 %)" },
+                  { value: "balanced", label: "Vyvážená override (jistota ≥ 0.50, pozice do 50 %)" },
+                  { value: "aggressive", label: "Agresivní override (jistota ≥ 0.35, pozice do 75 %)" },
+                ]}
+              />
+            </label>
+          </div>
+          <button
+            type="submit"
+            disabled={busy}
+            className="w-full py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs transition"
+          >
+            Uložit riziko sezóny
+          </button>
+        </form>
+      )}
 
       {/* 3. Whitelist & T212 Catalog */}
       {activeSeason && (

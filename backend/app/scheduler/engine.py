@@ -40,6 +40,12 @@ from app.notifications.dispatcher import send_notification
 from app.observability import log_event, record_event, text_fingerprint
 from app.prompts.builder import build_hygienic_context, ensure_default_prompt_version
 from app.rate_limiter.admission import AdmissionController
+from app.risk_policy import (
+    derive_risk_profile,
+    profile_for,
+    effective_max_position_pct,
+    effective_max_risk_per_trade_pct,
+)
 from app.t212_guard.guard import T212Guard, detect_overnight_split_gap
 from app.t212_guard.reconciler import reconcile_pending_orders
 
@@ -289,6 +295,10 @@ async def build_season_hud(db: AsyncSession, season: ArenaSeason) -> dict[str, A
     days_remaining = max(0, (ends - now).days)
 
     equity_czk = await guard.compute_total_equity_czk(db, season)
+    budget_state = await guard.compute_loss_budget_state(db, season, equity_czk)
+    risk_profile, risk_derivation = derive_risk_profile(
+        season, budget_state, days_remaining=days_remaining, duration_days=season.duration_days
+    )
     initial = Decimal(season.initial_budget_czk)
     pnl_czk = equity_czk - initial
     pnl_pct = ((pnl_czk / initial) * Decimal("100")).quantize(Decimal("0.01")) if initial > 0 else Decimal("0")
@@ -347,6 +357,14 @@ async def build_season_hud(db: AsyncSession, season: ArenaSeason) -> dict[str, A
         "target_benchmark": season.target_benchmark,
         "target_min_return_pct": str(season.target_min_return_pct),
         "max_drawdown_pct": str(season.max_drawdown_pct),
+        "risk_appetite": risk_profile.appetite,
+        "risk_appetite_setting": season.risk_appetite or "auto",
+        "risk_appetite_label": risk_profile.label_cs,
+        "risk_derivation": risk_derivation,
+        "min_buy_confidence": risk_profile.min_buy_confidence,
+        "effective_max_position_pct": str(effective_max_position_pct(season, risk_profile)),
+        "effective_max_risk_per_trade_pct": str(effective_max_risk_per_trade_pct(season, risk_profile)),
+        **budget_state.as_dict(),
         "cash_pockets": cash_pockets,
         "positions": positions,
     }
@@ -523,6 +541,7 @@ async def run_agent_cycle(
         focus=focus,
         trigger_reason=trigger_reason,
         market_data_issue=market_data_issue,
+        risk_profile=profile_for(hud.get("risk_appetite")),
     )
 
     execution_result: dict[str, Any] | None = None
@@ -1137,6 +1156,8 @@ async def rollover_to_next_season(
         max_risk_per_trade_pct=prev_season.max_risk_per_trade_pct,
         min_trade_czk=prev_season.min_trade_czk,
         max_trades_per_day=prev_season.max_trades_per_day,
+        loss_budget_czk=prev_season.loss_budget_czk,
+        risk_appetite=prev_season.risk_appetite,
         keep_native_currency_on_sell=prev_season.keep_native_currency_on_sell,
         status=SeasonStatus.ACTIVE.value,
         prompt_version_id=prev_season.prompt_version_id,

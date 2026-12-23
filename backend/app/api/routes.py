@@ -50,6 +50,7 @@ from app.evaluator.replay import run_historical_replay
 from app.market_data.worker import fetch_and_cache_batch
 from app.prompts.builder import ensure_default_prompt_version
 from app.rate_limiter.admission import AdmissionController
+from app.risk_policy import is_known_risk_appetite, normalize_risk_appetite
 from app.scheduler.engine import build_season_hud, run_agent_cycle
 from app.t212_guard.catalog import (
     search_t212_catalog,
@@ -99,8 +100,23 @@ class CreateSeasonRequest(BaseModel):
     max_risk_per_trade_pct: Decimal = Field(default=Decimal("3.0"), gt=0, le=100)
     min_trade_czk: Decimal = Field(default=Decimal("100.0"), gt=0, le=Decimal("1000000000"))
     max_trades_per_day: int = Field(default=2, ge=0, le=100)
+    # Loss budget for the whole season; None = default 20 % of the budget.
+    loss_budget_czk: Decimal | None = Field(default=None, ge=0, le=Decimal("1000000000"))
+    risk_appetite: Literal["auto", "conservative", "balanced", "aggressive"] = "auto"
     keep_native_currency_on_sell: bool = True
     rss_feeds: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("risk_appetite", mode="before")
+    @classmethod
+    def _normalize_risk_appetite(cls, v: Any) -> Any:
+        # Czech spellings are accepted, unknown values still fail Literal.
+        return normalize_risk_appetite(v) if is_known_risk_appetite(v) else v
+
+    @model_validator(mode="after")
+    def _check_loss_budget(self) -> "CreateSeasonRequest":
+        if self.loss_budget_czk is not None and self.loss_budget_czk > self.initial_budget_czk:
+            raise ValueError("loss_budget_czk cannot exceed initial_budget_czk")
+        return self
 
     @field_validator("rss_feeds")
     @classmethod
@@ -364,6 +380,8 @@ async def create_season(
         max_risk_per_trade_pct=req.max_risk_per_trade_pct,
         min_trade_czk=req.min_trade_czk,
         max_trades_per_day=req.max_trades_per_day,
+        loss_budget_czk=req.loss_budget_czk,
+        risk_appetite=req.risk_appetite,
         keep_native_currency_on_sell=req.keep_native_currency_on_sell,
         prompt_version_id=pv.id,
         rss_feeds=req.rss_feeds,
@@ -383,6 +401,50 @@ async def create_season(
     # agent HOLDs forever with empty_market_snapshots. Editable in Settings.
     for entry in starter_whitelist_entries():
         db.add(WhitelistInstrument(season_id=season.id, **entry))
+    await db.commit()
+    await db.refresh(season)
+    return await build_season_hud(db, season)
+
+
+class RiskSettingsRequest(BaseModel):
+    """Partial update; omitted fields stay unchanged.
+
+    ``loss_budget_czk: null`` cannot be distinguished from omitted here, so
+    resetting to the 20 % default is done by sending the explicit amount.
+    """
+
+    loss_budget_czk: Decimal | None = Field(default=None, ge=0, le=Decimal("1000000000"))
+    risk_appetite: Literal["auto", "conservative", "balanced", "aggressive"] | None = None
+
+    @field_validator("risk_appetite", mode="before")
+    @classmethod
+    def _normalize_risk_appetite(cls, v: Any) -> Any:
+        return normalize_risk_appetite(v) if is_known_risk_appetite(v) else v
+
+    @model_validator(mode="after")
+    def _check_not_empty(self) -> "RiskSettingsRequest":
+        if self.loss_budget_czk is None and self.risk_appetite is None:
+            raise ValueError("Provide loss_budget_czk and/or risk_appetite")
+        return self
+
+
+@router.patch("/seasons/{season_id}/risk-settings")
+async def update_risk_settings(
+    season_id: str,
+    req: RiskSettingsRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    season = await _get_user_season(db, user, season_id)
+    if req.loss_budget_czk is not None:
+        if req.loss_budget_czk > Decimal(season.initial_budget_czk):
+            raise HTTPException(
+                status_code=422,
+                detail="loss_budget_czk cannot exceed the season initial_budget_czk",
+            )
+        season.loss_budget_czk = req.loss_budget_czk
+    if req.risk_appetite is not None:
+        season.risk_appetite = req.risk_appetite
     await db.commit()
     await db.refresh(season)
     return await build_season_hud(db, season)

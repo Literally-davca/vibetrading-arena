@@ -588,6 +588,10 @@ export default function App() {
                     <div className="text-xs text-slate-500 mt-1">
                       {activeSeason.pnl_czk} Kč (cíl +{activeSeason.target_min_return_pct} %)
                     </div>
+                    <div className="text-xs text-slate-500 mt-1">
+                      Riziko: {activeSeason.risk_appetite_label} · zbývá z rozpočtu na ztrátu{" "}
+                      {activeSeason.loss_budget_remaining_czk} / {activeSeason.loss_budget_czk} Kč
+                    </div>
                   </div>
 
                   <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4">

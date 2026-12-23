@@ -6,7 +6,10 @@ from typing import Any
 from sqlalchemy import desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from decimal import Decimal
+
 from app.db.models import ArenaSeason, PromptVersion, SurvivalJournal
+from app.risk_policy import LossBudgetState, risk_context_cs
 
 DEFAULT_SYSTEM_PROMPT_V1 = """Jsi autonomní analytik a portfolio manažer v aplikaci VibeTrading Arena.
 Pravidlo vrstev: Veškerou matematiku (indikátory, FX, risk limity) počítá Python. Ty řešíš syntézu dat, tvorbu tezí, oponenturu a správu 0-tokenových hlídačů přes MCP.
@@ -135,6 +138,20 @@ async def build_hygienic_context(
                 "",
             ]
         )
+    # Risk appetite + loss budget, appended on every run regardless of the
+    # (possibly custom) system prompt: this is the user's explicit setting
+    # for how much loss is acceptable and how willing to buy the agent
+    # should be. Numbers come from the HUD the scheduler computed.
+    budget_state = None
+    if hud.get("loss_budget_czk") is not None:
+        budget_state = LossBudgetState(
+            initial_budget_czk=Decimal(str(hud.get("target_end_equity_czk") or season.initial_budget_czk)),
+            budget_czk=Decimal(str(hud["loss_budget_czk"])),
+            current_loss_czk=Decimal(str(hud.get("loss_budget_current_loss_czk") or "0")),
+            open_risk_czk=Decimal(str(hud.get("loss_budget_open_risk_czk") or "0")),
+            remaining_czk=Decimal(str(hud.get("loss_budget_remaining_czk") or "0")),
+        )
+    parts.extend([risk_context_cs(season, budget_state, hud.get("risk_derivation")), ""])
     parts.extend(
         [
         "=== ARENA HUD ===",

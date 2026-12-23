@@ -15,6 +15,20 @@ export interface SeasonHud {
   target_benchmark: string;
   target_min_return_pct: string;
   max_drawdown_pct: string;
+  risk_appetite: string;
+  risk_appetite_setting: string;
+  risk_appetite_label: string;
+  risk_derivation: string;
+  min_buy_confidence: number;
+  effective_max_position_pct: string;
+  effective_max_risk_per_trade_pct: string;
+  loss_budget_czk: string;
+  loss_budget_used_czk: string;
+  loss_budget_current_loss_czk: string;
+  loss_budget_open_risk_czk: string;
+  loss_budget_remaining_czk: string;
+  loss_floor_czk: string;
+  target_end_equity_czk: string;
   cash_pockets: Array<{ currency: string; amount: string; reserved_amount: string; free: string }>;
   positions: Array<{
     t212_ticker: string;

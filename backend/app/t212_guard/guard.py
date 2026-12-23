@@ -28,6 +28,17 @@ from app.db.models import (
 )
 from app.market_data.worker import get_fx_rate_to_czk, is_price_stale
 from app.notifications.dispatcher import send_notification
+from app.risk_policy import (
+    LossBudgetState,
+    default_stop_loss,
+    derive_risk_profile,
+    effective_loss_budget_czk,
+    effective_max_position_pct,
+    effective_max_risk_per_trade_pct,
+    loss_budget_state,
+    max_amount_for_risk,
+    trade_risk_czk,
+)
 from app.t212_guard.client import T212ApiError, Trading212Client
 
 logger = logging.getLogger(__name__)
@@ -220,8 +231,46 @@ class T212Guard:
 
         return total.quantize(Decimal("0.01"))
 
+    async def compute_loss_budget_state(
+        self, db: AsyncSession, season: ArenaSeason, equity_czk: Decimal | None = None
+    ) -> LossBudgetState:
+        """Loss budget usage: net season loss + downside still open to SLs."""
+        equity = equity_czk if equity_czk is not None else await self.compute_total_equity_czk(db, season)
+        open_risk = Decimal("0")
+        pos_res = await db.execute(
+            select(VirtualPosition).where(
+                VirtualPosition.season_id == season.id,
+                VirtualPosition.quantity > 0,
+            )
+        )
+        for pos in pos_res.scalars().all():
+            mc_res = await db.execute(select(MarketCache).where(MarketCache.yf_ticker == pos.yf_ticker))
+            mc = mc_res.scalar_one_or_none()
+            price = Decimal(mc.price) if mc is not None else Decimal(pos.avg_entry_price)
+            fx = await get_fx_rate_to_czk(db, pos.currency)
+            qty = Decimal(pos.quantity)
+            if pos.stop_loss is not None and Decimal(pos.stop_loss) < price:
+                # Only the *additional* drop to the stop counts here; the
+                # loss already incurred is in current_loss via equity.
+                open_risk += (price - Decimal(pos.stop_loss)) * qty * fx
+            elif pos.stop_loss is None:
+                # No stop at all: the whole position value is at risk.
+                open_risk += price * qty * fx
+        return loss_budget_state(
+            budget_czk=effective_loss_budget_czk(season),
+            initial_budget_czk=Decimal(season.initial_budget_czk),
+            equity_czk=equity,
+            open_risk_czk=open_risk,
+        )
+
     async def check_and_trigger_kill_switch(self, db: AsyncSession, season: ArenaSeason) -> bool:
-        """Freeze new buys if drawdown >= max_drawdown_pct; existing SL/TP remain active."""
+        """Freeze new buys if drawdown >= max_drawdown_pct; existing SL/TP remain active.
+
+        The user's loss budget wins when it allows more loss than the
+        drawdown cap: someone who explicitly budgets 200 CZK of loss on a
+        1000 CZK season must not be kill-switched at the 15 % default.
+        A smaller loss budget blocks BUYs earlier in buy_czk instead.
+        """
         if season.status != SeasonStatus.ACTIVE.value:
             return season.status == SeasonStatus.KILL_SWITCHED.value
 
@@ -231,7 +280,9 @@ class T212Guard:
             return False
 
         drawdown_pct = ((initial - equity) / initial) * Decimal("100")
-        if drawdown_pct >= Decimal(season.max_drawdown_pct):
+        loss_budget_pct = (effective_loss_budget_czk(season) / initial) * Decimal("100")
+        limit_pct = max(Decimal(season.max_drawdown_pct), loss_budget_pct)
+        if drawdown_pct >= limit_pct:
             season.status = SeasonStatus.KILL_SWITCHED.value
             await send_notification(
                 db,
@@ -239,7 +290,8 @@ class T212Guard:
                 level="critical",
                 title=f"Kill-Switch aktivován ({season.name})",
                 message=(
-                    f"Drawdown dosáhl -{drawdown_pct:.2f} % (limit -{season.max_drawdown_pct}%). "
+                    f"Drawdown dosáhl -{drawdown_pct:.2f} % (limit -{limit_pct:.2f} %, "
+                    f"rozpočet na ztrátu {effective_loss_budget_czk(season)} CZK). "
                     "Nové nákupy jsou zmrazeny; existující pozice si dál drží své SL/TP."
                 ),
             )
@@ -437,9 +489,18 @@ class T212Guard:
             return GuardResult(False, "403", msg)
 
         total_equity_czk = await self.compute_total_equity_czk(db, season)
-        max_pos_czk = (total_equity_czk * Decimal(season.max_position_pct)) / Decimal("100")
+        # Effective appetite derives automatically from the loss budget and
+        # how much of it is already consumed (manual override wins).
+        budget_state = await self.compute_loss_budget_state(db, season, total_equity_czk)
+        risk_profile, _derivation = derive_risk_profile(season, budget_state)
+        eff_max_position_pct = effective_max_position_pct(season, risk_profile)
+        max_pos_czk = (total_equity_czk * eff_max_position_pct) / Decimal("100")
         if amount_czk > max_pos_czk:
-            msg = f"Order {amount_czk} CZK exceeds max_position_pct ({season.max_position_pct}% = {max_pos_czk:.2f} CZK)"
+            msg = (
+                f"Order {amount_czk} CZK exceeds max_position_pct "
+                f"({eff_max_position_pct}% = {max_pos_czk:.2f} CZK, "
+                f"risk_appetite={risk_profile.appetite})"
+            )
             await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
             return GuardResult(False, "403", msg)
 
@@ -510,19 +571,69 @@ class T212Guard:
             msg = "BUY without stop_loss is refused in live mode (max-risk check requires an SL)"
             await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
             return GuardResult(False, "403", msg)
+        if stop_loss is None:
+            # Paper mode: instead of an unbounded-risk position (which the
+            # loss budget would have to count at full value), attach the
+            # profile's default stop-loss so the trade risk is bounded and
+            # the auto-SL monitor protects it.
+            stop_loss = default_stop_loss(price, risk_profile.appetite)
 
-        # Max risk per trade check
+        # Max risk per trade check (effective cap follows risk appetite)
+        eff_max_risk_pct = effective_max_risk_per_trade_pct(season, risk_profile)
         if stop_loss is not None and stop_loss < price and total_equity_czk > 0:
-            risk_fraction = (price - stop_loss) / price
-            risk_czk = amount_czk * risk_fraction
-            max_risk_czk = (total_equity_czk * Decimal(season.max_risk_per_trade_pct)) / Decimal("100")
+            risk_czk = trade_risk_czk(amount_czk, price, stop_loss)
+            max_risk_czk = (total_equity_czk * eff_max_risk_pct) / Decimal("100")
             if risk_czk > max_risk_czk:
                 msg = (
                     f"Trade risk ({risk_czk:.2f} CZK) exceeds max_risk_per_trade_pct "
-                    f"({season.max_risk_per_trade_pct}% = {max_risk_czk:.2f} CZK)"
+                    f"({eff_max_risk_pct}% = {max_risk_czk:.2f} CZK, "
+                    f"risk_appetite={risk_profile.appetite})"
                 )
                 await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
                 return GuardResult(False, "403", msg)
+
+        # Loss budget gate: realized + unrealized loss plus open downside
+        # to stop-losses must stay inside the user's season loss budget.
+        # While budget remains, bounded risk is explicitly allowed; when
+        # the proposed trade's stop-loss risk does not fit what remains,
+        # shrink the order to fit instead of rejecting it outright (as
+        # long as the shrunk order still meets min_trade_czk).
+        if budget_state.exhausted:
+            msg = (
+                f"Loss budget exhausted: budget {budget_state.budget_czk} CZK, "
+                f"current loss {budget_state.current_loss_czk} CZK + open risk "
+                f"{budget_state.open_risk_czk} CZK; new BUYs are blocked until "
+                "the loss budget is raised in Settings"
+            )
+            await self._audit(db, season, "BUY", "LOSS_BUDGET_EXHAUSTED", msg, t212_ticker, client_cycle_id)
+            return GuardResult(False, "LOSS_BUDGET_EXHAUSTED", msg)
+        proposed_risk_czk = trade_risk_czk(amount_czk, price, stop_loss)
+        if proposed_risk_czk > budget_state.remaining_czk:
+            fitted_amount = max_amount_for_risk(budget_state.remaining_czk, price, stop_loss)
+            fitted_amount = fitted_amount.quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+            if fitted_amount < Decimal(season.min_trade_czk):
+                msg = (
+                    f"Trade risk ({proposed_risk_czk:.2f} CZK) exceeds remaining loss "
+                    f"budget ({budget_state.remaining_czk} CZK of {budget_state.budget_czk} CZK) "
+                    f"and the largest fitting order ({fitted_amount} CZK) is below "
+                    f"min_trade_czk ({season.min_trade_czk} CZK)"
+                )
+                await self._audit(db, season, "BUY", "LOSS_BUDGET_EXHAUSTED", msg, t212_ticker, client_cycle_id)
+                return GuardResult(False, "LOSS_BUDGET_EXHAUSTED", msg)
+            await self._audit(
+                db,
+                season,
+                "BUY",
+                "LOSS_BUDGET_RESIZED",
+                (
+                    f"Order resized {amount_czk} -> {fitted_amount} CZK so stop-loss risk "
+                    f"fits remaining loss budget {budget_state.remaining_czk} CZK"
+                ),
+                t212_ticker,
+                client_cycle_id,
+                commit_if_rejected=False,
+            )
+            amount_czk = fitted_amount
 
         # 7. Lock cash balance (prefer native currency pocket if funded, else CZK pocket)
         fx_rate = await get_fx_rate_to_czk(db, instrument.currency)

@@ -141,6 +141,16 @@ class ArenaSeason(Base):
     max_risk_per_trade_pct: Mapped[Decimal] = mapped_column(Numeric(8, 4), default=Decimal("3.0"))
     min_trade_czk: Mapped[Decimal] = mapped_column(Numeric(18, 6), default=Decimal("100.0"))
     max_trades_per_day: Mapped[int] = mapped_column(Integer, default=2)
+    # How much the user can afford to lose over the whole season. NULL =
+    # default 20 % of initial_budget_czk (see app.risk_policy). While
+    # budget remains the agent may take bounded risk; exhausted budget
+    # blocks new BUYs in the guard.
+    loss_budget_czk: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True)
+    # auto (derived from the loss budget, see app.risk_policy) or a manual
+    # override: conservative | balanced | aggressive
+    risk_appetite: Mapped[str] = mapped_column(
+        String(32), default="auto", server_default="auto"
+    )
     keep_native_currency_on_sell: Mapped[bool] = mapped_column(Boolean, default=True)
 
     status: Mapped[str] = mapped_column(String(32), default=SeasonStatus.ACTIVE.value, index=True)

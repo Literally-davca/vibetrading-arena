@@ -30,6 +30,7 @@ from app.db.models import (
 )
 from app.notifications.dispatcher import send_notification
 from app.observability import log_event, record_event, text_fingerprint
+from app.risk_policy import RiskProfile, derive_risk_profile, profile_for
 from app.prompts.builder import DEFAULT_DEVIL_ADVOCATE_PROMPT_V1
 
 logger = logging.getLogger(__name__)
@@ -769,6 +770,7 @@ class LLMRouter:
         focus: str = "",
         trigger_reason: str = "",
         market_data_issue: dict[str, Any] | None = None,
+        risk_profile: RiskProfile | None = None,
         # Optional dependency injection hooks for clean unit testing
         agy_usage_fn: Callable[[str], Awaitable[AgyUsageSnapshot]] | None = None,
         agy_run_fn: Callable[..., Awaitable[tuple[bool, str, str]]] | None = None,
@@ -786,7 +788,7 @@ class LLMRouter:
                 agy_usage_fn, agy_run_fn, openrouter_fn, effective_run_kind,
                 event_sink=event_sink, run_id=run_id, focus=focus,
                 trigger_reason=trigger_reason, market_data_issue=market_data_issue,
-                anthropic_fn=anthropic_fn,
+                anthropic_fn=anthropic_fn, risk_profile=risk_profile,
             )
         async with lock:
             return await self._run_pipeline(
@@ -795,7 +797,7 @@ class LLMRouter:
                 agy_usage_fn, agy_run_fn, openrouter_fn, effective_run_kind,
                 event_sink=event_sink, run_id=run_id, focus=focus,
                 trigger_reason=trigger_reason, market_data_issue=market_data_issue,
-                anthropic_fn=anthropic_fn,
+                anthropic_fn=anthropic_fn, risk_profile=risk_profile,
             )
 
     async def _run_pipeline(
@@ -820,6 +822,7 @@ class LLMRouter:
         trigger_reason: str = "",
         market_data_issue: dict[str, Any] | None = None,
         anthropic_fn: Callable[[str, str, str, str], Awaitable[tuple[bool, str, str]]] | None = None,
+        risk_profile: RiskProfile | None = None,
     ) -> RouterRunResult:
         events = event_sink if event_sink is not None else []
         pipeline_started = time.monotonic()
@@ -1233,6 +1236,47 @@ class LLMRouter:
             wakeups_proposed=len(decision.wakeups_to_schedule),
             wakeup_focuses=[w.focus for w in decision.wakeups_to_schedule if w.focus],
         )
+        # Risk appetite confidence gate: a BUY below the profile's minimum
+        # confidence becomes a justified HOLD in code (no Devil call burned
+        # on it). Aggressive lowers the bar to 0.35 so the arena actually
+        # trades; conservative raises it to 0.65.
+        # Effective appetite is normally derived by the scheduler from the
+        # loss-budget state; fall back to deriving from budget size alone.
+        risk_profile = risk_profile or derive_risk_profile(season)[0]
+        if decision.action == "BUY" and decision.confidence < risk_profile.min_buy_confidence:
+            record(
+                "RISK_GATE_REJECTED",
+                "warning",
+                provider=provider,
+                model=model_used or None,
+                action="BUY",
+                yf_ticker=decision.yf_ticker or None,
+                confidence=decision.confidence,
+                min_buy_confidence=risk_profile.min_buy_confidence,
+                risk_appetite=risk_profile.appetite,
+                detail=(
+                    f"BUY confidence {decision.confidence:.2f} is below the "
+                    f"{risk_profile.appetite} minimum {risk_profile.min_buy_confidence:.2f}; "
+                    "converted to HOLD"
+                ),
+            )
+            notes = (
+                f"{notes} | Risk gate: BUY confidence {decision.confidence:.2f} < "
+                f"{risk_profile.min_buy_confidence:.2f} ({risk_profile.appetite}), converted to HOLD."
+            ).strip(" |")
+            decision = decision.model_copy(
+                update={
+                    "action": "HOLD",
+                    "amount_czk": None,
+                    "journal_summary": (
+                        f"BUY {decision.yf_ticker} zamítnut rizikovým prahem: confidence "
+                        f"{decision.confidence:.2f} je pod minimem {risk_profile.min_buy_confidence:.2f} "
+                        f"pro rizikovost {risk_profile.label_cs}. Původní zdůvodnění: "
+                        f"{decision.journal_summary}"
+                    ),
+                }
+            )
+
         devil_result: DevilAdvocateSchema | None = None
 
         # Hybrid Bear Review: 2nd LLM call ONLY when agent proposes BUY
@@ -1241,7 +1285,11 @@ class LLMRouter:
                 f"Navržený obchod:\n{decision.model_dump_json(indent=2)}\n\n"
                 f"Kontext a data:\n{context_prompt}"
             )
-            da_system = f"{devil_advocate_prompt}\n\n{DEVIL_JSON_CONTRACT}"
+            # Strictness follows the user's risk appetite and is appended
+            # even for custom devil prompts, like the JSON contract.
+            da_system = (
+                f"{devil_advocate_prompt}\n\n{risk_profile.devil_strictness_cs}\n\n{DEVIL_JSON_CONTRACT}"
+            )
             da_schema = DevilAdvocateSchema.model_json_schema()
             da_ok, da_out, da_model = await _invoke(
                 da_system, da_user, "devil_advocate", json_schema=da_schema

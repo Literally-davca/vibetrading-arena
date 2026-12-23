@@ -1,0 +1,804 @@
+import React, { useEffect, useState } from "react";
+import {
+  Activity,
+  BarChart3,
+  Bell,
+  BookOpen,
+  Bot,
+  Download,
+  PauseCircle,
+  PlayCircle,
+  Radio,
+  RefreshCw,
+  Settings,
+  ShieldAlert,
+  Terminal,
+} from "lucide-react";
+import { apiFetch, SeasonHud } from "./api/client";
+import { SettingsPanel } from "./components/SettingsPanel";
+import { cs } from "./i18n/cs";
+
+type TabKey = "hud" | "monitors" | "journal" | "evaluations" | "settings";
+
+export default function App() {
+  const [tab, setTab] = useState<TabKey>("hud");
+  const [user, setUser] = useState<{ id: string; email: string; display_name: string } | null>(null);
+  const [authError, setAuthError] = useState(false);
+  const [seasons, setSeasons] = useState<SeasonHud[]>([]);
+  const [selectedId, setSelectedId] = useState<string>("");
+  const [monitorsData, setMonitorsData] = useState<any>(null);
+  const [journalData, setJournalData] = useState<any>(null);
+  const [evalData, setEvalData] = useState<any>(null);
+  const [quotasData, setQuotasData] = useState<any>(null);
+  const [notifications, setNotifications] = useState<any[]>([]);
+  const [showNotifs, setShowNotifs] = useState(false);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [dryRunResult, setDryRunResult] = useState<any>(null);
+  const [replayTicker, setReplayTicker] = useState("AAPL");
+  const [replayCalls, setReplayCalls] = useState(5);
+  const [replayResult, setReplayResult] = useState<any>(null);
+  const [filterProvider, setFilterProvider] = useState("");
+  const [filterModel, setFilterModel] = useState("");
+  const [filterPrompt, setFilterPrompt] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [statusMsg, setStatusMsg] = useState<string>("");
+
+  const activeSeason = seasons.find((s) => s.season_id === selectedId) || seasons[0] || null;
+
+  async function loadCore() {
+    try {
+      const me = await apiFetch<{ id: string; email: string; display_name: string }>("/api/auth/me");
+      setUser(me);
+      setAuthError(false);
+      const list = await apiFetch<SeasonHud[]>("/api/seasons");
+      setSeasons(list);
+      if (list.length > 0 && !selectedId) {
+        setSelectedId(list[0].season_id);
+      }
+      const [q, notifs] = await Promise.all([
+        apiFetch<any>("/api/settings/quotas"),
+        apiFetch<any[]>("/api/notifications"),
+      ]);
+      setQuotasData(q);
+      setNotifications(notifs);
+    } catch {
+      setAuthError(true);
+    }
+  }
+
+  async function loadSeasonDetails(seasonId: string) {
+    try {
+      const qs = new URLSearchParams();
+      if (filterProvider) qs.set("provider", filterProvider);
+      if (filterModel) qs.set("model_used", filterModel);
+      if (filterPrompt) qs.set("prompt_version", filterPrompt);
+      const qStr = qs.toString() ? `?${qs.toString()}` : "";
+      const [m, j, e] = await Promise.all([
+        apiFetch<any>(`/api/seasons/${seasonId}/monitors`),
+        apiFetch<any>(`/api/seasons/${seasonId}/journal`),
+        apiFetch<any>(`/api/seasons/${seasonId}/evaluations${qStr}`),
+      ]);
+      setMonitorsData(m);
+      setJournalData(j);
+      setEvalData(e);
+    } catch {
+      // ignore transient errors
+    }
+  }
+
+  useEffect(() => {
+    loadCore();
+    const proto = window.location.protocol === "https:" ? "wss" : "ws";
+    const ws = new WebSocket(`${proto}://${window.location.host}/ws/hud`);
+    ws.onopen = () => {
+      setWsConnected(true);
+      ws.send("ping");
+    };
+    ws.onclose = () => setWsConnected(false);
+    ws.onerror = () => setWsConnected(false);
+    const timer = window.setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) ws.send("ping");
+    }, 30000);
+    return () => {
+      window.clearInterval(timer);
+      ws.close();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeSeason) {
+      loadSeasonDetails(activeSeason.season_id);
+    }
+  }, [activeSeason?.season_id, tab, filterProvider, filterModel, filterPrompt]);
+
+  async function handleToggleAutopilot() {
+    if (!activeSeason) return;
+    setBusy(true);
+    try {
+      await apiFetch(
+        `/api/seasons/${activeSeason.season_id}/autopilot?enabled=${!activeSeason.autopilot_enabled}`,
+        { method: "POST" }
+      );
+      await loadCore();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleEmergencyPause() {
+    if (!activeSeason) return;
+    setBusy(true);
+    try {
+      const nextPaused = activeSeason.status !== "paused";
+      await apiFetch(
+        `/api/seasons/${activeSeason.season_id}/emergency-pause?paused=${nextPaused}`,
+        { method: "POST" }
+      );
+      await loadCore();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDryRun() {
+    if (!activeSeason) return;
+    setBusy(true);
+    setStatusMsg("Spouštím Dry-Run (bez exekuce)...");
+    try {
+      const res = await apiFetch<any>(`/api/seasons/${activeSeason.season_id}/dry-run`, {
+        method: "POST",
+      });
+      setDryRunResult(res);
+      setStatusMsg(res.ok ? "Dry-Run dokončen." : `Dry-Run: ${res.error || "DEFER"}`);
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleReconcile() {
+    if (!activeSeason) return;
+    setBusy(true);
+    try {
+      const res = await apiFetch<any>(`/api/seasons/${activeSeason.season_id}/reconcile`, {
+        method: "POST",
+      });
+      setStatusMsg(
+        `Rekonciliace hotova: ${res.orders.reconciled} vyplněno, ${res.orders.cancelled} zrušeno, ${res.halted_tickers.length} zastavených tickerů.`
+      );
+      await loadCore();
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (authError && !user) {
+    return (
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-xl p-8 text-center space-y-5">
+          <div className="mx-auto w-12 h-12 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center">
+            <Bot className="w-6 h-6 text-emerald-400" />
+          </div>
+          <h1 className="text-2xl font-semibold tracking-tight">{cs.appName}</h1>
+          <p className="text-sm text-slate-400">
+            Přihlas se přes svůj Authentik účet pro přístup do izolované AI trading arény.
+          </p>
+          <a
+            href="/api/auth/login"
+            className="inline-flex items-center justify-center w-full px-4 py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold transition"
+          >
+            {cs.actions.loginAuthentik}
+          </a>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col">
+      {/* Top Bar */}
+      <header className="border-b border-slate-800/80 bg-slate-900/70 backdrop-blur sticky top-0 z-20">
+        <div className="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center">
+              <Terminal className="w-4 h-4 text-emerald-400" />
+            </div>
+            <div>
+              <div className="font-semibold text-sm tracking-wide flex items-center gap-2">
+                <span>{cs.appName}</span>
+                <span
+                  title={wsConnected ? "WebSocket HUD připojen" : "WebSocket offline"}
+                  className={`w-2 h-2 rounded-full ${wsConnected ? "bg-emerald-400" : "bg-slate-600"}`}
+                />
+                {activeSeason && (
+                  <span className="text-xs px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono">
+                    {activeSeason.mode}
+                  </span>
+                )}
+              </div>
+              <div className="text-xs text-slate-400">{user?.email}</div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {seasons.length > 0 && (
+              <select
+                value={activeSeason?.season_id || ""}
+                onChange={(e) => setSelectedId(e.target.value)}
+                className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+              >
+                {seasons.map((s) => (
+                  <option key={s.season_id} value={s.season_id}>
+                    #{s.season_number} {s.season_name} ({s.duration_days}d)
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <button
+              onClick={() => setShowNotifs(!showNotifs)}
+              className="relative p-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300 hover:text-white"
+              title="Notifikace"
+            >
+              <Bell className="w-4 h-4" />
+              {notifications.length > 0 && (
+                <span className="absolute -top-1 -right-1 px-1 text-[10px] rounded-full bg-emerald-500 text-slate-950 font-bold">
+                  {notifications.length}
+                </span>
+              )}
+            </button>
+
+            {activeSeason && activeSeason.mode !== "VIRTUAL_OVERRIDE" && (
+              <button
+                onClick={handleReconcile}
+                disabled={busy}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                Rekonciliace
+              </button>
+            )}
+
+            {activeSeason && (
+              <>
+                <button
+                  onClick={handleToggleAutopilot}
+                  disabled={busy}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition ${
+                    activeSeason.autopilot_enabled
+                      ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-300"
+                      : "bg-slate-800 border-slate-700 text-slate-400"
+                  }`}
+                >
+                  <Bot className="w-3.5 h-3.5" />
+                  {activeSeason.autopilot_enabled ? cs.actions.autopilotOn : cs.actions.autopilotOff}
+                </button>
+
+                <button
+                  onClick={handleDryRun}
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-sky-500/15 border border-sky-500/40 text-sky-300 hover:bg-sky-500/25 transition"
+                >
+                  <Activity className="w-3.5 h-3.5" />
+                  {cs.actions.dryRun}
+                </button>
+
+                <button
+                  onClick={handleEmergencyPause}
+                  disabled={busy}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition ${
+                    activeSeason.status === "paused"
+                      ? "bg-amber-500/20 border-amber-500/50 text-amber-300"
+                      : "bg-rose-500/15 border-rose-500/40 text-rose-300 hover:bg-rose-500/25"
+                  }`}
+                >
+                  {activeSeason.status === "paused" ? (
+                    <PlayCircle className="w-3.5 h-3.5" />
+                  ) : (
+                    <PauseCircle className="w-3.5 h-3.5" />
+                  )}
+                  {activeSeason.status === "paused" ? cs.actions.resumeSeason : cs.actions.emergencyPause}
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* Navigation Tabs */}
+        <nav className="max-w-7xl mx-auto px-4 flex gap-1 overflow-x-auto">
+          {(
+            [
+              ["hud", cs.nav.hud, Activity],
+              ["monitors", cs.nav.monitors, Radio],
+              ["journal", cs.nav.journal, BookOpen],
+              ["evaluations", cs.nav.evaluations, BarChart3],
+              ["settings", cs.nav.settings, Settings],
+            ] as const
+          ).map(([key, label, Icon]) => (
+            <button
+              key={key}
+              onClick={() => setTab(key)}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition whitespace-nowrap ${
+                tab === key
+                  ? "border-emerald-400 text-emerald-300"
+                  : "border-transparent text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {label}
+            </button>
+          ))}
+        </nav>
+      </header>
+
+      {/* Main Content */}
+      <main className="max-w-7xl w-full mx-auto px-4 py-6 flex-1 space-y-6">
+        {statusMsg && (
+          <div className="bg-slate-900 border border-slate-700 rounded-lg px-4 py-2.5 text-xs text-slate-300 flex items-center justify-between">
+            <span>{statusMsg}</span>
+            <button onClick={() => setStatusMsg("")} className="text-slate-500 hover:text-slate-300">
+              ✕
+            </button>
+          </div>
+        )}
+
+        {showNotifs && (
+          <div className="bg-slate-900 border border-slate-700 rounded-xl p-4 space-y-2">
+            <div className="flex justify-between items-center text-xs font-semibold">
+              <span>Notifikace ({notifications.length})</span>
+              <button onClick={() => setShowNotifs(false)} className="text-slate-400 hover:text-white">
+                Zavřít
+              </button>
+            </div>
+            {notifications.length === 0 ? (
+              <div className="text-xs text-slate-400">Žádné notifikace.</div>
+            ) : (
+              <div className="space-y-1.5 max-h-56 overflow-y-auto">
+                {notifications.map((n) => (
+                  <div key={n.id} className="bg-slate-950 border border-slate-800 rounded p-2.5 text-xs">
+                    <div className="font-semibold text-slate-200">{n.title}</div>
+                    <div className="text-slate-400 mt-0.5">{n.message}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* TAB 1: HUD */}
+        {tab === "hud" && (
+          <>
+            {!activeSeason ? (
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-8 text-center text-slate-400 text-sm">
+                {cs.hud.noSeasons}
+              </div>
+            ) : (
+              <div className="space-y-6">
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                    <div className="text-xs text-slate-400">{cs.hud.dayOf}</div>
+                    <div className="text-2xl font-bold font-mono-num mt-1">
+                      {activeSeason.day_current} / {activeSeason.duration_days}
+                    </div>
+                    <div className="text-xs text-slate-500 mt-1">
+                      {cs.hud.remaining}: {activeSeason.days_remaining} d
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                    <div className="text-xs text-slate-400">{cs.hud.equity}</div>
+                    <div className="text-2xl font-bold font-mono-num mt-1">
+                      {activeSeason.equity_czk} Kč
+                    </div>
+                    <div className="text-xs text-slate-500 mt-1">
+                      Start: {activeSeason.initial_budget_czk} Kč
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                    <div className="text-xs text-slate-400">{cs.hud.pnl}</div>
+                    <div
+                      className={`text-2xl font-bold font-mono-num mt-1 ${
+                        Number(activeSeason.pnl_czk) >= 0 ? "text-emerald-400" : "text-rose-400"
+                      }`}
+                    >
+                      {Number(activeSeason.pnl_czk) >= 0 ? "+" : ""}
+                      {activeSeason.pnl_pct} %
+                    </div>
+                    <div className="text-xs text-slate-500 mt-1">
+                      {activeSeason.pnl_czk} Kč (cíl +{activeSeason.target_min_return_pct} %)
+                    </div>
+                  </div>
+
+                  <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                    <div className="text-xs text-slate-400">Kvóta agy (5h / týden)</div>
+                    <div className="text-lg font-bold font-mono-num mt-1">
+                      {quotasData?.agy_live?.available
+                        ? `${quotasData.agy_live.remaining_5h_pct}% / ${quotasData.agy_live.remaining_weekly_pct}%`
+                        : "OpenRouter Free"}
+                    </div>
+                    <div className="text-xs text-slate-500 mt-1">
+                      Stav: <span className="uppercase text-slate-300">{activeSeason.status}</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Multi-currency Cash Pockets */}
+                <section className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                  <h2 className="text-sm font-semibold mb-3">{cs.hud.cashPockets}</h2>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                    {activeSeason.cash_pockets.map((p) => (
+                      <div key={p.currency} className="bg-slate-950 border border-slate-800 rounded-lg p-3">
+                        <div className="text-xs text-slate-400 font-mono">{p.currency}</div>
+                        <div className="text-lg font-semibold font-mono-num">{p.amount}</div>
+                        <div className="text-[11px] text-slate-500">Rezervováno: {p.reserved_amount}</div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+
+                {/* Open Positions */}
+                <section className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                  <h2 className="text-sm font-semibold mb-3">{cs.hud.openPositions}</h2>
+                  {activeSeason.positions.length === 0 ? (
+                    <p className="text-xs text-slate-400">{cs.hud.noPositions}</p>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs text-left font-mono-num">
+                        <thead className="text-slate-400 border-b border-slate-800">
+                          <tr>
+                            <th className="py-2 pr-3">Ticker</th>
+                            <th className="py-2 pr-3">Kusy</th>
+                            <th className="py-2 pr-3">Vstup</th>
+                            <th className="py-2 pr-3">Aktuálně</th>
+                            <th className="py-2 pr-3">SL</th>
+                            <th className="py-2">TP</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/60">
+                          {activeSeason.positions.map((pos) => (
+                            <tr key={pos.t212_ticker}>
+                              <td className="py-2 pr-3 font-semibold text-slate-200">{pos.yf_ticker}</td>
+                              <td className="py-2 pr-3">{pos.quantity}</td>
+                              <td className="py-2 pr-3">
+                                {pos.avg_entry_price} {pos.currency}
+                              </td>
+                              <td className="py-2 pr-3">
+                                {pos.current_price} {pos.currency}
+                              </td>
+                              <td className="py-2 pr-3 text-rose-400">{pos.stop_loss || "-"}</td>
+                              <td className="py-2 text-emerald-400">{pos.take_profit || "-"}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </section>
+
+                {/* Dry-Run Inspector */}
+                {dryRunResult && (
+                  <section className="bg-slate-900 border border-sky-500/30 rounded-xl p-4 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-sm font-semibold text-sky-300">Dry-Run Inspektor</h2>
+                      <button
+                        onClick={() => setDryRunResult(null)}
+                        className="text-xs text-slate-400 hover:text-slate-200"
+                      >
+                        Zavřít
+                      </button>
+                    </div>
+                    <pre className="text-[11px] bg-slate-950 p-3 rounded-lg overflow-x-auto text-slate-300 max-h-80">
+                      {JSON.stringify(dryRunResult, null, 2)}
+                    </pre>
+                  </section>
+                )}
+              </div>
+            )}
+          </>
+        )}
+
+        {/* TAB 2: MONITORS & ADMISSION CONTROLLER */}
+        {tab === "monitors" && monitorsData && (
+          <div className="space-y-4">
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <div className="text-xs text-slate-400">Globální yfinance sloty (80 % strop)</div>
+                <div className="text-xl font-bold font-mono-num">
+                  {monitorsData.budgets.global_yfinance_tickers_used} /{" "}
+                  {monitorsData.budgets.global_yfinance_tickers_cap}
+                </div>
+              </div>
+              <div>
+                <div className="text-xs text-slate-400">Tvoje aktivní tickery</div>
+                <div className="text-xl font-bold font-mono-num">
+                  {monitorsData.budgets.user_yfinance_tickers_used} /{" "}
+                  {monitorsData.budgets.user_yfinance_tickers_cap}
+                </div>
+              </div>
+              <div>
+                <div className="text-xs text-slate-400">Plánovaná LLM probuzení (24h)</div>
+                <div className="text-xl font-bold font-mono-num">
+                  {monitorsData.budgets.user_wakeups_24h_used} / {monitorsData.budgets.user_wakeups_24h_cap}
+                </div>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto">
+                <h2 className="text-sm font-semibold mb-3">Aktivní 0-tokenové hlídače</h2>
+                {(monitorsData.monitors || []).length === 0 ? (
+                  <p className="text-xs text-slate-400">Žádné aktivní hlídače.</p>
+                ) : (
+                  <table className="w-full text-xs text-left font-mono-num">
+                    <thead className="text-slate-400 border-b border-slate-800">
+                      <tr>
+                        <th className="py-2 pr-2">Ticker</th>
+                        <th className="py-2 pr-2">Podmínka</th>
+                        <th className="py-2 pr-2">Práh</th>
+                        <th className="py-2 pr-2">Tier</th>
+                        <th className="py-2">Expirace</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60">
+                      {monitorsData.monitors.map((m: any) => (
+                        <tr key={m.id}>
+                          <td className="py-2 pr-2 font-semibold">{m.yf_ticker}</td>
+                          <td className="py-2 pr-2">{m.condition}</td>
+                          <td className="py-2 pr-2">{m.threshold}</td>
+                          <td className="py-2 pr-2">{m.poll_tier}</td>
+                          <td className="py-2 text-slate-400">{m.expires_at.slice(0, 16)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto">
+                <h2 className="text-sm font-semibold mb-3">Nadcházející naplánovaná probuzení</h2>
+                {(monitorsData.wakeups || []).length === 0 ? (
+                  <p className="text-xs text-slate-400">Žádná naplánovaná probuzení.</p>
+                ) : (
+                  <table className="w-full text-xs text-left font-mono-num">
+                    <thead className="text-slate-400 border-b border-slate-800">
+                      <tr>
+                        <th className="py-2 pr-2">Čas (UTC)</th>
+                        <th className="py-2 pr-2">Priorita</th>
+                        <th className="py-2 pr-2">Stav</th>
+                        <th className="py-2">Poznámka</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60">
+                      {monitorsData.wakeups.map((w: any) => (
+                        <tr key={w.id}>
+                          <td className="py-2 pr-2">{w.run_at_utc.slice(0, 16)}</td>
+                          <td className="py-2 pr-2">{w.priority}</td>
+                          <td className="py-2 pr-2 text-amber-300">{w.status}</td>
+                          <td className="py-2 text-slate-300">{w.context_note}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 3: JOURNAL & AUDIT */}
+        {tab === "journal" && journalData && (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+              <h2 className="text-sm font-semibold">Survival Journal</h2>
+              {journalData.journal.length === 0 ? (
+                <p className="text-xs text-slate-400">Zatím žádné záznamy v deníku.</p>
+              ) : (
+                journalData.journal.map((j: any) => (
+                  <div key={j.id} className="bg-slate-950 border border-slate-800 rounded-lg p-3 text-xs">
+                    <div className="text-slate-400 font-mono mb-1">
+                      [{j.entry_type}] {j.created_at}
+                    </div>
+                    <div className="text-slate-200">{j.summary}</div>
+                  </div>
+                ))
+              )}
+            </div>
+
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+              <h2 className="text-sm font-semibold">Order & Guardrail Audit Log</h2>
+              {journalData.audit_log.length === 0 ? (
+                <p className="text-xs text-slate-400">Zatím žádné záznamy v auditu.</p>
+              ) : (
+                journalData.audit_log.map((a: any) => (
+                  <div key={a.id} className="bg-slate-950 border border-slate-800 rounded-lg p-3 text-xs">
+                    <div className="flex justify-between font-mono">
+                      <span className="font-semibold">
+                        {a.action} {a.t212_ticker || ""}
+                      </span>
+                      <span
+                        className={
+                          a.status_code === "200" ? "text-emerald-400" : "text-amber-400"
+                        }
+                      >
+                        {a.status_code}
+                      </span>
+                    </div>
+                    <div className="text-slate-400 mt-1">{a.detail}</div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* TAB 4: EVALUATIONS & EXPORT */}
+        {tab === "evaluations" && activeSeason && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap gap-2">
+              <button
+                onClick={async () => {
+                  const res = await apiFetch<any>(`/api/seasons/${activeSeason.season_id}/post-mortem`, {
+                    method: "POST",
+                  });
+                  setStatusMsg(`Post-mortem vygenerováno (${res.lessons.length} bodů).`);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-emerald-500/15 border border-emerald-500/40 text-emerald-300"
+              >
+                <ShieldAlert className="w-3.5 h-3.5" />
+                {cs.actions.postMortem}
+              </button>
+              <a
+                href={`/api/seasons/${activeSeason.season_id}/export?format=csv`}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-slate-800 border border-slate-700 text-slate-200"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {cs.actions.exportCsv}
+              </a>
+              <a
+                href={`/api/seasons/${activeSeason.season_id}/export?format=md`}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-slate-800 border border-slate-700 text-slate-200"
+              >
+                <Download className="w-3.5 h-3.5" />
+                {cs.actions.exportMd}
+              </a>
+            </div>
+
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+              <h2 className="text-sm font-semibold">Historical Replay / Backtest promptu (0 Kč riziko)</h2>
+              <div className="flex flex-wrap items-end gap-3 text-xs">
+                <label className="block">
+                  <span className="text-slate-400">yfinance ticker</span>
+                  <input
+                    value={replayTicker}
+                    onChange={(e) => setReplayTicker(e.target.value)}
+                    className="mt-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 w-32 font-mono"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-slate-400">Max LLM volání (1–15)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={15}
+                    value={replayCalls}
+                    onChange={(e) => setReplayCalls(Number(e.target.value))}
+                    className="mt-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-1.5 w-28 font-mono"
+                  />
+                </label>
+                <button
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    setStatusMsg(`Spouštím Historical Replay pro ${replayTicker}...`);
+                    try {
+                      const res = await apiFetch<any>(`/api/seasons/${activeSeason.season_id}/replay`, {
+                        method: "POST",
+                        body: JSON.stringify({
+                          yf_ticker: replayTicker,
+                          lookback_days: 30,
+                          max_llm_calls: Number(replayCalls),
+                        }),
+                      });
+                      setReplayResult(res);
+                      setStatusMsg(res.ok ? `Replay dokončen (${res.llm_calls_used} volání).` : res.error);
+                    } catch (err: any) {
+                      setStatusMsg(err.message);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-sky-500/20 border border-sky-500/40 text-sky-300 font-semibold"
+                >
+                  Spustit Replay
+                </button>
+              </div>
+              {replayResult && (
+                <pre className="text-[11px] bg-slate-950 p-3 rounded-lg overflow-x-auto text-slate-300 max-h-64">
+                  {JSON.stringify(replayResult, null, 2)}
+                </pre>
+              )}
+            </div>
+
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-sm font-semibold">
+                  Vyhodnocení tezí (Triple Barrier, Brier Score, Alpha, MAE, Grounding)
+                </h2>
+                <div className="flex flex-wrap gap-2 text-xs">
+                  <select
+                    value={filterProvider}
+                    onChange={(e) => setFilterProvider(e.target.value)}
+                    className="bg-slate-950 border border-slate-700 rounded px-2 py-1"
+                  >
+                    <option value="">Všichni provideři</option>
+                    <option value="agy">agy</option>
+                    <option value="openrouter">openrouter</option>
+                  </select>
+                  <input
+                    value={filterModel}
+                    onChange={(e) => setFilterModel(e.target.value)}
+                    placeholder="Filtr model_used..."
+                    className="bg-slate-950 border border-slate-700 rounded px-2 py-1 w-36"
+                  />
+                  <input
+                    value={filterPrompt}
+                    onChange={(e) => setFilterPrompt(e.target.value)}
+                    placeholder="Filtr prompt (v1)..."
+                    className="bg-slate-950 border border-slate-700 rounded px-2 py-1 w-28"
+                  />
+                </div>
+              </div>
+              <table className="w-full text-xs text-left font-mono-num">
+                <thead className="text-slate-400 border-b border-slate-800">
+                  <tr>
+                    <th className="py-2 pr-3">Ticker</th>
+                    <th className="py-2 pr-3">Akce</th>
+                    <th className="py-2 pr-3">Typ</th>
+                    <th className="py-2 pr-3">Model</th>
+                    <th className="py-2 pr-3">Grounding</th>
+                    <th className="py-2 pr-3">Výsledek</th>
+                    <th className="py-2 pr-3">Brier</th>
+                    <th className="py-2">MAE %</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/60">
+                  {(evalData?.items || []).map((item: any) => (
+                    <tr key={item.thesis_id}>
+                      <td className="py-2 pr-3 font-semibold">{item.yf_ticker || "-"}</td>
+                      <td className="py-2 pr-3">{item.action}</td>
+                      <td className="py-2 pr-3">{item.executed ? "EXEC" : "PAPER"}</td>
+                      <td className="py-2 pr-3 text-slate-300">{item.model_used}</td>
+                      <td className="py-2 pr-3">{item.grounding_status}</td>
+                      <td className="py-2 pr-3">{item.outcome}</td>
+                      <td className="py-2 pr-3">{item.brier_score ?? "-"}</td>
+                      <td className="py-2">{item.mae_pct ?? "-"}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 5: SETTINGS & NEW SEASON */}
+        {tab === "settings" && (
+          <SettingsPanel
+            activeSeason={activeSeason}
+            quotasData={quotasData}
+            onSeasonCreated={async (created) => {
+              await loadCore();
+              setSelectedId(created.season_id);
+              setTab("hud");
+            }}
+            onRefreshCore={loadCore}
+            setStatusMsg={setStatusMsg}
+          />
+        )}
+      </main>
+    </div>
+  );
+}

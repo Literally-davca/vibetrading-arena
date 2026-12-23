@@ -1,0 +1,657 @@
+import React, { useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  CheckCircle2,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  Trash2,
+} from "lucide-react";
+import { apiFetch, SeasonHud } from "../api/client";
+
+interface SettingsPanelProps {
+  activeSeason: SeasonHud | null;
+  quotasData: any;
+  onSeasonCreated: (s: SeasonHud) => Promise<void>;
+  onRefreshCore: () => Promise<void>;
+  setStatusMsg: (msg: string) => void;
+}
+
+export function SettingsPanel({
+  activeSeason,
+  quotasData,
+  onSeasonCreated,
+  onRefreshCore,
+  setStatusMsg,
+}: SettingsPanelProps) {
+  const [busy, setBusy] = useState(false);
+
+  // New season state
+  const [newName, setNewName] = useState("Aréna 1000 Kč");
+  const [newDuration, setNewDuration] = useState(30);
+  const [newBudget, setNewBudget] = useState("1000");
+  const [newMode, setNewMode] = useState("VIRTUAL_OVERRIDE");
+  const [newAutopilot, setNewAutopilot] = useState(true);
+
+  // Whitelist & T212 catalog
+  const [whitelist, setWhitelist] = useState<any[]>([]);
+  const [catalogQuery, setCatalogQuery] = useState("");
+  const [catalogResults, setCatalogResults] = useState<any[]>([]);
+  const [testPriceResult, setTestPriceResult] = useState<string>("");
+
+  // Credentials status & form
+  const [credStatus, setCredStatus] = useState<Record<string, { configured: boolean; updated_at: string | null }>>({});
+  const [credProvider, setCredProvider] = useState("openrouter");
+  const [credApiKey, setCredApiKey] = useState("");
+  const [credChatId, setCredChatId] = useState("");
+
+  // Quotas form
+  const [floor5h, setFloor5h] = useState("40.0");
+  const [floorWeekly, setFloorWeekly] = useState("30.0");
+  const [cap5h, setCap5h] = useState("25.0");
+  const [capWeekly, setCapWeekly] = useState("35.0");
+  const [orLimit, setOrLimit] = useState(50);
+  const [orReserve, setOrReserve] = useState(10);
+  const [critMode, setCritMode] = useState("FALLBACK");
+
+  // agy PTY login
+  const [agyLoginState, setAgyLoginState] = useState<any>(null);
+  const [agyCode, setAgyCode] = useState("");
+
+  // Prompt versions
+  const [promptVersions, setPromptVersions] = useState<any[]>([]);
+  const [newPromptTag, setNewPromptTag] = useState("v2");
+  const [newSysPrompt, setNewSysPrompt] = useState("");
+
+  useEffect(() => {
+    if (quotasData?.policy) {
+      setFloor5h(quotasData.policy.floor_5h_pct);
+      setFloorWeekly(quotasData.policy.floor_weekly_pct);
+      setCap5h(quotasData.policy.bot_cap_5h_pct);
+      setCapWeekly(quotasData.policy.bot_cap_weekly_pct);
+      setOrLimit(quotasData.policy.openrouter_daily_limit);
+      setOrReserve(quotasData.policy.openrouter_urgent_reserve);
+      setCritMode(quotasData.policy.critical_fallback_mode);
+    }
+  }, [quotasData]);
+
+  async function loadSettingsData() {
+    try {
+      const [st, cat, pvs] = await Promise.all([
+        apiFetch<any>("/api/settings/credentials/status"),
+        apiFetch<any[]>(`/api/t212/catalog?q=${encodeURIComponent(catalogQuery)}`),
+        apiFetch<any[]>("/api/prompts"),
+      ]);
+      setCredStatus(st);
+      setCatalogResults(cat);
+      setPromptVersions(pvs);
+      if (pvs.length > 0 && !newSysPrompt) {
+        setNewSysPrompt(pvs[0].system_prompt);
+      }
+      if (activeSeason) {
+        const wl = await apiFetch<any[]>(`/api/seasons/${activeSeason.season_id}/whitelist`);
+        setWhitelist(wl);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  useEffect(() => {
+    loadSettingsData();
+  }, [activeSeason?.season_id]);
+
+  async function handleCreateSeason(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const created = await apiFetch<SeasonHud>("/api/seasons", {
+        method: "POST",
+        body: JSON.stringify({
+          name: newName,
+          duration_days: Number(newDuration),
+          initial_budget_czk: newBudget,
+          mode: newMode,
+          autopilot_enabled: newAutopilot,
+        }),
+      });
+      await onSeasonCreated(created);
+      setStatusMsg(`Sezóna "${created.season_name}" (${created.duration_days} dní) vytvořena.`);
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSearchCatalog(q: string) {
+    setCatalogQuery(q);
+    try {
+      const cat = await apiFetch<any[]>(`/api/t212/catalog?q=${encodeURIComponent(q)}`);
+      setCatalogResults(cat);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleAddFromCatalog(item: any) {
+    if (!activeSeason) return;
+    setBusy(true);
+    try {
+      await apiFetch(`/api/seasons/${activeSeason.season_id}/whitelist`, {
+        method: "POST",
+        body: JSON.stringify({
+          t212_ticker: item.t212_ticker,
+          yf_ticker: item.suggested_yf_ticker,
+          display_name: item.name,
+          currency: item.currency,
+          sector: item.instrument_type || "Unknown",
+        }),
+      });
+      await loadSettingsData();
+      setStatusMsg(`Přidán ${item.t212_ticker} (${item.suggested_yf_ticker}) na whitelist.`);
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleTestYfPrice(yfTicker: string) {
+    setTestPriceResult(`Testuji ${yfTicker}...`);
+    try {
+      const res = await apiFetch<any>(`/api/market/test-ticker?yf_ticker=${encodeURIComponent(yfTicker)}`, {
+        method: "POST",
+      });
+      setTestPriceResult(`${res.yf_ticker}: ${res.price} ${res.currency} (RSI: ${res.rsi_14 ?? "-"})`);
+    } catch (err: any) {
+      setTestPriceResult(`Chyba ${yfTicker}: ${err.message}`);
+    }
+  }
+
+  async function handleSaveCredential(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      let payload: Record<string, string> = { api_key: credApiKey };
+      if (credProvider === "discord") {
+        payload = { webhook_url: credApiKey };
+      } else if (credProvider === "telegram") {
+        payload = { bot_token: credApiKey, chat_id: credChatId };
+      }
+      await apiFetch("/api/settings/credentials", {
+        method: "POST",
+        body: JSON.stringify({ provider: credProvider, payload }),
+      });
+      setCredApiKey("");
+      setCredChatId("");
+      await loadSettingsData();
+      setStatusMsg(`Šifrovaný klíč pro '${credProvider}' uložen.`);
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveQuotas(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      await apiFetch("/api/settings/quotas", {
+        method: "PUT",
+        body: JSON.stringify({
+          floor_5h_pct: floor5h,
+          floor_weekly_pct: floorWeekly,
+          bot_cap_5h_pct: cap5h,
+          bot_cap_weekly_pct: capWeekly,
+          openrouter_daily_limit: Number(orLimit),
+          openrouter_urgent_reserve: Number(orReserve),
+          critical_fallback_mode: critMode,
+        }),
+      });
+      await onRefreshCore();
+      setStatusMsg("Kvóty Antigravity a OpenRouteru uloženy.");
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* 1. New Season */}
+        <form onSubmit={handleCreateSeason} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+          <h2 className="text-sm font-semibold">Nová sezóna arény</h2>
+          <div className="space-y-3 text-xs">
+            <label className="block">
+              <span className="text-slate-400">Název arény</span>
+              <input
+                value={newName}
+                onChange={(e) => setNewName(e.target.value)}
+                className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
+                required
+              />
+            </label>
+            <div className="grid grid-cols-2 gap-3">
+              <label className="block">
+                <span className="text-slate-400">Délka sezóny (dní)</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={newDuration}
+                  onChange={(e) => setNewDuration(Number(e.target.value))}
+                  className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
+                  required
+                />
+              </label>
+              <label className="block">
+                <span className="text-slate-400">Počáteční rozpočet (CZK)</span>
+                <input
+                  value={newBudget}
+                  onChange={(e) => setNewBudget(e.target.value)}
+                  className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
+                  required
+                />
+              </label>
+            </div>
+            <label className="block">
+              <span className="text-slate-400">Režim účtu</span>
+              <select
+                value={newMode}
+                onChange={(e) => setNewMode(e.target.value)}
+                className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
+              >
+                <option value="VIRTUAL_OVERRIDE">VIRTUAL_OVERRIDE (Paper sandbox)</option>
+                <option value="VIRTUAL_BUDGET_ON_LIVE">VIRTUAL_BUDGET_ON_LIVE (1000 Kč na T212)</option>
+                <option value="REAL_SYNC">REAL_SYNC (Dedikovaný T212 účet)</option>
+              </select>
+            </label>
+            <label className="flex items-center gap-2 pt-1">
+              <input
+                type="checkbox"
+                checked={newAutopilot}
+                onChange={(e) => setNewAutopilot(e.target.checked)}
+                className="rounded border-slate-600"
+              />
+              <span className="text-slate-300">Zapnout Autopilot (auto-bootstrap & auto-rollover)</span>
+            </label>
+          </div>
+          <button
+            type="submit"
+            disabled={busy}
+            className="w-full py-2 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-semibold text-xs transition"
+          >
+            Vytvořit a spustit sezónu
+          </button>
+        </form>
+
+        {/* 2. Encrypted Credentials */}
+        <form onSubmit={handleSaveCredential} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-emerald-400" />
+              Šifrované API klíče & Notifikace
+            </h2>
+          </div>
+          <div className="flex flex-wrap gap-2 text-[11px]">
+            {Object.entries(credStatus).map(([prov, info]) => (
+              <span
+                key={prov}
+                className={`px-2 py-0.5 rounded border font-mono ${
+                  info.configured
+                    ? "bg-emerald-500/10 border-emerald-500/40 text-emerald-300"
+                    : "bg-slate-950 border-slate-800 text-slate-500"
+                }`}
+              >
+                {prov}: {info.configured ? "OK" : "—"}
+              </span>
+            ))}
+          </div>
+          <div className="space-y-3 text-xs">
+            <label className="block">
+              <span className="text-slate-400">Provider</span>
+              <select
+                value={credProvider}
+                onChange={(e) => setCredProvider(e.target.value)}
+                className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
+              >
+                <option value="openrouter">OpenRouter Free API klíč</option>
+                <option value="t212_demo">Trading 212 Demo API klíč</option>
+                <option value="t212_live">Trading 212 Live API klíč</option>
+                <option value="discord">Discord Webhook URL</option>
+                <option value="telegram">Telegram Bot Token + Chat ID</option>
+              </select>
+            </label>
+            <label className="block">
+              <span className="text-slate-400">
+                {credProvider === "discord"
+                  ? "Webhook URL"
+                  : credProvider === "telegram"
+                  ? "Bot Token"
+                  : "API klíč (uložen zašifrovaně v DB)"}
+              </span>
+              <input
+                type="password"
+                value={credApiKey}
+                onChange={(e) => setCredApiKey(e.target.value)}
+                className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
+                required
+              />
+            </label>
+            {credProvider === "telegram" && (
+              <label className="block">
+                <span className="text-slate-400">Telegram Chat ID</span>
+                <input
+                  value={credChatId}
+                  onChange={(e) => setCredChatId(e.target.value)}
+                  className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
+                  required
+                />
+              </label>
+            )}
+          </div>
+          <button
+            type="submit"
+            disabled={busy}
+            className="w-full py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-semibold"
+          >
+            Zašifrovat a uložit
+          </button>
+        </form>
+      </div>
+
+      {/* 3. Whitelist & T212 Catalog */}
+      {activeSeason && (
+        <section className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-sm font-semibold">
+              Hard Whitelist sezóny & T212 Katalog ({activeSeason.season_name})
+            </h2>
+            <button
+              onClick={async () => {
+                setBusy(true);
+                try {
+                  const res = await apiFetch<any>("/api/t212/catalog/sync", { method: "POST" });
+                  setStatusMsg(`Katalog synchronizován (${res.instruments} instrumentů).`);
+                  await loadSettingsData();
+                } finally {
+                  setBusy(false);
+                }
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              Synchronizovat T212 katalog
+            </button>
+          </div>
+
+          {testPriceResult && (
+            <div className="text-xs font-mono bg-slate-950 border border-slate-800 rounded px-3 py-2 text-emerald-300">
+              {testPriceResult}
+            </div>
+          )}
+
+          {/* Current Whitelist */}
+          <div className="space-y-2">
+            <div className="text-xs text-slate-400">Povolené tickery v této sezóně:</div>
+            {whitelist.length === 0 ? (
+              <div className="text-xs text-slate-500">Whitelist je prázdný — vyber akcie z katalogu níže.</div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {whitelist.map((w) => (
+                  <div
+                    key={w.id}
+                    className={`bg-slate-950 border rounded-lg px-3 py-2 flex items-center justify-between text-xs ${
+                      w.is_ticker_halted ? "border-rose-500/50" : "border-slate-800"
+                    }`}
+                  >
+                    <div>
+                      <div className="font-mono font-semibold">
+                        {w.t212_ticker} → <span className="text-emerald-400">{w.yf_ticker}</span> ({w.currency})
+                      </div>
+                      {w.is_ticker_halted && (
+                        <div className="text-[11px] text-rose-400">ZASTAVENO: {w.halt_reason}</div>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        onClick={() => handleTestYfPrice(w.yf_ticker)}
+                        className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px]"
+                      >
+                        Test ceny
+                      </button>
+                      {w.is_ticker_halted && (
+                        <button
+                          onClick={async () => {
+                            await apiFetch(`/api/seasons/${activeSeason.season_id}/whitelist/${w.id}/unhalt`, {
+                              method: "POST",
+                            });
+                            await loadSettingsData();
+                            setStatusMsg(`Ticker ${w.t212_ticker} odblokován.`);
+                          }}
+                          className="px-2 py-1 rounded bg-amber-500/20 text-amber-300 text-[11px]"
+                        >
+                          Odblokovat
+                        </button>
+                      )}
+                      <button
+                        onClick={async () => {
+                          await apiFetch(`/api/seasons/${activeSeason.season_id}/whitelist/${w.id}`, {
+                            method: "DELETE",
+                          });
+                          await loadSettingsData();
+                        }}
+                        className="p-1 text-slate-500 hover:text-rose-400"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Search Catalog */}
+          <div className="pt-2 space-y-2">
+            <div className="relative">
+              <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
+              <input
+                value={catalogQuery}
+                onChange={(e) => handleSearchCatalog(e.target.value)}
+                placeholder="Hledat v T212 katalogu (např. AAPL, NVDA, VWCE, SAP, AZN)..."
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-8 pr-3 py-2 text-xs"
+              />
+            </div>
+            <div className="max-h-48 overflow-y-auto divide-y divide-slate-800/60 bg-slate-950 border border-slate-800 rounded-lg">
+              {catalogResults.map((c) => (
+                <div key={c.t212_ticker} className="px-3 py-2 flex items-center justify-between text-xs">
+                  <div>
+                    <span className="font-mono font-semibold text-slate-200">{c.t212_ticker}</span>{" "}
+                    <span className="text-slate-400">({c.name})</span>
+                    <span className="ml-2 text-[11px] text-emerald-400 font-mono">
+                      yf: {c.suggested_yf_ticker} · {c.currency}
+                    </span>
+                  </div>
+                  <button
+                    onClick={() => handleAddFromCatalog(c)}
+                    disabled={busy}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25"
+                  >
+                    <Plus className="w-3 h-3" />
+                    Přidat
+                  </button>
+                </div>
+              ))}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* 4. Quotas & agy PTY Login */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <form onSubmit={handleSaveQuotas} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+          <h2 className="text-sm font-semibold flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-sky-400" />
+            4 prahy kvót Antigravity & OpenRouter Free
+          </h2>
+          <div className="grid grid-cols-2 gap-3 text-xs">
+            <label className="block">
+              <span className="text-slate-400">5h rezerva pro tebe (%)</span>
+              <input value={floor5h} onChange={(e) => setFloor5h(e.target.value)} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2" />
+            </label>
+            <label className="block">
+              <span className="text-slate-400">Týdenní rezerva (%)</span>
+              <input value={floorWeekly} onChange={(e) => setFloorWeekly(e.target.value)} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2" />
+            </label>
+            <label className="block">
+              <span className="text-slate-400">5h strop bota (%)</span>
+              <input value={cap5h} onChange={(e) => setCap5h(e.target.value)} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2" />
+            </label>
+            <label className="block">
+              <span className="text-slate-400">Týdenní strop bota (%)</span>
+              <input value={capWeekly} onChange={(e) => setCapWeekly(e.target.value)} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2" />
+            </label>
+            <label className="block">
+              <span className="text-slate-400">OpenRouter denní limit</span>
+              <input type="number" value={orLimit} onChange={(e) => setOrLimit(Number(e.target.value))} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2" />
+            </label>
+            <label className="block">
+              <span className="text-slate-400">Urgentní rezerva (req/den)</span>
+              <input type="number" value={orReserve} onChange={(e) => setOrReserve(Number(e.target.value))} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2" />
+            </label>
+          </div>
+          <label className="block text-xs">
+            <span className="text-slate-400">Režim při kritickém rozhodnutí po vyčerpání agy</span>
+            <select value={critMode} onChange={(e) => setCritMode(e.target.value)} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2">
+              <option value="FALLBACK">FALLBACK na openrouter/free</option>
+              <option value="DEFER">DEFER do resetu 5h okna + notifikace</option>
+            </select>
+          </label>
+          <button type="submit" disabled={busy} className="w-full py-2 rounded-lg bg-sky-500/20 border border-sky-500/40 text-sky-300 font-semibold text-xs">
+            Uložit kvóty
+          </button>
+        </form>
+
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold">Připojit Antigravity (`agy`)</h2>
+            {quotasData?.agy_live?.available ? (
+              <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+            ) : (
+              <AlertTriangle className="w-4 h-4 text-amber-400" />
+            )}
+          </div>
+          <p className="text-xs text-slate-400">
+            Izolovaný profil <code className="text-slate-300">/data/agy/&lt;user_id&gt;</code> s natvrdo nastaveným{" "}
+            <code className="text-slate-300">&quot;useG1Credits&quot;: false</code>.
+          </p>
+          <button
+            onClick={async () => {
+              const res = await apiFetch<any>("/api/agy/login/start", { method: "POST" });
+              setAgyLoginState(res);
+            }}
+            className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-medium"
+          >
+            Spustit PTY login (`agy login --no-browser`)
+          </button>
+          {agyLoginState && (
+            <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-2 text-xs">
+              <div className="font-mono text-slate-300">Stav: {agyLoginState.status}</div>
+              {agyLoginState.message && <div className="text-amber-300">{agyLoginState.message}</div>}
+              {agyLoginState.oauth_url && (
+                <a href={agyLoginState.oauth_url} target="_blank" rel="noreferrer" className="block text-emerald-400 underline break-all">
+                  {agyLoginState.oauth_url}
+                </a>
+              )}
+              {agyLoginState.status === "awaiting_code" && (
+                <div className="flex gap-2 pt-2">
+                  <input
+                    value={agyCode}
+                    onChange={(e) => setAgyCode(e.target.value)}
+                    placeholder="Vlož OAuth kód..."
+                    className="flex-1 bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5"
+                  />
+                  <button
+                    onClick={async () => {
+                      const res = await apiFetch<any>("/api/agy/login/code", {
+                        method: "POST",
+                        body: JSON.stringify({ code: agyCode }),
+                      });
+                      setAgyLoginState(res);
+                      setAgyCode("");
+                      await onRefreshCore();
+                    }}
+                    className="px-3 py-1.5 rounded bg-emerald-500 text-slate-950 font-semibold"
+                  >
+                    Odeslat
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 5. Prompt Versions */}
+      <section className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+        <h2 className="text-sm font-semibold">Verzování systémových promptů (`prompt_versions`)</h2>
+        <div className="flex flex-wrap gap-2 text-xs">
+          {promptVersions.map((pv) => (
+            <span key={pv.id} className="px-2.5 py-1 rounded bg-slate-950 border border-slate-700 font-mono text-emerald-300">
+              {pv.version_tag}
+            </span>
+          ))}
+        </div>
+        <div className="grid grid-cols-1 md:grid-cols-4 gap-3 text-xs">
+          <input
+            value={newPromptTag}
+            onChange={(e) => setNewPromptTag(e.target.value)}
+            placeholder="Tag (např. v2)"
+            className="bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 font-mono"
+          />
+          <input
+            value={newSysPrompt}
+            onChange={(e) => setNewSysPrompt(e.target.value)}
+            placeholder="Systémový prompt..."
+            className="md:col-span-2 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
+          />
+          <button
+            disabled={busy}
+            onClick={async () => {
+              const base = promptVersions[0];
+              if (!base) return;
+              setBusy(true);
+              try {
+                await apiFetch("/api/prompts", {
+                  method: "POST",
+                  body: JSON.stringify({
+                    version_tag: newPromptTag,
+                    system_prompt: newSysPrompt,
+                    bootstrap_prompt: base.bootstrap_prompt,
+                    devil_advocate_prompt: base.devil_advocate_prompt,
+                  }),
+                });
+                await loadSettingsData();
+                setStatusMsg(`Verze promptu '${newPromptTag}' vytvořena.`);
+              } catch (err: any) {
+                setStatusMsg(err.message);
+              } finally {
+                setBusy(false);
+              }
+            }}
+            className="py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 font-semibold"
+          >
+            Uložit novou verzi
+          </button>
+        </div>
+      </section>
+    </div>
+  );
+}

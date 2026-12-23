@@ -1,0 +1,96 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      TZ: UTC
+      POSTGRES_DB: ${POSTGRES_DB:-vibetrading}
+      POSTGRES_USER: ${POSTGRES_USER:-vibetrading}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_strong_password}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-vibetrading} -d ${POSTGRES_DB:-vibetrading}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      TZ: UTC
+      APP_ENV: ${APP_ENV:-production}
+      APP_SECRET: ${APP_SECRET}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-vibetrading}:${POSTGRES_PASSWORD:-changeme_strong_password}@postgres:5432/${POSTGRES_DB:-vibetrading}
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-}
+      FRONTEND_URL: ${FRONTEND_URL:-}
+      T212_ENV: ${T212_ENV:-sandbox}
+      DEV_AUTH_BYPASS: ${DEV_AUTH_BYPASS:-false}
+      GLOBAL_YFINANCE_MAX_TICKERS: ${GLOBAL_YFINANCE_MAX_TICKERS:-30}
+      PER_USER_MAX_TICKERS: ${PER_USER_MAX_TICKERS:-15}
+      ADMISSION_MAX_UTILIZATION_PCT: ${ADMISSION_MAX_UTILIZATION_PCT:-80}
+      MARKET_DATA_STALE_MINUTES: ${MARKET_DATA_STALE_MINUTES:-5}
+      SPLIT_BREAKER_GAP_PCT: ${SPLIT_BREAKER_GAP_PCT:-25}
+      LOG_RETENTION_DAYS: ${LOG_RETENTION_DAYS:-90}
+      AGY_PROFILES_ROOT: /data/agy
+      BACKUP_DIR: /data/backups
+    volumes:
+      - agy_profiles:/data/agy
+      - db_backups:/data/backups
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)\""]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 25s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - backend
+    ports:
+      - "${APP_PORT:-8080}:80"
+
+  db-backup:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      TZ: UTC
+      PGHOST: postgres
+      PGDATABASE: ${POSTGRES_DB:-vibetrading}
+      PGUSER: ${POSTGRES_USER:-vibetrading}
+      PGPASSWORD: ${POSTGRES_PASSWORD:-changeme_strong_password}
+    volumes:
+      - db_backups:/backups
+    entrypoint: >
+      /bin/sh -c '
+      while true; do
+        sleep 86400;
+        TS=$$(date -u +"%Y%m%dT%H%M%SZ");
+        pg_dump -Fc > "/backups/vibetrading_$${TS}.dump";
+        find /backups -name "vibetrading_*.dump" -mtime +14 -delete;
+      done'
+
+volumes:
+  pg_data:
+  agy_profiles:
+  db_backups:

@@ -1,0 +1,783 @@
+from __future__ import annotations
+
+import logging
+import uuid
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from sqlalchemy import desc, func, select, text
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import (
+    AccountMode,
+    ArenaSeason,
+    MarketCache,
+    Monitor,
+    OrderAuditLog,
+    PollTier,
+    PromptVersion,
+    ScheduledWakeup,
+    SeasonStatus,
+    SurvivalJournal,
+    TradeThesis,
+    VirtualCashBalance,
+    VirtualPosition,
+    WhitelistInstrument,
+    utcnow,
+)
+from app.db.session import get_engine, get_session_factory
+from app.evaluator.nightly import generate_post_mortem_lessons, run_nightly_evaluation_and_retention
+from app.llm_router.router import LLMRouter, RouterRunResult
+from app.market_data.worker import collect_active_global_tickers, fetch_and_cache_batch, fetch_rss_headlines
+from app.mcp_server.server import issue_scoped_mcp_token
+from app.notifications.dispatcher import send_notification
+from app.prompts.builder import build_hygienic_context, ensure_default_prompt_version
+from app.rate_limiter.admission import AdmissionController
+from app.t212_guard.guard import T212Guard, detect_overnight_split_gap
+from app.t212_guard.reconciler import reconcile_pending_orders
+
+logger = logging.getLogger(__name__)
+
+SCHEDULER_ADVISORY_LOCK_KEY = 847291042  # Constant 32-bit key for pg_advisory_lock
+
+_scheduler_state: dict[str, Any] = {
+    "running": False,
+    "last_heartbeat_at": None,
+    "advisory_lock_acquired": False,
+}
+
+
+def get_scheduler_health() -> dict[str, Any]:
+    return dict(_scheduler_state)
+
+
+async def build_season_hud(db: AsyncSession, season: ArenaSeason) -> dict[str, Any]:
+    guard = T212Guard()
+    now = utcnow()
+    ends = season.ends_at if season.ends_at.tzinfo else season.ends_at.replace(tzinfo=timezone.utc)
+    started = season.started_at if season.started_at.tzinfo else season.started_at.replace(tzinfo=timezone.utc)
+    days_elapsed = max(0, (now - started).days)
+    days_remaining = max(0, (ends - now).days)
+
+    equity_czk = await guard.compute_total_equity_czk(db, season)
+    initial = Decimal(season.initial_budget_czk)
+    pnl_czk = equity_czk - initial
+    pnl_pct = ((pnl_czk / initial) * Decimal("100")).quantize(Decimal("0.01")) if initial > 0 else Decimal("0")
+
+    cash_res = await db.execute(
+        select(VirtualCashBalance).where(VirtualCashBalance.season_id == season.id)
+    )
+    cash_pockets = [
+        {
+            "currency": c.currency,
+            "amount": str(c.amount),
+            "reserved_amount": str(c.reserved_amount),
+            "free": str(Decimal(c.amount) - Decimal(c.reserved_amount)),
+        }
+        for c in cash_res.scalars().all()
+    ]
+
+    pos_res = await db.execute(
+        select(VirtualPosition).where(
+            VirtualPosition.season_id == season.id,
+            VirtualPosition.quantity > 0,
+        )
+    )
+    positions = []
+    for p in pos_res.scalars().all():
+        mc_res = await db.execute(select(MarketCache).where(MarketCache.yf_ticker == p.yf_ticker))
+        mc = mc_res.scalar_one_or_none()
+        cur_price = Decimal(mc.price) if mc else Decimal(p.avg_entry_price)
+        positions.append(
+            {
+                "t212_ticker": p.t212_ticker,
+                "yf_ticker": p.yf_ticker,
+                "quantity": str(p.quantity),
+                "avg_entry_price": str(p.avg_entry_price),
+                "current_price": str(cur_price),
+                "currency": p.currency,
+                "stop_loss": str(p.stop_loss) if p.stop_loss is not None else None,
+                "take_profit": str(p.take_profit) if p.take_profit is not None else None,
+            }
+        )
+
+    return {
+        "season_id": season.id,
+        "season_name": season.name,
+        "season_number": season.season_number,
+        "mode": season.mode,
+        "status": season.status,
+        "autopilot_enabled": season.autopilot_enabled,
+        "duration_days": season.duration_days,
+        "day_current": min(season.duration_days, days_elapsed + 1),
+        "days_remaining": days_remaining,
+        "initial_budget_czk": str(initial),
+        "equity_czk": str(equity_czk),
+        "pnl_czk": str(pnl_czk),
+        "pnl_pct": str(pnl_pct),
+        "target_benchmark": season.target_benchmark,
+        "target_min_return_pct": str(season.target_min_return_pct),
+        "max_drawdown_pct": str(season.max_drawdown_pct),
+        "cash_pockets": cash_pockets,
+        "positions": positions,
+    }
+
+
+async def run_agent_cycle(
+    db: AsyncSession,
+    season: ArenaSeason,
+    is_bootstrap: bool = False,
+    priority: str = "routine",
+    dry_run: bool = False,
+    trigger_reason: str = "scheduled",
+) -> dict[str, Any]:
+    """Execute one complete AI cycle (HUD -> Context -> LLMRouter -> optional execution -> journal)."""
+    pv = await ensure_default_prompt_version(db)
+    if season.prompt_version_id:
+        pv_res = await db.execute(select(PromptVersion).where(PromptVersion.id == season.prompt_version_id))
+        custom_pv = pv_res.scalar_one_or_none()
+        if custom_pv is not None:
+            pv = custom_pv
+
+    hud = await build_season_hud(db, season)
+    admission = AdmissionController()
+    budgets = await admission.get_budget_overview(db, season.user_id)
+
+    wl_res = await db.execute(
+        select(WhitelistInstrument).where(WhitelistInstrument.season_id == season.id)
+    )
+    wl_items = list(wl_res.scalars().all())
+    yf_tickers = [w.yf_ticker for w in wl_items]
+
+    snapshots: list[dict[str, Any]] = []
+    snapshots_by_yf: dict[str, dict[str, Any]] = {}
+    if yf_tickers:
+        mc_res = await db.execute(select(MarketCache).where(MarketCache.yf_ticker.in_(yf_tickers)))
+        for mc in mc_res.scalars().all():
+            snap = {
+                "yf_ticker": mc.yf_ticker,
+                "price": str(mc.price),
+                "prev_close": str(mc.prev_close) if mc.prev_close is not None else None,
+                "currency": mc.currency,
+                "rsi_14": str(mc.rsi_14) if mc.rsi_14 is not None else None,
+                "atr_14": str(mc.atr_14) if mc.atr_14 is not None else None,
+                "sma_20": str(mc.sma_20) if mc.sma_20 is not None else None,
+                "sma_50": str(mc.sma_50) if mc.sma_50 is not None else None,
+                "news": mc.sanitized_news_json or [],
+            }
+            snapshots.append(snap)
+            snapshots_by_yf[mc.yf_ticker] = snap
+
+    if season.rss_feeds:
+        rss_items = await fetch_rss_headlines(season.rss_feeds)
+        if rss_items:
+            snapshots.append({"yf_ticker": "MACRO_RSS", "price": "0", "news": rss_items})
+
+    context_prompt = await build_hygienic_context(db, season, hud, snapshots, budgets)
+    sys_prompt = pv.bootstrap_prompt if is_bootstrap else pv.system_prompt
+    run_id = uuid.uuid4().hex[:12]
+    mcp_token = issue_scoped_mcp_token(season.user_id, season.id, run_id, dry_run=dry_run)
+
+    router = LLMRouter()
+    result: RouterRunResult = await router.execute_agent_decision(
+        db=db,
+        season=season,
+        system_prompt=sys_prompt,
+        context_prompt=context_prompt,
+        snapshots_by_yf=snapshots_by_yf,
+        mcp_token=mcp_token,
+        priority=priority,
+        prompt_version_tag=pv.version_tag,
+        dry_run=dry_run,
+        devil_advocate_prompt=pv.devil_advocate_prompt,
+    )
+
+    execution_result: dict[str, Any] | None = None
+    if result.ok and result.decision is not None and not dry_run:
+        dec = result.decision
+        approved = True
+        da_verdict = None
+        if dec.action == "BUY" and result.devil_advocate is not None:
+            approved = result.devil_advocate.approve_trade
+            da_verdict = result.devil_advocate.verdict_summary
+
+        thesis = TradeThesis(
+            user_id=season.user_id,
+            season_id=season.id,
+            t212_ticker=dec.t212_ticker,
+            yf_ticker=dec.yf_ticker,
+            action=dec.action,
+            executed=False,
+            entry_price=Decimal(str(dec.entry_price or 0)),
+            stop_loss=Decimal(str(dec.stop_loss)) if dec.stop_loss is not None else None,
+            take_profit=Decimal(str(dec.take_profit)) if dec.take_profit is not None else None,
+            horizon_days=dec.horizon_days,
+            confidence=Decimal(str(dec.confidence)),
+            bull_case=dec.bull_case,
+            bear_case=dec.bear_case,
+            devil_advocate_verdict=da_verdict,
+            invalidation_reason=dec.invalidation_reason,
+            provider=result.provider,
+            model_used=result.model_used,
+            prompt_version_tag=pv.version_tag,
+            grounding_status=result.grounding_status,
+            grounding_notes=result.grounding_notes,
+        )
+        db.add(thesis)
+        await db.flush()
+
+        guard = T212Guard()
+        if dec.action == "BUY" and approved and dec.amount_czk and dec.t212_ticker:
+            gres = await guard.buy_czk(
+                db=db,
+                season_id=season.id,
+                t212_ticker=dec.t212_ticker,
+                amount_czk=Decimal(str(dec.amount_czk)),
+                client_cycle_id=f"{run_id}-buy-{dec.t212_ticker}",
+                stop_loss=Decimal(str(dec.stop_loss)) if dec.stop_loss is not None else None,
+                take_profit=Decimal(str(dec.take_profit)) if dec.take_profit is not None else None,
+                thesis_id=thesis.id,
+            )
+            thesis.executed = gres.ok
+            execution_result = {"ok": gres.ok, "status_code": gres.status_code, "detail": gres.detail}
+        elif dec.action == "SELL" and dec.sell_quantity and dec.t212_ticker:
+            gres = await guard.sell_shares(
+                db=db,
+                season_id=season.id,
+                t212_ticker=dec.t212_ticker,
+                quantity=Decimal(str(dec.sell_quantity)),
+                client_cycle_id=f"{run_id}-sell-{dec.t212_ticker}",
+                reason=dec.journal_summary or trigger_reason,
+            )
+            thesis.executed = gres.ok
+            execution_result = {"ok": gres.ok, "status_code": gres.status_code, "detail": gres.detail}
+
+        if is_bootstrap:
+            season.bootstrap_completed = True
+
+        # Persist agent-proposed monitors & wakeups strictly through AdmissionController
+        wl_by_yf = {w.yf_ticker: w.t212_ticker for w in wl_items}
+        for mon_req in dec.monitors_to_upsert or []:
+            yf_tk = str(mon_req.get("ticker") or mon_req.get("yf_ticker") or "")
+            if not yf_tk:
+                continue
+            tier = str(mon_req.get("poll_tier", PollTier.NORMAL.value))
+            adm = await admission.check_monitor_admission(db, season.user_id, yf_tk, tier)
+            if adm.allowed:
+                db.add(
+                    Monitor(
+                        user_id=season.user_id,
+                        season_id=season.id,
+                        t212_ticker=wl_by_yf.get(yf_tk, yf_tk),
+                        yf_ticker=yf_tk,
+                        condition=str(mon_req.get("condition", "price_below")),
+                        threshold=Decimal(str(mon_req.get("threshold", "0"))),
+                        poll_tier=tier,
+                        cooldown_minutes=max(5, int(mon_req.get("cooldown_minutes", 60))),
+                        expires_at=utcnow() + timedelta(hours=max(1, min(int(mon_req.get("expires_in_hours", 48)), 720))),
+                        reason=str(mon_req.get("reason", "Agent decision")),
+                    )
+                )
+            else:
+                db.add(
+                    OrderAuditLog(
+                        user_id=season.user_id,
+                        season_id=season.id,
+                        action="MONITOR",
+                        t212_ticker=yf_tk,
+                        status_code=adm.error_code or "RATE_LIMIT_BUDGET_EXCEEDED",
+                        detail=adm.detail,
+                    )
+                )
+
+        for wu_req in dec.wakeups_to_schedule or []:
+            if not wu_req.get("run_at_utc"):
+                continue
+            adm_w = await admission.check_wakeup_admission(db, season.user_id)
+            if adm_w.allowed:
+                try:
+                    run_at = datetime.fromisoformat(str(wu_req["run_at_utc"]).replace("Z", "+00:00"))
+                    if run_at.tzinfo is None:
+                        run_at = run_at.replace(tzinfo=timezone.utc)
+                    db.add(
+                        ScheduledWakeup(
+                            user_id=season.user_id,
+                            season_id=season.id,
+                            run_at_utc=run_at,
+                            recurrence=wu_req.get("recurrence"),
+                            priority=str(wu_req.get("priority", "routine")),
+                            context_note=str(wu_req.get("context_note", "")),
+                        )
+                    )
+                except Exception:
+                    pass
+            else:
+                db.add(
+                    OrderAuditLog(
+                        user_id=season.user_id,
+                        season_id=season.id,
+                        action="WAKEUP",
+                        status_code=adm_w.error_code or "RATE_LIMIT_BUDGET_EXCEEDED",
+                        detail=adm_w.detail,
+                    )
+                )
+
+        db.add(
+            SurvivalJournal(
+                season_id=season.id,
+                entry_type="bootstrap" if is_bootstrap else "run",
+                summary=dec.journal_summary or f"{trigger_reason}: {dec.action} ({result.provider}/{result.model_used})",
+                hud_snapshot=hud,
+            )
+        )
+        await db.commit()
+
+    return {
+        "ok": result.ok,
+        "dry_run": dry_run,
+        "deferred": result.deferred,
+        "provider": result.provider,
+        "model_used": result.model_used,
+        "grounding_status": result.grounding_status,
+        "grounding_notes": result.grounding_notes,
+        "decision": result.decision.model_dump() if result.decision else None,
+        "devil_advocate": result.devil_advocate.model_dump() if result.devil_advocate else None,
+        "execution": execution_result,
+        "error": result.error,
+        "prompt_preview": context_prompt if dry_run else None,
+        "raw_outputs": result.raw_outputs if dry_run else None,
+    }
+
+
+async def evaluate_zero_token_monitors(db: AsyncSession) -> list[dict[str, Any]]:
+    """Evaluate all active 0-token monitors; auto_sl/auto_tp ONLY execute on regularMarketPrice in regular hours."""
+    now = utcnow()
+    guard = T212Guard()
+    events: list[dict[str, Any]] = []
+
+    mon_res = await db.execute(select(Monitor).where(Monitor.is_active.is_(True)))
+    monitors = list(mon_res.scalars().all())
+
+    for mon in monitors:
+        exp = mon.expires_at if mon.expires_at.tzinfo else mon.expires_at.replace(tzinfo=timezone.utc)
+        if now >= exp:
+            mon.is_active = False
+            continue
+
+        if mon.last_triggered_at is not None:
+            last = mon.last_triggered_at if mon.last_triggered_at.tzinfo else mon.last_triggered_at.replace(tzinfo=timezone.utc)
+            if (now - last) < timedelta(minutes=mon.cooldown_minutes):
+                continue
+
+        mc_res = await db.execute(select(MarketCache).where(MarketCache.yf_ticker == mon.yf_ticker))
+        mc = mc_res.scalar_one_or_none()
+        if mc is None:
+            continue
+
+        s_res = await db.execute(select(ArenaSeason).where(ArenaSeason.id == mon.season_id))
+        season = s_res.scalar_one_or_none()
+        if season is None or season.status in (SeasonStatus.PAUSED.value, SeasonStatus.COMPLETED.value):
+            continue
+
+        price = Decimal(mc.price)
+        threshold = Decimal(mon.threshold)
+
+        # Deterministic 0-token SL / TP: strictly during regular market hours only
+        if mon.condition in ("auto_sl", "auto_tp"):
+            if not mc.is_regular_market_hours:
+                continue
+
+            # Split Circuit Breaker (>25% overnight gap pauses auto_sl)
+            if mon.condition == "auto_sl" and detect_overnight_split_gap(price, mc.prev_close):
+                wl_res = await db.execute(
+                    select(WhitelistInstrument).where(
+                        WhitelistInstrument.season_id == season.id,
+                        WhitelistInstrument.t212_ticker == mon.t212_ticker,
+                    )
+                )
+                inst = wl_res.scalar_one_or_none()
+                if inst is not None and mc.prev_close is not None:
+                    await guard.trigger_split_breaker(db, season, inst, price, Decimal(mc.prev_close))
+                    events.append({"event": "split_breaker", "ticker": mon.t212_ticker})
+                continue
+
+            triggered = (mon.condition == "auto_sl" and price <= threshold) or (
+                mon.condition == "auto_tp" and price >= threshold
+            )
+            if triggered:
+                pos_res = await db.execute(
+                    select(VirtualPosition).where(
+                        VirtualPosition.season_id == season.id,
+                        VirtualPosition.t212_ticker == mon.t212_ticker,
+                        VirtualPosition.quantity > 0,
+                    )
+                )
+                pos = pos_res.scalar_one_or_none()
+                if pos is not None:
+                    res = await guard.sell_shares(
+                        db=db,
+                        season_id=season.id,
+                        t212_ticker=mon.t212_ticker,
+                        quantity=Decimal(pos.quantity),
+                        client_cycle_id=f"{mon.condition}-{mon.id}-{int(now.timestamp())}",
+                        reason=f"0-token {mon.condition} triggered @ {price} (threshold {threshold})",
+                        action_label=mon.condition.upper(),
+                    )
+                    mon.last_triggered_at = now
+                    mon.is_active = False
+                    events.append({"event": mon.condition, "ticker": mon.t212_ticker, "ok": res.ok})
+            continue
+
+        # Standard agent wakeup price monitors
+        triggered = (mon.condition == "price_above" and price >= threshold) or (
+            mon.condition == "price_below" and price <= threshold
+        )
+        if triggered and season.status == SeasonStatus.ACTIVE.value:
+            mon.last_triggered_at = now
+            db.add(
+                ScheduledWakeup(
+                    user_id=mon.user_id,
+                    season_id=mon.season_id,
+                    run_at_utc=now,
+                    priority="routine",
+                    context_note=f"Monitor triggered: {mon.yf_ticker} {mon.condition} {threshold} (current {price})",
+                    status="pending",
+                )
+            )
+            events.append({"event": "monitor_wakeup", "ticker": mon.yf_ticker})
+
+    await db.commit()
+    return events
+
+
+async def check_season_lifecycle_and_autopilot(db: AsyncSession) -> list[str]:
+    """Close expired seasons (based on configurable duration_days) and auto-rollover if autopilot_enabled=True."""
+    now = utcnow()
+    rolled_over: list[str] = []
+
+    res = await db.execute(
+        select(ArenaSeason).where(
+            ArenaSeason.status.in_([SeasonStatus.ACTIVE.value, SeasonStatus.KILL_SWITCHED.value])
+        )
+    )
+    for season in res.scalars().all():
+        ends = season.ends_at if season.ends_at.tzinfo else season.ends_at.replace(tzinfo=timezone.utc)
+        if now < ends:
+            continue
+
+        # Close current season
+        season.status = SeasonStatus.COMPLETED.value
+        lessons = await generate_post_mortem_lessons(db, season)
+        season.post_mortem_lessons = lessons
+        await send_notification(
+            db,
+            user_id=season.user_id,
+            level="info",
+            title=f"Sezóna #{season.season_number} dokončena ({season.name})",
+            message=(
+                f"Sezóna ({season.duration_days} dní) byla uzavřena a post-mortem ponaučení uloženo."
+                + (" Autopilot automaticky spouští další sezónu." if season.autopilot_enabled else "")
+            ),
+        )
+
+        if season.autopilot_enabled:
+            next_season = await rollover_to_next_season(db, season, lessons)
+            rolled_over.append(next_season.id)
+
+    await db.commit()
+    return rolled_over
+
+
+async def rollover_to_next_season(
+    db: AsyncSession,
+    prev_season: ArenaSeason,
+    lessons: list[str],
+    next_duration_days: int | None = None,
+) -> ArenaSeason:
+    """Create Season N+1 inheriting duration_days (unless overridden), whitelist, cash/positions, and post-mortem lessons."""
+    now = utcnow()
+    duration = next_duration_days or prev_season.duration_days
+
+    new_season = ArenaSeason(
+        user_id=prev_season.user_id,
+        name=prev_season.name,
+        season_number=prev_season.season_number + 1,
+        mode=prev_season.mode,
+        autopilot_enabled=prev_season.autopilot_enabled,
+        autopilot_reset_cash_on_paper=prev_season.autopilot_reset_cash_on_paper,
+        duration_days=duration,
+        started_at=now,
+        ends_at=now + timedelta(days=duration),
+        initial_budget_czk=prev_season.initial_budget_czk,
+        target_benchmark=prev_season.target_benchmark,
+        target_min_return_pct=prev_season.target_min_return_pct,
+        max_drawdown_pct=prev_season.max_drawdown_pct,
+        max_position_pct=prev_season.max_position_pct,
+        max_sector_pct=prev_season.max_sector_pct,
+        max_currency_pct=prev_season.max_currency_pct,
+        max_risk_per_trade_pct=prev_season.max_risk_per_trade_pct,
+        min_trade_czk=prev_season.min_trade_czk,
+        max_trades_per_day=prev_season.max_trades_per_day,
+        keep_native_currency_on_sell=prev_season.keep_native_currency_on_sell,
+        status=SeasonStatus.ACTIVE.value,
+        prompt_version_id=prev_season.prompt_version_id,
+        post_mortem_lessons=lessons[:8],
+        bootstrap_completed=False,
+        rss_feeds=prev_season.rss_feeds,
+    )
+    db.add(new_season)
+    await db.flush()
+
+    # Copy whitelist
+    wl_res = await db.execute(
+        select(WhitelistInstrument).where(WhitelistInstrument.season_id == prev_season.id)
+    )
+    for w in wl_res.scalars().all():
+        db.add(
+            WhitelistInstrument(
+                season_id=new_season.id,
+                t212_ticker=w.t212_ticker,
+                yf_ticker=w.yf_ticker,
+                display_name=w.display_name,
+                currency=w.currency,
+                sector=w.sector,
+                quantity_precision=w.quantity_precision,
+                unlocked_user_shares=w.unlocked_user_shares,
+            )
+        )
+
+    # Carry over cash & positions (or reset cash on paper if configured)
+    if prev_season.mode == AccountMode.VIRTUAL_OVERRIDE.value and prev_season.autopilot_reset_cash_on_paper:
+        db.add(
+            VirtualCashBalance(
+                season_id=new_season.id,
+                currency="CZK",
+                amount=prev_season.initial_budget_czk,
+                reserved_amount=Decimal("0"),
+            )
+        )
+    else:
+        cash_res = await db.execute(
+            select(VirtualCashBalance).where(VirtualCashBalance.season_id == prev_season.id)
+        )
+        for c in cash_res.scalars().all():
+            db.add(
+                VirtualCashBalance(
+                    season_id=new_season.id,
+                    currency=c.currency,
+                    amount=c.amount,
+                    reserved_amount=Decimal("0"),
+                )
+            )
+        pos_res = await db.execute(
+            select(VirtualPosition).where(
+                VirtualPosition.season_id == prev_season.id,
+                VirtualPosition.quantity > 0,
+            )
+        )
+        for p in pos_res.scalars().all():
+            db.add(
+                VirtualPosition(
+                    season_id=new_season.id,
+                    t212_ticker=p.t212_ticker,
+                    yf_ticker=p.yf_ticker,
+                    quantity=p.quantity,
+                    avg_entry_price=p.avg_entry_price,
+                    currency=p.currency,
+                    stop_loss=p.stop_loss,
+                    take_profit=p.take_profit,
+                    latest_thesis_id=p.latest_thesis_id,
+                )
+            )
+
+    # Schedule immediate Day 0 Bootstrap wakeup for the new season
+    db.add(
+        ScheduledWakeup(
+            user_id=new_season.user_id,
+            season_id=new_season.id,
+            run_at_utc=now,
+            priority="routine",
+            context_note="Auto-Bootstrap Day 0 (Autopilot rollover)",
+            status="pending",
+        )
+    )
+    await db.flush()
+    return new_season
+
+
+class ArenaScheduler:
+    def __init__(self) -> None:
+        self.scheduler = AsyncIOScheduler(timezone="UTC")
+        self._lock_conn: Any = None
+
+    async def start(self) -> None:
+        # Hold a dedicated PostgreSQL connection for pg_advisory_lock for the entire scheduler lifetime
+        try:
+            engine = get_engine()
+            if engine.dialect.name == "postgresql":
+                self._lock_conn = await engine.connect()
+                res = await self._lock_conn.execute(
+                    text("SELECT pg_try_advisory_lock(:key)"),
+                    {"key": SCHEDULER_ADVISORY_LOCK_KEY},
+                )
+                acquired = bool(res.scalar())
+                _scheduler_state["advisory_lock_acquired"] = acquired
+                if not acquired:
+                    await self._lock_conn.close()
+                    self._lock_conn = None
+                    logger.warning("Another scheduler instance holds pg_advisory_lock; skipping start.")
+                    return
+        except Exception as exc:
+            logger.info("Advisory lock check skipped (non-Postgres or local dev): %s", exc)
+
+        self.scheduler.add_job(self._tick_market_and_monitors, "interval", seconds=60, id="market_monitors", replace_existing=True)
+        self.scheduler.add_job(self._tick_wakeups_and_lifecycle, "interval", seconds=60, id="wakeups_lifecycle", replace_existing=True)
+        self.scheduler.add_job(self._tick_nightly, "cron", hour=22, minute=30, id="nightly_eval", replace_existing=True)
+        self.scheduler.start()
+        _scheduler_state["running"] = True
+        _scheduler_state["last_heartbeat_at"] = utcnow()
+        logger.info("ArenaScheduler started (UTC).")
+
+    async def stop_async(self) -> None:
+        if self.scheduler.running:
+            self.scheduler.shutdown(wait=False)
+        if self._lock_conn is not None:
+            try:
+                await self._lock_conn.close()
+            except Exception:
+                pass
+            self._lock_conn = None
+        _scheduler_state["running"] = False
+        _scheduler_state["advisory_lock_acquired"] = False
+
+    def stop(self) -> None:
+        if self.scheduler.running:
+            self.scheduler.shutdown(wait=False)
+        _scheduler_state["running"] = False
+
+    async def _tick_market_and_monitors(self) -> None:
+        _scheduler_state["last_heartbeat_at"] = utcnow()
+        factory = get_session_factory()
+        async with factory() as db:
+            tickers = await collect_active_global_tickers(db)
+            if tickers:
+                await fetch_and_cache_batch(db, tickers, refresh_daily=False)
+            await evaluate_zero_token_monitors(db)
+
+    async def _tick_wakeups_and_lifecycle(self) -> None:
+        _scheduler_state["last_heartbeat_at"] = utcnow()
+        now = utcnow()
+        factory = get_session_factory()
+        async with factory() as db:
+            await check_season_lifecycle_and_autopilot(db)
+
+            # Watchdog & reconciliation: check active seasons
+            active_res = await db.execute(
+                select(ArenaSeason).where(ArenaSeason.status == SeasonStatus.ACTIVE.value)
+            )
+            for season in active_res.scalars().all():
+                if season.mode != AccountMode.VIRTUAL_OVERRIDE.value:
+                    try:
+                        await reconcile_pending_orders(db, season)
+                    except Exception as exc:
+                        logger.warning("Pending order reconciliation failed for season %s: %s", season.id, exc)
+
+                if not season.bootstrap_completed and season.autopilot_enabled:
+                    await run_agent_cycle(db, season, is_bootstrap=True, trigger_reason="autopilot_bootstrap")
+                    continue
+
+                # Check pending wakeups due now
+                wu_res = await db.execute(
+                    select(ScheduledWakeup).where(
+                        ScheduledWakeup.season_id == season.id,
+                        ScheduledWakeup.status.in_(["pending", "deferred"]),
+                        ScheduledWakeup.run_at_utc <= now,
+                    )
+                )
+                for wu in wu_res.scalars().all():
+                    wu.status = "executed"
+                    await db.flush()
+                    await run_agent_cycle(
+                        db,
+                        season,
+                        is_bootstrap=not season.bootstrap_completed,
+                        priority=wu.priority,
+                        trigger_reason=wu.context_note or "scheduled_wakeup",
+                    )
+
+                # Watchdog: if trading weekday & >24h with 0 pending wakeups and 0 price monitors, wake agent
+                await ensure_watchdog_wakeup(db, season, now)
+
+
+async def ensure_watchdog_wakeup(db: AsyncSession, season: ArenaSeason, now: datetime | None = None) -> bool:
+    """Schedule a watchdog wakeup if an active season has been silent >24h on a weekday with no planned actions."""
+    now = now or utcnow()
+    if now.weekday() >= 5:  # Saturday / Sunday
+        return False
+    if season.status != SeasonStatus.ACTIVE.value or not season.bootstrap_completed:
+        return False
+
+    pending_cnt = int(
+        (
+            await db.execute(
+                select(func.count(ScheduledWakeup.id)).where(
+                    ScheduledWakeup.season_id == season.id,
+                    ScheduledWakeup.status.in_(["pending", "deferred"]),
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    mon_cnt = int(
+        (
+            await db.execute(
+                select(func.count(Monitor.id)).where(
+                    Monitor.season_id == season.id,
+                    Monitor.is_active.is_(True),
+                    Monitor.condition.in_(["price_above", "price_below"]),
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    if pending_cnt > 0 or mon_cnt > 0:
+        return False
+
+    last_j = (
+        await db.execute(
+            select(SurvivalJournal)
+            .where(SurvivalJournal.season_id == season.id)
+            .order_by(desc(SurvivalJournal.created_at))
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if last_j is not None:
+        last_ts = last_j.created_at if last_j.created_at.tzinfo else last_j.created_at.replace(tzinfo=timezone.utc)
+        if (now - last_ts) < timedelta(hours=24):
+            return False
+
+    db.add(
+        ScheduledWakeup(
+            user_id=season.user_id,
+            season_id=season.id,
+            run_at_utc=now,
+            priority="routine",
+            context_note="Watchdog wakeup: >24h without active price monitors or scheduled wakeups",
+            status="pending",
+        )
+    )
+    await db.commit()
+    return True
+
+    async def _tick_nightly(self) -> None:
+        factory = get_session_factory()
+        async with factory() as db:
+            tickers = await collect_active_global_tickers(db)
+            if tickers:
+                await fetch_and_cache_batch(db, tickers, refresh_daily=True)
+            await run_nightly_evaluation_and_retention(db)
+
+
+arena_scheduler = ArenaScheduler()

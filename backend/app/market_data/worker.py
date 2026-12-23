@@ -1,0 +1,344 @@
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+import re
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+
+import feedparser
+import pandas as pd
+import yfinance as yf
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import get_settings
+from app.db.models import ArenaSeason, MarketCache, Monitor, SeasonStatus, WhitelistInstrument, utcnow
+from app.notifications.dispatcher import send_notification
+
+logger = logging.getLogger(__name__)
+
+FX_PAIRS = ["USDCZK=X", "EURCZK=X", "GBPCZK=X"]
+
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_MARKDOWN_RE = re.compile(r"[`*_#\[\]()]")
+_WHITESPACE_RE = re.compile(r"\s+")
+
+# Runtime state for /health & backoff
+_market_worker_state: dict[str, Any] = {
+    "last_successful_batch_at": None,
+    "consecutive_failures": 0,
+    "backoff_until": None,
+}
+
+
+def get_market_worker_health() -> dict[str, Any]:
+    return dict(_market_worker_state)
+
+
+def normalize_currency_and_price(
+    price: Decimal,
+    currency: str | None,
+    prev_close: Decimal | None = None,
+) -> tuple[Decimal, str, Decimal | None]:
+    """Normalize London pence subunits (GBp / GBX) to GBP by dividing by 100."""
+    cur = (currency or "USD").strip()
+    if cur in ("GBp", "GBX", "GBx"):
+        norm_price = (price / Decimal("100")).quantize(Decimal("0.000001"))
+        norm_prev = (
+            (prev_close / Decimal("100")).quantize(Decimal("0.000001"))
+            if prev_close is not None
+            else None
+        )
+        return norm_price, "GBP", norm_prev
+    return price, cur.upper(), prev_close
+
+
+def sanitize_news_text(raw: str, max_len: int = 200) -> str:
+    """Strip HTML, markdown control chars, and truncate to mitigate indirect prompt injection."""
+    if not raw:
+        return ""
+    text = html.unescape(raw)
+    text = _HTML_TAG_RE.sub(" ", text)
+    text = _MARKDOWN_RE.sub("", text)
+    text = text.replace("<untrusted_market_news>", "").replace("</untrusted_market_news>", "")
+    text = _WHITESPACE_RE.sub(" ", text).strip()
+    if len(text) > max_len:
+        text = text[: max_len - 1].rstrip() + "…"
+    return text
+
+
+def is_price_stale(fetched_at: datetime | None, is_regular_market_hours: bool) -> bool:
+    if fetched_at is None:
+        return True
+    if not is_regular_market_hours:
+        return False
+    settings = get_settings()
+    if fetched_at.tzinfo is None:
+        fetched_at = fetched_at.replace(tzinfo=timezone.utc)
+    return (utcnow() - fetched_at) > timedelta(minutes=settings.market_data_stale_minutes)
+
+
+def _compute_indicators_sync(df: pd.DataFrame) -> dict[str, Decimal | None]:
+    """Compute RSI(14), ATR(14), SMA(20), SMA(50) deterministically in Python."""
+    if df is None or df.empty or len(df) < 15:
+        return {"rsi_14": None, "atr_14": None, "sma_20": None, "sma_50": None}
+
+    close = df["Close"].dropna()
+    high = df["High"].dropna()
+    low = df["Low"].dropna()
+
+    # RSI(14)
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(window=14).mean()
+    loss = (-delta.clip(upper=0)).rolling(window=14).mean()
+    rs = gain / loss.replace(0, pd.NA)
+    rsi_series = 100 - (100 / (1 + rs))
+    rsi_val = rsi_series.iloc[-1] if not rsi_series.empty and pd.notna(rsi_series.iloc[-1]) else None
+
+    # ATR(14)
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [
+            (high - low).abs(),
+            (high - prev_close).abs(),
+            (low - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    atr_series = tr.rolling(window=14).mean()
+    atr_val = atr_series.iloc[-1] if not atr_series.empty and pd.notna(atr_series.iloc[-1]) else None
+
+    sma20 = close.rolling(window=20).mean().iloc[-1] if len(close) >= 20 else None
+    sma50 = close.rolling(window=50).mean().iloc[-1] if len(close) >= 50 else None
+
+    def _to_dec(val: Any) -> Decimal | None:
+        if val is None or pd.isna(val):
+            return None
+        return Decimal(str(round(float(val), 6)))
+
+    return {
+        "rsi_14": _to_dec(rsi_val),
+        "atr_14": _to_dec(atr_val),
+        "sma_20": _to_dec(sma20),
+        "sma_50": _to_dec(sma50),
+    }
+
+
+def _fetch_batch_sync(tickers: list[str], refresh_daily: bool = False) -> dict[str, dict[str, Any]]:
+    """Synchronous yfinance fetch — ALWAYS run inside asyncio.to_thread."""
+    if not tickers:
+        return {}
+
+    unique_tickers = sorted(set(tickers))
+    results: dict[str, dict[str, Any]] = {}
+
+    yf_objs = yf.Tickers(" ".join(unique_tickers))
+    daily_df = None
+    if refresh_daily:
+        try:
+            daily_df = yf.download(
+                tickers=unique_tickers,
+                period="3mo",
+                interval="1d",
+                auto_adjust=False,
+                actions=True,
+                group_by="ticker",
+                progress=False,
+                threads=False,
+            )
+        except Exception as exc:
+            logger.warning("yfinance daily OHLCV batch download failed: %s", exc)
+
+    for sym in unique_tickers:
+        try:
+            tk = yf_objs.tickers.get(sym)
+            if tk is None:
+                continue
+            info = getattr(tk, "info", {}) or {}
+            fast = getattr(tk, "fast_info", None)
+
+            raw_price = info.get("regularMarketPrice")
+            if raw_price is None and fast is not None:
+                raw_price = getattr(fast, "last_price", None)
+            if raw_price is None:
+                continue
+
+            raw_prev = info.get("regularMarketPreviousClose") or info.get("previousClose")
+            if raw_prev is None and fast is not None:
+                raw_prev = getattr(fast, "previous_close", None)
+
+            raw_currency = info.get("currency") or (getattr(fast, "currency", None) if fast else None) or "USD"
+            market_state = str(info.get("marketState") or "").upper()
+            is_regular = market_state == "REGULAR"
+
+            price_dec = Decimal(str(raw_price))
+            prev_dec = Decimal(str(raw_prev)) if raw_prev is not None else None
+            price_dec, norm_cur, prev_dec = normalize_currency_and_price(price_dec, raw_currency, prev_dec)
+
+            indicators: dict[str, Decimal | None] = {}
+            if refresh_daily and daily_df is not None and not daily_df.empty:
+                sub_df = daily_df[sym] if isinstance(daily_df.columns, pd.MultiIndex) and sym in daily_df.columns.levels[0] else daily_df
+                raw_ind = _compute_indicators_sync(sub_df)
+                if raw_currency in ("GBp", "GBX", "GBx"):
+                    for k in ("atr_14", "sma_20", "sma_50"):
+                        if raw_ind.get(k) is not None:
+                            raw_ind[k] = (raw_ind[k] / Decimal("100")).quantize(Decimal("0.000001"))  # type: ignore[operator]
+                indicators = raw_ind
+
+            # Sanitized Yahoo Finance news
+            sanitized_news: list[dict[str, str]] = []
+            try:
+                raw_news = getattr(tk, "news", None) or []
+                for item in raw_news[:5]:
+                    content = item.get("content") if isinstance(item, dict) else None
+                    title = (content.get("title") if isinstance(content, dict) else None) or item.get("title", "")
+                    if title:
+                        sanitized_news.append({"source": "yfinance", "title": sanitize_news_text(str(title))})
+            except Exception:
+                pass
+
+            results[sym] = {
+                "price": price_dec,
+                "prev_close": prev_dec,
+                "currency": norm_cur,
+                "is_regular_market_hours": is_regular,
+                "indicators": indicators,
+                "news": sanitized_news,
+            }
+        except Exception as exc:
+            logger.warning("Failed processing ticker %s: %s", sym, exc)
+
+    return results
+
+
+def _fetch_rss_sync(feed_urls: list[str], max_items: int = 8) -> list[dict[str, str]]:
+    """Synchronous RSS parser — ALWAYS run inside asyncio.to_thread."""
+    items: list[dict[str, str]] = []
+    for url in feed_urls[:5]:
+        try:
+            parsed = feedparser.parse(url)
+            for entry in parsed.entries[:3]:
+                title = sanitize_news_text(str(entry.get("title", "")))
+                if title:
+                    items.append({"source": "rss", "title": title})
+                if len(items) >= max_items:
+                    return items
+        except Exception as exc:
+            logger.warning("RSS feed %s failed: %s", url, exc)
+    return items
+
+
+async def fetch_rss_headlines(feed_urls: list[str]) -> list[dict[str, str]]:
+    if not feed_urls:
+        return []
+    return await asyncio.to_thread(_fetch_rss_sync, feed_urls)
+
+
+async def fetch_and_cache_batch(
+    db: AsyncSession,
+    tickers: list[str],
+    refresh_daily: bool = False,
+) -> dict[str, MarketCache]:
+    """Non-blocking global yfinance batch fetch with backoff & DB cache upsert."""
+    now = utcnow()
+    backoff_until = _market_worker_state.get("backoff_until")
+    if backoff_until is not None and now < backoff_until:
+        logger.info("Skipping yfinance batch due to active backoff until %s", backoff_until)
+        return {}
+
+    all_symbols = sorted(set(tickers) | set(FX_PAIRS))
+    try:
+        data = await asyncio.to_thread(_fetch_batch_sync, all_symbols, refresh_daily)
+        if not data and all_symbols:
+            raise RuntimeError("Empty response from yfinance batch")
+        _market_worker_state["last_successful_batch_at"] = now
+        _market_worker_state["consecutive_failures"] = 0
+        _market_worker_state["backoff_until"] = None
+    except Exception as exc:
+        failures = _market_worker_state["consecutive_failures"] + 1
+        _market_worker_state["consecutive_failures"] = failures
+        if failures >= 3:
+            backoff_seconds = min(900, 60 * (2 ** (failures - 3)))
+            _market_worker_state["backoff_until"] = now + timedelta(seconds=backoff_seconds)
+            if failures == 3:
+                try:
+                    uid_res = await db.execute(
+                        select(ArenaSeason.user_id)
+                        .where(ArenaSeason.status == SeasonStatus.ACTIVE.value)
+                        .distinct()
+                    )
+                    for uid in uid_res.scalars().all():
+                        await send_notification(
+                            db,
+                            user_id=uid,
+                            level="warning",
+                            title="Výpadek tržních dat (yfinance)",
+                            message=(
+                                f"3 po sobě jdoucí chyby yfinance ({exc}). "
+                                f"Aktivován exponenciální backoff ({backoff_seconds}s) a Staleness Gate."
+                            ),
+                        )
+                    await db.commit()
+                except Exception:
+                    pass
+        logger.error("yfinance batch failed (%d consecutive): %s", failures, exc)
+        return {}
+
+    updated: dict[str, MarketCache] = {}
+    for sym, payload in data.items():
+        res = await db.execute(select(MarketCache).where(MarketCache.yf_ticker == sym))
+        row = res.scalar_one_or_none()
+        if row is None:
+            row = MarketCache(yf_ticker=sym, price=payload["price"])
+            db.add(row)
+
+        row.price = payload["price"]
+        row.prev_close = payload["prev_close"]
+        row.currency = payload["currency"]
+        row.is_regular_market_hours = payload["is_regular_market_hours"]
+        row.fetched_at = now
+        if payload["news"]:
+            row.sanitized_news_json = payload["news"]
+        ind = payload["indicators"]
+        if ind:
+            row.rsi_14 = ind.get("rsi_14")
+            row.atr_14 = ind.get("atr_14")
+            row.sma_20 = ind.get("sma_20")
+            row.sma_50 = ind.get("sma_50")
+            row.daily_ohlcv_updated_at = now
+        updated[sym] = row
+
+    await db.commit()
+    return updated
+
+
+async def get_fx_rate_to_czk(db: AsyncSession, currency: str) -> Decimal:
+    cur = currency.upper()
+    if cur == "CZK":
+        return Decimal("1")
+    pair = f"{cur}CZK=X"
+    res = await db.execute(select(MarketCache).where(MarketCache.yf_ticker == pair))
+    row = res.scalar_one_or_none()
+    if row is not None and row.price > 0:
+        return Decimal(row.price)
+    # Conservative defaults if FX cache has not been populated yet in sandbox
+    defaults = {
+        "USD": Decimal("23.50"),
+        "EUR": Decimal("25.20"),
+        "GBP": Decimal("29.80"),
+    }
+    return defaults.get(cur, Decimal("23.50"))
+
+
+async def collect_active_global_tickers(db: AsyncSession) -> list[str]:
+    """Coalesce all active tickers across all users (whitelist + active monitors)."""
+    wl_res = await db.execute(select(WhitelistInstrument.yf_ticker).distinct())
+    mon_res = await db.execute(
+        select(Monitor.yf_ticker).where(Monitor.is_active.is_(True)).distinct()
+    )
+    tickers = set(wl_res.scalars().all()) | set(mon_res.scalars().all())
+    settings = get_settings()
+    return sorted(tickers)[: settings.global_yfinance_max_tickers]

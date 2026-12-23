@@ -4,12 +4,13 @@ import base64
 import hashlib
 import secrets
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
 from itsdangerous import BadSignature, URLSafeTimedSerializer
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -45,7 +46,7 @@ async def _fetch_oidc_metadata(issuer_url: str) -> dict[str, Any]:
 async def _get_or_create_user(
     db: AsyncSession, oidc_sub: str, email: str, display_name: str
 ) -> User:
-    res = await db.execute(select(User).where(User.oidc_sub == oidc_sub))
+    res = await db.execute(select(User).where(or_(User.oidc_sub == oidc_sub, User.email == email)))
     user = res.scalar_one_or_none()
     if user is None:
         user = User(oidc_sub=oidc_sub, email=email, display_name=display_name or email)
@@ -53,6 +54,10 @@ async def _get_or_create_user(
         await db.flush()
         # Ensure default QuotaPolicy exists for every new user
         db.add(QuotaPolicy(user_id=user.id))
+        await db.commit()
+        await db.refresh(user)
+    elif user.oidc_sub != oidc_sub:
+        user.oidc_sub = oidc_sub
         await db.commit()
         await db.refresh(user)
     return user
@@ -96,20 +101,26 @@ async def login(response: Response):
     if not settings.oidc_issuer_url or not settings.oidc_client_id:
         raise HTTPException(status_code=503, detail="Authentik OIDC is not configured")
 
-    meta = await _fetch_oidc_metadata(settings.oidc_issuer_url)
+    try:
+        meta = await _fetch_oidc_metadata(settings.oidc_issuer_url)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to fetch Authentik OIDC discovery metadata: {exc}") from exc
+
     state = secrets.token_urlsafe(24)
     verifier, challenge = _pkce_pair()
 
-    auth_url = (
-        f"{meta['authorization_endpoint']}"
-        f"?response_type=code"
-        f"&client_id={settings.oidc_client_id}"
-        f"&redirect_uri={settings.oidc_redirect_uri}"
-        f"&scope=openid%20profile%20email"
-        f"&state={state}"
-        f"&code_challenge={challenge}"
-        f"&code_challenge_method=S256"
+    query = urlencode(
+        {
+            "response_type": "code",
+            "client_id": settings.oidc_client_id,
+            "redirect_uri": settings.oidc_redirect_uri,
+            "scope": "openid profile email",
+            "state": state,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        }
     )
+    auth_url = f"{meta['authorization_endpoint']}?{query}"
     redirect = RedirectResponse(url=auth_url, status_code=302)
     signed_state = _serializer().dumps({"state": state, "verifier": verifier})
     redirect.set_cookie(
@@ -125,11 +136,17 @@ async def login(response: Response):
 
 @router.get("/callback")
 async def callback(
-    code: str,
-    state: str,
     request: Request,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
     db: AsyncSession = Depends(get_db),
 ):
+    if error:
+        raise HTTPException(status_code=400, detail=f"OIDC provider returned error: {error}")
+    if not code or not state:
+        raise HTTPException(status_code=400, detail="Missing code or state parameter")
+
     settings = get_settings()
     raw_state = request.cookies.get(OIDC_STATE_COOKIE)
     if not raw_state:
@@ -142,28 +159,31 @@ async def callback(
     if saved.get("state") != state:
         raise HTTPException(status_code=400, detail="OIDC state mismatch")
 
-    meta = await _fetch_oidc_metadata(settings.oidc_issuer_url)
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        token_resp = await client.post(
-            meta["token_endpoint"],
-            data={
-                "grant_type": "authorization_code",
-                "code": code,
-                "redirect_uri": settings.oidc_redirect_uri,
-                "client_id": settings.oidc_client_id,
-                "client_secret": settings.oidc_client_secret,
-                "code_verifier": saved["verifier"],
-            },
-        )
-        token_resp.raise_for_status()
-        tokens = token_resp.json()
+    try:
+        meta = await _fetch_oidc_metadata(settings.oidc_issuer_url)
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            token_resp = await client.post(
+                meta["token_endpoint"],
+                data={
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": settings.oidc_redirect_uri,
+                    "client_id": settings.oidc_client_id,
+                    "client_secret": settings.oidc_client_secret,
+                    "code_verifier": saved["verifier"],
+                },
+            )
+            token_resp.raise_for_status()
+            tokens = token_resp.json()
 
-        userinfo_resp = await client.get(
-            meta["userinfo_endpoint"],
-            headers={"Authorization": f"Bearer {tokens['access_token']}"},
-        )
-        userinfo_resp.raise_for_status()
-        info = userinfo_resp.json()
+            userinfo_resp = await client.get(
+                meta["userinfo_endpoint"],
+                headers={"Authorization": f"Bearer {tokens['access_token']}"},
+            )
+            userinfo_resp.raise_for_status()
+            info = userinfo_resp.json()
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"OIDC token/userinfo exchange failed: {exc}") from exc
 
     user = await _get_or_create_user(
         db=db,
@@ -172,7 +192,8 @@ async def callback(
         display_name=str(info.get("name") or info.get("preferred_username") or ""),
     )
 
-    redirect = RedirectResponse(url=settings.frontend_url, status_code=302)
+    redirect_target = settings.frontend_url.rstrip("/") or "/"
+    redirect = RedirectResponse(url=redirect_target, status_code=302)
     session_token = _serializer().dumps({"user_id": user.id})
     redirect.set_cookie(
         SESSION_COOKIE,

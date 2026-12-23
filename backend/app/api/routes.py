@@ -265,6 +265,19 @@ async def add_whitelist_instrument(
     db: AsyncSession = Depends(get_db),
 ):
     season = await _get_user_season(db, user, season_id)
+    existing = (
+        await db.execute(
+            select(WhitelistInstrument).where(
+                WhitelistInstrument.season_id == season.id,
+                WhitelistInstrument.t212_ticker == req.t212_ticker,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Ticker '{req.t212_ticker}' is already on the whitelist for this season",
+        )
     inst = WhitelistInstrument(
         season_id=season.id,
         t212_ticker=req.t212_ticker,

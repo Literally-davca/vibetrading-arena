@@ -82,6 +82,7 @@ class T212Guard:
         fx_rate: Decimal | None = None,
         fx_fee_czk: Decimal | None = None,
         currency: str | None = None,
+        commit_if_rejected: bool = True,
     ) -> None:
         db.add(
             OrderAuditLog(
@@ -100,6 +101,8 @@ class T212Guard:
             )
         )
         await db.flush()
+        if commit_if_rejected and status_code not in ("200", "202_SUBMITTED"):
+            await db.commit()
 
     async def _get_t212_client(self, db: AsyncSession, user_id: str) -> Trading212Client:
         settings = get_settings()

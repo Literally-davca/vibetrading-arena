@@ -35,7 +35,13 @@ _market_worker_state: dict[str, Any] = {
 
 
 def get_market_worker_health() -> dict[str, Any]:
-    return dict(_market_worker_state)
+    last_ok = _market_worker_state["last_successful_batch_at"]
+    backoff = _market_worker_state["backoff_until"]
+    return {
+        "last_successful_batch_at": last_ok.isoformat() if isinstance(last_ok, datetime) else last_ok,
+        "consecutive_failures": _market_worker_state["consecutive_failures"],
+        "backoff_until": backoff.isoformat() if isinstance(backoff, datetime) else backoff,
+    }
 
 
 def normalize_currency_and_price(
@@ -86,9 +92,9 @@ def _compute_indicators_sync(df: pd.DataFrame) -> dict[str, Decimal | None]:
     if df is None or df.empty or len(df) < 15:
         return {"rsi_14": None, "atr_14": None, "sma_20": None, "sma_50": None}
 
-    close = df["Close"].dropna()
-    high = df["High"].dropna()
-    low = df["Low"].dropna()
+    close = df["Close"].squeeze().dropna()
+    high = df["High"].squeeze().dropna()
+    low = df["Low"].squeeze().dropna()
 
     # RSI(14)
     delta = close.diff()
@@ -180,7 +186,11 @@ def _fetch_batch_sync(tickers: list[str], refresh_daily: bool = False) -> dict[s
 
             indicators: dict[str, Decimal | None] = {}
             if refresh_daily and daily_df is not None and not daily_df.empty:
-                sub_df = daily_df[sym] if isinstance(daily_df.columns, pd.MultiIndex) and sym in daily_df.columns.levels[0] else daily_df
+                sub_df = (
+                    daily_df[sym]
+                    if isinstance(daily_df.columns, pd.MultiIndex) and sym in daily_df.columns.get_level_values(0)
+                    else daily_df
+                )
                 raw_ind = _compute_indicators_sync(sub_df)
                 if raw_currency in ("GBp", "GBX", "GBx"):
                     for k in ("atr_14", "sma_20", "sma_50"):

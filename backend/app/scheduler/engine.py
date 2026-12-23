@@ -50,7 +50,12 @@ _scheduler_state: dict[str, Any] = {
 
 
 def get_scheduler_health() -> dict[str, Any]:
-    return dict(_scheduler_state)
+    hb = _scheduler_state["last_heartbeat_at"]
+    return {
+        "running": _scheduler_state["running"],
+        "last_heartbeat_at": hb.isoformat() if isinstance(hb, datetime) else hb,
+        "advisory_lock_acquired": _scheduler_state["advisory_lock_acquired"],
+    }
 
 
 async def build_season_hud(db: AsyncSession, season: ArenaSeason) -> dict[str, Any]:
@@ -607,110 +612,6 @@ async def rollover_to_next_season(
     return new_season
 
 
-class ArenaScheduler:
-    def __init__(self) -> None:
-        self.scheduler = AsyncIOScheduler(timezone="UTC")
-        self._lock_conn: Any = None
-
-    async def start(self) -> None:
-        # Hold a dedicated PostgreSQL connection for pg_advisory_lock for the entire scheduler lifetime
-        try:
-            engine = get_engine()
-            if engine.dialect.name == "postgresql":
-                self._lock_conn = await engine.connect()
-                res = await self._lock_conn.execute(
-                    text("SELECT pg_try_advisory_lock(:key)"),
-                    {"key": SCHEDULER_ADVISORY_LOCK_KEY},
-                )
-                acquired = bool(res.scalar())
-                _scheduler_state["advisory_lock_acquired"] = acquired
-                if not acquired:
-                    await self._lock_conn.close()
-                    self._lock_conn = None
-                    logger.warning("Another scheduler instance holds pg_advisory_lock; skipping start.")
-                    return
-        except Exception as exc:
-            logger.info("Advisory lock check skipped (non-Postgres or local dev): %s", exc)
-
-        self.scheduler.add_job(self._tick_market_and_monitors, "interval", seconds=60, id="market_monitors", replace_existing=True)
-        self.scheduler.add_job(self._tick_wakeups_and_lifecycle, "interval", seconds=60, id="wakeups_lifecycle", replace_existing=True)
-        self.scheduler.add_job(self._tick_nightly, "cron", hour=22, minute=30, id="nightly_eval", replace_existing=True)
-        self.scheduler.start()
-        _scheduler_state["running"] = True
-        _scheduler_state["last_heartbeat_at"] = utcnow()
-        logger.info("ArenaScheduler started (UTC).")
-
-    async def stop_async(self) -> None:
-        if self.scheduler.running:
-            self.scheduler.shutdown(wait=False)
-        if self._lock_conn is not None:
-            try:
-                await self._lock_conn.close()
-            except Exception:
-                pass
-            self._lock_conn = None
-        _scheduler_state["running"] = False
-        _scheduler_state["advisory_lock_acquired"] = False
-
-    def stop(self) -> None:
-        if self.scheduler.running:
-            self.scheduler.shutdown(wait=False)
-        _scheduler_state["running"] = False
-
-    async def _tick_market_and_monitors(self) -> None:
-        _scheduler_state["last_heartbeat_at"] = utcnow()
-        factory = get_session_factory()
-        async with factory() as db:
-            tickers = await collect_active_global_tickers(db)
-            if tickers:
-                await fetch_and_cache_batch(db, tickers, refresh_daily=False)
-            await evaluate_zero_token_monitors(db)
-
-    async def _tick_wakeups_and_lifecycle(self) -> None:
-        _scheduler_state["last_heartbeat_at"] = utcnow()
-        now = utcnow()
-        factory = get_session_factory()
-        async with factory() as db:
-            await check_season_lifecycle_and_autopilot(db)
-
-            # Watchdog & reconciliation: check active seasons
-            active_res = await db.execute(
-                select(ArenaSeason).where(ArenaSeason.status == SeasonStatus.ACTIVE.value)
-            )
-            for season in active_res.scalars().all():
-                if season.mode != AccountMode.VIRTUAL_OVERRIDE.value:
-                    try:
-                        await reconcile_pending_orders(db, season)
-                    except Exception as exc:
-                        logger.warning("Pending order reconciliation failed for season %s: %s", season.id, exc)
-
-                if not season.bootstrap_completed and season.autopilot_enabled:
-                    await run_agent_cycle(db, season, is_bootstrap=True, trigger_reason="autopilot_bootstrap")
-                    continue
-
-                # Check pending wakeups due now
-                wu_res = await db.execute(
-                    select(ScheduledWakeup).where(
-                        ScheduledWakeup.season_id == season.id,
-                        ScheduledWakeup.status.in_(["pending", "deferred"]),
-                        ScheduledWakeup.run_at_utc <= now,
-                    )
-                )
-                for wu in wu_res.scalars().all():
-                    wu.status = "executed"
-                    await db.flush()
-                    await run_agent_cycle(
-                        db,
-                        season,
-                        is_bootstrap=not season.bootstrap_completed,
-                        priority=wu.priority,
-                        trigger_reason=wu.context_note or "scheduled_wakeup",
-                    )
-
-                # Watchdog: if trading weekday & >24h with 0 pending wakeups and 0 price monitors, wake agent
-                await ensure_watchdog_wakeup(db, season, now)
-
-
 async def ensure_watchdog_wakeup(db: AsyncSession, season: ArenaSeason, now: datetime | None = None) -> bool:
     """Schedule a watchdog wakeup if an active season has been silent >24h on a weekday with no planned actions."""
     now = now or utcnow()
@@ -771,13 +672,125 @@ async def ensure_watchdog_wakeup(db: AsyncSession, season: ArenaSeason, now: dat
     await db.commit()
     return True
 
+
+class ArenaScheduler:
+    def __init__(self) -> None:
+        self.scheduler = AsyncIOScheduler(timezone="UTC")
+        self._lock_conn: Any = None
+
+    async def start(self) -> None:
+        # Hold a dedicated AUTOCOMMIT PostgreSQL connection for pg_advisory_lock (no idle-in-transaction!)
+        try:
+            engine = get_engine()
+            if engine.dialect.name == "postgresql":
+                self._lock_conn = await engine.connect()
+                await self._lock_conn.execution_options(isolation_level="AUTOCOMMIT")
+                res = await self._lock_conn.execute(
+                    text("SELECT pg_try_advisory_lock(:key)"),
+                    {"key": SCHEDULER_ADVISORY_LOCK_KEY},
+                )
+                acquired = bool(res.scalar())
+                _scheduler_state["advisory_lock_acquired"] = acquired
+                if not acquired:
+                    await self._lock_conn.close()
+                    self._lock_conn = None
+                    logger.warning("Another scheduler instance holds pg_advisory_lock; skipping start.")
+                    return
+        except Exception as exc:
+            logger.info("Advisory lock check skipped (non-Postgres or local dev): %s", exc)
+
+        self.scheduler.add_job(self._tick_market_and_monitors, "interval", seconds=60, id="market_monitors", replace_existing=True)
+        self.scheduler.add_job(self._tick_wakeups_and_lifecycle, "interval", seconds=60, id="wakeups_lifecycle", replace_existing=True)
+        self.scheduler.add_job(self._tick_nightly, "cron", hour=22, minute=30, id="nightly_eval", replace_existing=True)
+        self.scheduler.start()
+        _scheduler_state["running"] = True
+        _scheduler_state["last_heartbeat_at"] = utcnow()
+        logger.info("ArenaScheduler started (UTC).")
+
+    async def stop_async(self) -> None:
+        if self.scheduler.running:
+            self.scheduler.shutdown(wait=False)
+        if self._lock_conn is not None:
+            try:
+                await self._lock_conn.close()
+            except Exception:
+                pass
+            self._lock_conn = None
+        _scheduler_state["running"] = False
+        _scheduler_state["advisory_lock_acquired"] = False
+
+    def stop(self) -> None:
+        if self.scheduler.running:
+            self.scheduler.shutdown(wait=False)
+        _scheduler_state["running"] = False
+
+    async def _tick_market_and_monitors(self) -> None:
+        _scheduler_state["last_heartbeat_at"] = utcnow()
+        factory = get_session_factory()
+        try:
+            async with factory() as db:
+                tickers = await collect_active_global_tickers(db)
+                if tickers:
+                    await fetch_and_cache_batch(db, tickers, refresh_daily=False)
+                await evaluate_zero_token_monitors(db)
+        except Exception:
+            logger.exception("Error in _tick_market_and_monitors")
+
+    async def _tick_wakeups_and_lifecycle(self) -> None:
+        _scheduler_state["last_heartbeat_at"] = utcnow()
+        now = utcnow()
+        factory = get_session_factory()
+        try:
+            async with factory() as db:
+                await check_season_lifecycle_and_autopilot(db)
+
+                # Watchdog & reconciliation: check active seasons independently
+                active_res = await db.execute(
+                    select(ArenaSeason).where(ArenaSeason.status == SeasonStatus.ACTIVE.value)
+                )
+                for season in active_res.scalars().all():
+                    try:
+                        if season.mode != AccountMode.VIRTUAL_OVERRIDE.value:
+                            await reconcile_pending_orders(db, season)
+
+                        if not season.bootstrap_completed and season.autopilot_enabled:
+                            await run_agent_cycle(db, season, is_bootstrap=True, trigger_reason="autopilot_bootstrap")
+                            continue
+
+                        wu_res = await db.execute(
+                            select(ScheduledWakeup).where(
+                                ScheduledWakeup.season_id == season.id,
+                                ScheduledWakeup.status.in_(["pending", "deferred"]),
+                                ScheduledWakeup.run_at_utc <= now,
+                            )
+                        )
+                        for wu in wu_res.scalars().all():
+                            wu.status = "executed"
+                            await db.flush()
+                            await run_agent_cycle(
+                                db,
+                                season,
+                                is_bootstrap=not season.bootstrap_completed,
+                                priority=wu.priority,
+                                trigger_reason=wu.context_note or "scheduled_wakeup",
+                            )
+
+                        await ensure_watchdog_wakeup(db, season, now)
+                    except Exception:
+                        logger.exception("Error processing season %s in scheduler tick", season.id)
+        except Exception:
+            logger.exception("Error in _tick_wakeups_and_lifecycle")
+
     async def _tick_nightly(self) -> None:
         factory = get_session_factory()
-        async with factory() as db:
-            tickers = await collect_active_global_tickers(db)
-            if tickers:
-                await fetch_and_cache_batch(db, tickers, refresh_daily=True)
-            await run_nightly_evaluation_and_retention(db)
+        try:
+            async with factory() as db:
+                tickers = await collect_active_global_tickers(db)
+                if tickers:
+                    await fetch_and_cache_batch(db, tickers, refresh_daily=True)
+                await run_nightly_evaluation_and_retention(db)
+        except Exception:
+            logger.exception("Error in _tick_nightly")
 
 
 arena_scheduler = ArenaScheduler()

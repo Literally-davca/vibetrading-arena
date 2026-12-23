@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import timedelta, timezone
 from decimal import Decimal
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -741,7 +741,10 @@ async def get_monitors_and_budgets(
     )
     wu_res = await db.execute(
         select(ScheduledWakeup)
-        .where(ScheduledWakeup.season_id == season.id, ScheduledWakeup.status.in_(["pending", "deferred"]))
+        .where(
+            ScheduledWakeup.season_id == season.id,
+            ScheduledWakeup.status.in_(["pending", "deferred", "running"]),
+        )
         .order_by(ScheduledWakeup.run_at_utc.asc())
     )
     budgets = await AdmissionController().get_budget_overview(db, user.id)
@@ -767,7 +770,22 @@ async def get_monitors_and_budgets(
                 "run_at_utc": w.run_at_utc.isoformat(),
                 "priority": w.priority,
                 "status": w.status,
+                "focus": w.focus,
                 "context_note": w.context_note,
+                "overdue_seconds": max(
+                    0,
+                    int(
+                        (
+                            utcnow()
+                            - (
+                                w.run_at_utc
+                                if w.run_at_utc.tzinfo
+                                else w.run_at_utc.replace(tzinfo=timezone.utc)
+                            )
+                        ).total_seconds()
+                    ),
+                ),
+                "last_attempt_at": w.last_attempt_at.isoformat() if w.last_attempt_at else None,
             }
             for w in wu_res.scalars().all()
         ],
@@ -896,6 +914,7 @@ async def get_agent_runs(
                 "id": r.id,
                 "created_at": r.created_at.isoformat(),
                 "trigger_reason": r.trigger_reason,
+                "focus": r.focus,
                 "dry_run": r.dry_run,
                 "ok": r.ok,
                 "deferred": r.deferred,
@@ -914,6 +933,10 @@ async def get_agent_runs(
                 "decision": r.decision,
                 "devil_advocate": r.devil_advocate,
                 "execution": r.execution,
+                "events": r.events or [],
+                "started_at": r.started_at.isoformat() if r.started_at else None,
+                "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+                "duration_ms": r.duration_ms,
             }
             for r in res.scalars().all()
         ]

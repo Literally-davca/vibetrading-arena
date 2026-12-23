@@ -765,7 +765,7 @@ export default function App() {
                         <th className="py-2 pr-2">Čas (UTC)</th>
                         <th className="py-2 pr-2">Priorita</th>
                         <th className="py-2 pr-2">Stav</th>
-                        <th className="py-2">Poznámka</th>
+                        <th className="py-2">Zaměření / poznámka</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60">
@@ -773,8 +773,18 @@ export default function App() {
                         <tr key={w.id}>
                           <td className="py-2 pr-2">{w.run_at_utc.slice(0, 16)}</td>
                           <td className="py-2 pr-2">{w.priority}</td>
-                          <td className="py-2 pr-2 text-amber-300">{w.status}</td>
-                          <td className="py-2 text-slate-300">{w.context_note}</td>
+                          <td className="py-2 pr-2 text-amber-300">
+                            {w.status}
+                            {w.overdue_seconds > 120 && (
+                              <span className="block text-rose-300">
+                                catch-up +{Math.round(w.overdue_seconds / 60)} min
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-2 text-slate-300">
+                            {w.focus && <span className="block text-accent">{w.focus}</span>}
+                            {w.context_note}
+                          </td>
                         </tr>
                       ))}
                     </tbody>

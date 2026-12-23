@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import time
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
@@ -22,10 +24,12 @@ from app.db.models import (
     utcnow,
 )
 from app.db.session import get_db
+from app.observability import log_event
 from app.rate_limiter.admission import AdmissionController
 from app.t212_guard.guard import T212Guard
 
 router = APIRouter(prefix="/api/mcp", tags=["mcp"])
+logger = logging.getLogger(__name__)
 
 _admission = AdmissionController()
 _guard = T212Guard()
@@ -86,6 +90,56 @@ class McpToolCallRequest(BaseModel):
 
 @router.post("/call")
 async def call_mcp_tool(
+    req: McpToolCallRequest,
+    scope: dict[str, Any] = Depends(verify_scoped_mcp_token),
+    db: AsyncSession = Depends(get_db),
+):
+    started = time.monotonic()
+    log_event(
+        logger,
+        "MCP_TOOL_STARTED",
+        tool=req.tool,
+        run_id=scope.get("run_id"),
+        season_id=scope.get("season_id"),
+        user_id=scope.get("user_id"),
+        dry_run=bool(scope.get("dry_run", False)),
+        argument_keys=sorted((req.arguments or {}).keys()),
+    )
+    try:
+        result = await _call_mcp_tool(req, scope, db)
+    except Exception as exc:
+        log_event(
+            logger,
+            "MCP_TOOL_FINISHED",
+            "error",
+            tool=req.tool,
+            run_id=scope.get("run_id"),
+            season_id=scope.get("season_id"),
+            user_id=scope.get("user_id"),
+            dry_run=bool(scope.get("dry_run", False)),
+            duration_ms=round((time.monotonic() - started) * 1000),
+            error_type=type(exc).__name__,
+            detail=str(exc),
+        )
+        raise
+    ok = result.get("ok", True) if isinstance(result, dict) else True
+    log_event(
+        logger,
+        "MCP_TOOL_FINISHED",
+        "ok" if ok else "warning",
+        tool=req.tool,
+        run_id=scope.get("run_id"),
+        season_id=scope.get("season_id"),
+        user_id=scope.get("user_id"),
+        dry_run=bool(scope.get("dry_run", False)),
+        duration_ms=round((time.monotonic() - started) * 1000),
+        error_code=result.get("error_code") if isinstance(result, dict) else None,
+        detail=result.get("detail") if isinstance(result, dict) and not ok else None,
+    )
+    return result
+
+
+async def _call_mcp_tool(
     req: McpToolCallRequest,
     scope: dict[str, Any] = Depends(verify_scoped_mcp_token),
     db: AsyncSession = Depends(get_db),
@@ -266,13 +320,25 @@ async def call_mcp_tool(
             return {"ok": False, "error_code": "400", "detail": "run_at_utc must be an ISO-8601 datetime"}
         if run_at.tzinfo is None:
             run_at = run_at.replace(tzinfo=timezone.utc)
+        focus = str(
+            args.get("focus")
+            or args.get("check_focus")
+            or args.get("purpose")
+            or args.get("objective")
+            or args.get("reason")
+            or ""
+        ).strip()[:1000]
+        priority = str(args.get("priority", "routine")).strip().lower()
+        if priority not in ("routine", "critical"):
+            priority = "routine"
         wu = ScheduledWakeup(
             user_id=user_id,
             season_id=season_id,
             run_at_utc=run_at,
             recurrence=args.get("recurrence"),
-            priority=str(args.get("priority", "routine")),
-            context_note=str(args.get("context_note", "")),
+            priority=priority,
+            focus=focus,
+            context_note=str(args.get("context_note", ""))[:2000],
         )
         adm = (
             await _admission.check_wakeup_admission(db, user_id)
@@ -287,9 +353,30 @@ async def call_mcp_tool(
                 "current_slots": adm.current_slots,
             }
         if dry_run:
-            return {"ok": True, "dry_run": True, "wakeup": args}
+            return {
+                "ok": True,
+                "dry_run": True,
+                "wakeup": {**args, "focus": focus, "priority": priority},
+            }
         await db.commit()
-        return {"ok": True, "wakeup_id": wu.id}
+        log_event(
+            logger,
+            "WAKEUP_SCHEDULED",
+            tool="schedule_agent_wakeup",
+            wakeup_id=wu.id,
+            run_id=run_id,
+            season_id=season_id,
+            user_id=user_id,
+            run_at_utc=run_at.isoformat(),
+            priority=priority,
+            focus=focus or None,
+        )
+        return {
+            "ok": True,
+            "wakeup_id": wu.id,
+            "run_at_utc": run_at.isoformat(),
+            "focus": focus,
+        }
 
     if req.tool == "buy_czk":
         if dry_run:

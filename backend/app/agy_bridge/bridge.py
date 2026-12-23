@@ -8,6 +8,7 @@ import re
 import shutil
 import signal
 import sys
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import get_settings
+from app.observability import log_event, text_fingerprint
 
 logger = logging.getLogger(__name__)
 
@@ -139,7 +141,28 @@ async def _run_agy_subprocess(
     extra_env: dict[str, str] | None = None,
     stdin_text: str | None = None,
 ) -> tuple[int, str, str]:
+    operation = args[0] if args and args[0].isalpha() else "headless"
+    started = time.monotonic()
+    log_event(
+        logger,
+        "AGY_SUBPROCESS_STARTED",
+        user_id=user_id,
+        operation=operation,
+        timeout_seconds=timeout_seconds,
+        stdin=text_fingerprint(stdin_text or ""),
+        mcp_env_keys=sorted(extra_env or {}),
+    )
     if shutil.which("agy") is None:
+        log_event(
+            logger,
+            "AGY_SUBPROCESS_FINISHED",
+            "error",
+            user_id=user_id,
+            operation=operation,
+            exit_code=127,
+            duration_ms=round((time.monotonic() - started) * 1000),
+            detail="agy binary not found in PATH",
+        )
         return 127, "", "AGY_UNAVAILABLE: agy binary not found in PATH"
 
     user_home = ensure_user_agy_home(user_id)
@@ -160,16 +183,38 @@ async def _run_agy_subprocess(
             proc.communicate(stdin_text.encode("utf-8") if stdin_text else None),
             timeout=timeout_seconds,
         )
-        return (
-            proc.returncode if proc.returncode is not None else 1,
-            stdout_b.decode("utf-8", errors="replace"),
-            stderr_b.decode("utf-8", errors="replace"),
+        exit_code = proc.returncode if proc.returncode is not None else 1
+        stdout = stdout_b.decode("utf-8", errors="replace")
+        stderr = stderr_b.decode("utf-8", errors="replace")
+        log_event(
+            logger,
+            "AGY_SUBPROCESS_FINISHED",
+            "ok" if exit_code == 0 else "error",
+            user_id=user_id,
+            operation=operation,
+            pid=proc.pid,
+            exit_code=exit_code,
+            duration_ms=round((time.monotonic() - started) * 1000),
+            stdout=text_fingerprint(stdout),
+            stderr=text_fingerprint(stderr),
         )
+        return exit_code, stdout, stderr
     except asyncio.TimeoutError:
         _kill_process_tree(proc)
         await proc.wait()
+        log_event(
+            logger,
+            "AGY_SUBPROCESS_FINISHED",
+            "error",
+            user_id=user_id,
+            operation=operation,
+            pid=proc.pid,
+            exit_code=124,
+            timeout_seconds=timeout_seconds,
+            duration_ms=round((time.monotonic() - started) * 1000),
+            detail="agy subprocess timed out and was killed",
+        )
         return 124, "", f"AGY_TIMEOUT after {timeout_seconds}s"
-
 
 def _parse_iso_utc(raw: str | None) -> datetime | None:
     if not raw:
@@ -201,6 +246,15 @@ async def get_agy_usage(user_id: str) -> AgyUsageSnapshot:
             window_weekly_reset_at=reset_wk,
         )
     except Exception as exc:
+        log_event(
+            logger,
+            "AGY_USAGE_PARSE_FAILED",
+            "error",
+            user_id=user_id,
+            error_type=type(exc).__name__,
+            detail=str(exc),
+            stdout=text_fingerprint(stdout),
+        )
         return AgyUsageSnapshot(available=False, reason=f"Invalid agy usage JSON: {exc}")
 
 

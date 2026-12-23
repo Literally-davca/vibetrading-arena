@@ -57,6 +57,7 @@ class Settings(BaseSettings):
     )
 
     app_env: Literal["development", "production", "test"] = "development"
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     app_secret: str = Field(default="dev-only-secret-change-in-production-32chars")
     encryption_key: str = Field(default="")
 

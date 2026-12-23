@@ -23,7 +23,7 @@ DEFAULT_BOOTSTRAP_PROMPT_V1 = """DAY 0 BOOTSTRAP — ZAHÁJENÍ NOVÉ SEZÓNY AR
 Toto je první úvodní běh nové sezóny. Tvým úkolem je:
 1. Projít dodaný HUD, whitelist, risk limity, zbývající rozpočet kvót a market snapshoty všech povolených tickerů.
 2. Navrhnout úvodní 0-tokenové cenové hlídače (`monitors_to_upsert`) s rozumným `poll_tier` (preferuj `normal`/`slow`, šetři sloty pod 80 % limitu), `cooldown_minutes` a `expires_in_hours`.
-3. Naplánovat klíčová probuzení (`wakeups_to_schedule`) např. po otevření US trhu.
+3. Naplánovat klíčová probuzení (`wakeups_to_schedule`) např. po otevření US trhu. U každé další kontroly můžeš uvést `focus` — hlavní zaměření, na které se má příští běh primárně soustředit. Focus není omezení práce: příští běh dál musí zkontrolovat celé portfolio, pozice, rizika a limity.
 4. Zapsat srozumitelnou Day 0 strategii do `journal_summary` (tržní režim, top sledované tituly, proč držíš hotovost nebo otevíráš první pozici).
 5. Vrať VÝHRADNĚ validní JSON dle požadovaného schématu.
 """
@@ -63,6 +63,8 @@ async def build_hygienic_context(
     hud: dict[str, Any],
     market_snapshots: list[dict[str, Any]],
     system_budgets: dict[str, Any],
+    focus: str = "",
+    scheduling: dict[str, Any] | None = None,
 ) -> str:
     """Assemble compact context: HUD + max 8 post-mortem lessons + last 5 journal entries + weekly summary + untrusted news."""
     # Last 5 routine/bootstrap journal entries
@@ -105,14 +107,44 @@ async def build_hygienic_context(
                 f"[{snap.get('yf_ticker', 'MACRO')} / {item.get('source', 'news')}] {item.get('title', '')}"
             )
 
-    parts = [
+    parts = []
+    if focus.strip():
+        parts.extend(
+            [
+                "=== ZAMĚŘENÍ TÉTO KONTROLY ===",
+                focus.strip(),
+                (
+                    "Na toto zaměření se soustřeď primárně. Není to však celý popis práce ani "
+                    "omezení: vždy zároveň zkontroluj celé portfolio, otevřené pozice, SL/TP, "
+                    "rizikové limity, hotovost a čerstvost dat. Pokud mimo zaměření najdeš "
+                    "důležitější riziko nebo příležitost, řeš ji také a vysvětli proč."
+                ),
+                "",
+            ]
+        )
+    if scheduling:
+        parts.extend(
+            [
+                "=== PLÁNOVÁNÍ TÉTO KONTROLY ===",
+                json.dumps(scheduling, ensure_ascii=False, default=str),
+                (
+                    "Pokud je catch_up=true, server byl v původním čase nedostupný a tato "
+                    "kontrola běží opožděně. Pracuj výhradně s aktuálními snapshoty, ne s "
+                    "předpokladem, jaký byl trh v původním čase."
+                ),
+                "",
+            ]
+        )
+    parts.extend(
+        [
         "=== ARENA HUD ===",
         json.dumps(hud, ensure_ascii=False, default=str),
         "\n=== SYSTEM BUDGETS ===",
         json.dumps(system_budgets, ensure_ascii=False, default=str),
         "\n=== MARKET SNAPSHOTS (AUTHORITATIVE PYTHON NUMBERS) ===",
-        json.dumps(clean_snapshots, ensure_ascii=False, default=str),
-    ]
+            json.dumps(clean_snapshots, ensure_ascii=False, default=str),
+        ]
+    )
     if lessons:
         parts.append("\n=== POST-MORTEM LESSONS FROM PREVIOUS SEASON ===")
         parts.append(json.dumps(lessons, ensure_ascii=False))

@@ -3,10 +3,11 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
-from typing import Any, Callable, Awaitable
+from typing import Any, Callable, Awaitable, Literal
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -28,6 +29,7 @@ from app.db.models import (
     utcnow,
 )
 from app.notifications.dispatcher import send_notification
+from app.observability import log_event, record_event, text_fingerprint
 from app.prompts.builder import DEFAULT_DEVIL_ADVOCATE_PROMPT_V1
 
 logger = logging.getLogger(__name__)
@@ -45,7 +47,68 @@ def get_season_run_lock(user_id: str, season_id: str) -> asyncio.Lock:
 
 DECISION_JSON_CONTRACT = """VÝSTUPNÍ JSON — PŘESNÝ TVAR (žádné další klíče, žádné vnořené decision, žádný markdown):
 {"action":"HOLD","t212_ticker":"","yf_ticker":"","amount_czk":null,"sell_quantity":null,"entry_price":null,"stop_loss":null,"take_profit":null,"horizon_days":7,"confidence":0.5,"bull_case":["..."],"bear_case":["..."],"invalidation_reason":"...","journal_summary":"...","monitors_to_upsert":[],"wakeups_to_schedule":[]}
-action je vždy na nejvyšší úrovni. bull_case a bear_case jsou vždy pole stringů, nikdy jeden string. Buď stručný, ať JSON není useknutý. Když MARKET SNAPSHOTS chybí, vrať action HOLD."""
+action je vždy na nejvyšší úrovni. bull_case a bear_case jsou vždy pole stringů, nikdy jeden string. Buď stručný, ať JSON není useknutý. Když MARKET SNAPSHOTS chybí, vrať action HOLD.
+Další kontrolu plánuj jen jako objekt v wakeups_to_schedule, například:
+{"run_at_utc":"2026-12-23T14:30:00Z","focus":"Zkontrolovat, zda AAPL po otevření US trhu drží nad SMA20 a zda se změnilo riziko pozice.","context_note":"Po otevření US trhu","priority":"routine"}
+focus je volitelné hlavní zaměření příští kontroly. Příští běh se na něj zaměří primárně, ale stále musí zkontrolovat celé portfolio a rizika; focus tedy není jediný úkol. Neplánuj kontrolu do minulosti."""
+
+
+class WakeupScheduleRequest(BaseModel):
+    """One future agent check proposed by the model.
+
+    ``focus`` is the primary emphasis for that check, not a restriction of
+    the agent's job. Aliases are accepted because free models frequently use
+    purpose/objective/reason instead of the requested field name.
+    """
+
+    run_at_utc: str = ""
+    focus: str = Field(default="", max_length=1000)
+    context_note: str = Field(default="", max_length=2000)
+    priority: Literal["routine", "critical"] = "routine"
+    recurrence: str | None = None
+
+    @field_validator("focus", "context_note", "run_at_utc", mode="before")
+    @classmethod
+    def _clean_text(cls, value: Any, info: Any) -> Any:
+        if value is None:
+            return ""
+        text = str(value).strip()
+        limit = 1000 if info.field_name == "focus" else 2000
+        return text[:limit]
+
+    @field_validator("priority", mode="before")
+    @classmethod
+    def _clean_priority(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            lowered = value.strip().lower()
+            return lowered if lowered in {"routine", "critical"} else "routine"
+        return "routine"
+
+
+def _normalize_wakeup_request(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return value
+    normalized = dict(value)
+    if not normalized.get("focus"):
+        for alias in ("check_focus", "purpose", "objective", "reason", "topic"):
+            if normalized.get(alias):
+                normalized["focus"] = normalized[alias]
+                break
+    if not normalized.get("run_at_utc"):
+        for alias in ("run_at", "scheduled_for", "wakeup_at_utc", "time_utc"):
+            if normalized.get(alias):
+                normalized["run_at_utc"] = normalized[alias]
+                break
+    if not normalized.get("context_note"):
+        for alias in ("note", "context", "why"):
+            if normalized.get(alias):
+                normalized["context_note"] = normalized[alias]
+                break
+    return {
+        key: normalized[key]
+        for key in ("run_at_utc", "focus", "context_note", "priority", "recurrence")
+        if key in normalized
+    }
 
 
 class AgentDecisionSchema(BaseModel):
@@ -64,7 +127,7 @@ class AgentDecisionSchema(BaseModel):
     invalidation_reason: str = ""
     journal_summary: str = ""
     monitors_to_upsert: list[dict[str, Any]] = Field(default_factory=list)
-    wakeups_to_schedule: list[dict[str, Any]] = Field(default_factory=list)
+    wakeups_to_schedule: list[WakeupScheduleRequest] = Field(default_factory=list)
 
     @field_validator("action", mode="before")
     @classmethod
@@ -78,10 +141,19 @@ class AgentDecisionSchema(BaseModel):
             return [v] if v.strip() else []
         return v
 
-    @field_validator("monitors_to_upsert", "wakeups_to_schedule", mode="before")
+    @field_validator("monitors_to_upsert", mode="before")
     @classmethod
     def _coerce_dict_list(cls, v: Any) -> Any:
         return [v] if isinstance(v, dict) else v
+
+    @field_validator("wakeups_to_schedule", mode="before")
+    @classmethod
+    def _coerce_wakeup_list(cls, v: Any) -> Any:
+        if isinstance(v, dict):
+            v = [v]
+        if isinstance(v, list):
+            return [_normalize_wakeup_request(item) for item in v]
+        return v
 
     @field_validator("confidence", mode="before")
     @classmethod
@@ -109,6 +181,7 @@ class RouterRunResult:
     grounding_notes: str = ""
     raw_outputs: list[str] = field(default_factory=list)
     error: str = ""
+    events: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _normalize_decision_payload(parsed: Any) -> Any:
@@ -299,6 +372,7 @@ class LLMRouter:
         api_key: str,
         system_prompt: str,
         user_prompt: str,
+        log_context: dict[str, Any] | None = None,
     ) -> tuple[bool, str, str]:
         """Call openrouter/free auto-router and return the CONCRETE model ID returned by OpenRouter."""
         headers = {
@@ -317,6 +391,8 @@ class LLMRouter:
             "temperature": 0.2,
             "max_tokens": 2000,
         }
+        started = time.monotonic()
+        context = log_context or {}
         try:
             async with httpx.AsyncClient(timeout=60.0) as client:
                 resp = await client.post(
@@ -324,13 +400,55 @@ class LLMRouter:
                     headers=headers,
                     json=payload,
                 )
+                duration_ms = round((time.monotonic() - started) * 1000)
                 if resp.status_code >= 400:
-                    return False, "", f"OpenRouter HTTP {resp.status_code}: {resp.text[:200]}"
+                    detail = resp.text[:500]
+                    log_event(
+                        logger,
+                        "MODEL_HTTP_RESPONSE",
+                        "error",
+                        provider="openrouter",
+                        http_status=resp.status_code,
+                        duration_ms=duration_ms,
+                        detail=detail,
+                        **context,
+                    )
+                    return False, "", f"OpenRouter HTTP {resp.status_code}: {detail[:200]}"
                 data = resp.json()
                 concrete_model = str(data.get("model") or "openrouter/free")
-                content = data["choices"][0]["message"]["content"]
+                choice = (data.get("choices") or [{}])[0]
+                content = choice.get("message", {}).get("content") or ""
+                usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                log_event(
+                    logger,
+                    "MODEL_HTTP_RESPONSE",
+                    "ok" if content else "warning",
+                    provider="openrouter",
+                    model=concrete_model,
+                    http_status=resp.status_code,
+                    duration_ms=duration_ms,
+                    finish_reason=choice.get("finish_reason"),
+                    response_id=data.get("id"),
+                    prompt_tokens=usage.get("prompt_tokens"),
+                    completion_tokens=usage.get("completion_tokens"),
+                    total_tokens=usage.get("total_tokens"),
+                    output=text_fingerprint(content),
+                    **context,
+                )
+                if not content:
+                    return False, "", "OpenRouter returned an empty message content"
                 return True, content, concrete_model
         except Exception as exc:
+            log_event(
+                logger,
+                "MODEL_HTTP_RESPONSE",
+                "error",
+                provider="openrouter",
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error_type=type(exc).__name__,
+                detail=str(exc),
+                **context,
+            )
             return False, "", f"OpenRouter error: {exc}"
 
     async def execute_agent_decision(
@@ -346,6 +464,10 @@ class LLMRouter:
         dry_run: bool = False,
         run_kind: str | None = None,
         devil_advocate_prompt: str = DEFAULT_DEVIL_ADVOCATE_PROMPT_V1,
+        event_sink: list[dict[str, Any]] | None = None,
+        run_id: str = "",
+        focus: str = "",
+        trigger_reason: str = "",
         # Optional dependency injection hooks for clean unit testing
         agy_usage_fn: Callable[[str], Awaitable[AgyUsageSnapshot]] | None = None,
         agy_run_fn: Callable[..., Awaitable[tuple[bool, str, str]]] | None = None,
@@ -360,12 +482,16 @@ class LLMRouter:
                 db, season, system_prompt, context_prompt, snapshots_by_yf, mcp_token,
                 priority, prompt_version_tag, dry_run, devil_advocate_prompt,
                 agy_usage_fn, agy_run_fn, openrouter_fn, effective_run_kind,
+                event_sink=event_sink, run_id=run_id, focus=focus,
+                trigger_reason=trigger_reason,
             )
         async with lock:
             return await self._run_pipeline(
                 db, season, system_prompt, context_prompt, snapshots_by_yf, mcp_token,
                 priority, prompt_version_tag, dry_run, devil_advocate_prompt,
                 agy_usage_fn, agy_run_fn, openrouter_fn, effective_run_kind,
+                event_sink=event_sink, run_id=run_id, focus=focus,
+                trigger_reason=trigger_reason,
             )
 
     async def _run_pipeline(
@@ -384,11 +510,49 @@ class LLMRouter:
         agy_run_fn: Callable[..., Awaitable[tuple[bool, str, str]]] | None,
         openrouter_fn: Callable[[str, str, str], Awaitable[tuple[bool, str, str]]] | None,
         run_kind: str = "live",
+        event_sink: list[dict[str, Any]] | None = None,
+        run_id: str = "",
+        focus: str = "",
+        trigger_reason: str = "",
     ) -> RouterRunResult:
+        events = event_sink if event_sink is not None else []
+        pipeline_started = time.monotonic()
+        base_fields: dict[str, Any] = {
+            "run_id": run_id or None,
+            "user_id": season.user_id,
+            "season_id": season.id,
+            "season_name": season.name,
+            "run_kind": run_kind,
+            "dry_run": dry_run,
+            "priority": priority,
+            "prompt_version": prompt_version_tag,
+            "trigger": trigger_reason or None,
+            "focus": focus or None,
+        }
+
+        def record(event: str, status: str = "ok", **fields: Any) -> dict[str, Any]:
+            return record_event(events, logger, event, status, **{**base_fields, **fields})
+
+        record(
+            "MODEL_PIPELINE_STARTED",
+            snapshot_tickers=sorted(snapshots_by_yf),
+            snapshot_count=len(snapshots_by_yf),
+            system_prompt=text_fingerprint(system_prompt),
+            context_prompt=text_fingerprint(context_prompt),
+        )
         if not snapshots_by_yf:
             # No authoritative prices -> nothing to ground a trade on. HOLD
             # deterministically instead of burning provider quota and then
             # hard-failing on the model's (correct) refusal to invent data.
+            record(
+                "MODEL_CALL_SKIPPED",
+                "warning",
+                reason="empty_market_snapshots",
+                action="HOLD",
+                provider="none",
+                model="no-market-data",
+                duration_ms=round((time.monotonic() - pipeline_started) * 1000),
+            )
             return RouterRunResult(
                 ok=True,
                 provider="none",
@@ -404,13 +568,38 @@ class LLMRouter:
                 grounding_status=GroundingStatus.PASSED.value,
                 grounding_notes="MARKET SNAPSHOTS prázdné: deterministický HOLD, provider nebyl volán, kvóta se nepálí.",
                 raw_outputs=[],
+                events=events,
             )
         usage_fn = agy_usage_fn or get_agy_usage
         agy_exec = agy_run_fn or run_agy_headless
         or_exec = openrouter_fn or self._call_openrouter_free
 
-        usage_before = await usage_fn(season.user_id)
+        try:
+            usage_before = await usage_fn(season.user_id)
+        except Exception as exc:
+            record(
+                "AGY_USAGE_CHECK",
+                "error",
+                error_type=type(exc).__name__,
+                detail=str(exc),
+            )
+            usage_before = AgyUsageSnapshot(available=False, reason=f"usage check failed: {exc}")
         agy_ok, agy_reason = await self.check_agy_allowed(db, season.user_id, usage_before)
+        record(
+            "PROVIDER_CHECK",
+            "ok" if agy_ok else "warning",
+            provider="agy",
+            allowed=agy_ok,
+            reason=agy_reason,
+            available=usage_before.available,
+            remaining_5h_pct=str(usage_before.remaining_5h_pct),
+            remaining_weekly_pct=str(usage_before.remaining_weekly_pct),
+            window_5h_reset_at=(
+                usage_before.window_5h_reset_at.isoformat()
+                if usage_before.window_5h_reset_at
+                else None
+            ),
+        )
 
         provider = ""
         openrouter_key: str | None = None
@@ -420,9 +609,25 @@ class LLMRouter:
         else:
             policy = await self.get_or_create_policy(db, season.user_id)
             if priority == "critical" and policy.critical_fallback_mode == "DEFER":
-                return await self._defer_run(db, season, f"Critical DEFER: {agy_reason}", usage_before.window_5h_reset_at, dry_run)
+                return await self._defer_run(
+                    db,
+                    season,
+                    f"Critical DEFER: {agy_reason}",
+                    usage_before.window_5h_reset_at,
+                    dry_run,
+                    events=events,
+                    base_fields=base_fields,
+                    focus=focus,
+                )
 
             or_ok, or_reason, openrouter_key = await self.check_openrouter_allowed(db, season.user_id, priority)
+            record(
+                "PROVIDER_CHECK",
+                "ok" if or_ok else "warning",
+                provider="openrouter",
+                allowed=or_ok,
+                reason=or_reason,
+            )
             if or_ok:
                 provider = "openrouter"
             else:
@@ -432,7 +637,11 @@ class LLMRouter:
                     f"Both providers exhausted (agy: {agy_reason}; openrouter: {or_reason})",
                     usage_before.window_5h_reset_at,
                     dry_run,
+                    events=events,
+                    base_fields=base_fields,
+                    focus=focus,
                 )
+        record("PROVIDER_SELECTED", provider=provider)
 
         # Authoritative yf -> t212 mapping for the Grounding Gate
         wl_res = await db.execute(
@@ -447,21 +656,106 @@ class LLMRouter:
             do dry-run/replay calls; all of them are counted (dry-run/replay
             rows are marked in model_used so they can be reported separately).
             """
-            usage_before_call = await usage_fn(season.user_id) if provider == "agy" else usage_before
-            if provider == "agy":
-                ok, out, model = await agy_exec(
-                    user_id=season.user_id,
-                    prompt=f"{sys_p}\n\n{usr_p}",
-                    mcp_token=mcp_token,
-                    json_schema=AgentDecisionSchema.model_json_schema(),
-                )
-            else:
-                assert openrouter_key is not None
-                ok, out, model = await or_exec(openrouter_key, sys_p, usr_p)
-            await self._log_quota_call(
-                db, season.user_id, provider, model, priority,
-                usage_before_call, usage_fn, call_kind, run_kind,
+            call_started = time.monotonic()
+            record(
+                "MODEL_CALL_STARTED",
+                provider=provider,
+                call_kind=call_kind,
+                system_prompt=text_fingerprint(sys_p),
+                user_prompt=text_fingerprint(usr_p),
             )
+            try:
+                usage_before_call = (
+                    await usage_fn(season.user_id) if provider == "agy" else usage_before
+                )
+            except Exception as exc:
+                usage_before_call = usage_before
+                record(
+                    "AGY_USAGE_CHECK",
+                    "warning",
+                    provider=provider,
+                    call_kind=call_kind,
+                    error_type=type(exc).__name__,
+                    detail=str(exc),
+                )
+            ok = False
+            out = ""
+            model = ""
+            call_error = ""
+            try:
+                if provider == "agy":
+                    ok, out, model = await agy_exec(
+                        user_id=season.user_id,
+                        prompt=f"{sys_p}\n\n{usr_p}",
+                        mcp_token=mcp_token,
+                        json_schema=AgentDecisionSchema.model_json_schema(),
+                    )
+                else:
+                    assert openrouter_key is not None
+                    if openrouter_fn is None:
+                        ok, out, model = await self._call_openrouter_free(
+                            openrouter_key,
+                            sys_p,
+                            usr_p,
+                            log_context={
+                                "run_id": run_id or None,
+                                "season_id": season.id,
+                                "call_kind": call_kind,
+                                "run_kind": run_kind,
+                            },
+                        )
+                    else:
+                        ok, out, model = await or_exec(openrouter_key, sys_p, usr_p)
+            except Exception as exc:
+                # A provider exception is a failed model call, not a reason
+                # to lose the whole trace or skip quota accounting.
+                ok, out, model = False, "", ""
+                call_error = f"{type(exc).__name__}: {exc}"
+                record(
+                    "MODEL_CALL_EXCEPTION",
+                    "error",
+                    provider=provider,
+                    call_kind=call_kind,
+                    error_type=type(exc).__name__,
+                    detail=str(exc),
+                )
+            duration_ms = round((time.monotonic() - call_started) * 1000)
+            # On failure providers return the human-readable reason in either
+            # the output or model slot depending on the bridge.
+            failure_detail = call_error or ("" if ok else (out or model))
+            record(
+                "MODEL_CALL_FINISHED",
+                "ok" if ok else "error",
+                provider=provider,
+                call_kind=call_kind,
+                model=model or None,
+                duration_ms=duration_ms,
+                output=text_fingerprint(out),
+                detail=failure_detail or None,
+            )
+            try:
+                await self._log_quota_call(
+                    db, season.user_id, provider, model, priority,
+                    usage_before_call, usage_fn, call_kind, run_kind,
+                )
+                record(
+                    "MODEL_QUOTA_LOGGED",
+                    provider=provider,
+                    call_kind=call_kind,
+                    model=model or None,
+                )
+            except Exception as exc:
+                record(
+                    "MODEL_QUOTA_LOG_FAILED",
+                    "error",
+                    provider=provider,
+                    call_kind=call_kind,
+                    error_type=type(exc).__name__,
+                    detail=str(exc),
+                )
+                await db.rollback()
+            if call_error:
+                return False, call_error, model
             return ok, out, model
 
         raw_outputs: list[str] = []
@@ -469,9 +763,35 @@ class LLMRouter:
         ok1, out1, model_used = await _invoke(f"{system_prompt}\n\n{DECISION_JSON_CONTRACT}", context_prompt, "attempt")
         raw_outputs.append(out1)
         if not ok1:
-            return RouterRunResult(ok=False, provider=provider, model_used=model_used, error=out1 or model_used, raw_outputs=raw_outputs)
+            record(
+                "MODEL_PIPELINE_FINISHED",
+                "error",
+                provider=provider,
+                model=model_used or None,
+                stage="attempt",
+                detail=out1 or model_used,
+                duration_ms=round((time.monotonic() - pipeline_started) * 1000),
+            )
+            return RouterRunResult(
+                ok=False,
+                provider=provider,
+                model_used=model_used,
+                error=out1 or model_used,
+                raw_outputs=raw_outputs,
+                events=events,
+            )
 
         valid, decision, notes = validate_grounding(out1, snapshots_by_yf, whitelist_by_yf=whitelist_by_yf)
+        record(
+            "GROUNDING_VALIDATED",
+            "ok" if valid else "warning",
+            provider=provider,
+            model=model_used or None,
+            attempt=1,
+            valid=valid,
+            action=decision.action if decision else None,
+            detail=notes,
+        )
         grounding_status = GroundingStatus.PASSED.value
 
         # Grounding Gate: 1 automatic retry with explicit error feedback
@@ -487,6 +807,16 @@ class LLMRouter:
             if model_used2:
                 model_used = model_used2
             valid2, decision2, notes2 = validate_grounding(out2, snapshots_by_yf, whitelist_by_yf=whitelist_by_yf) if ok2 else (False, None, "Retry call failed")
+            record(
+                "GROUNDING_VALIDATED",
+                "ok" if valid2 else "error",
+                provider=provider,
+                model=model_used or None,
+                attempt=2,
+                valid=valid2,
+                action=decision2.action if decision2 else None,
+                detail=notes2,
+            )
             if valid2 and decision2 is not None:
                 decision = decision2
                 grounding_status = GroundingStatus.PASSED_AFTER_RETRY.value
@@ -512,6 +842,15 @@ class LLMRouter:
                         )
                     )
                     await db.commit()
+                record(
+                    "MODEL_PIPELINE_FINISHED",
+                    "hard_fail",
+                    provider=provider,
+                    model=model_used or None,
+                    grounding_status=GroundingStatus.HARD_FAIL.value,
+                    detail=notes,
+                    duration_ms=round((time.monotonic() - pipeline_started) * 1000),
+                )
                 return RouterRunResult(
                     ok=False,
                     provider=provider,
@@ -520,9 +859,23 @@ class LLMRouter:
                     grounding_notes=notes,
                     raw_outputs=raw_outputs,
                     error="Blocked by Grounding Gate after retry",
+                    events=events,
                 )
 
         assert decision is not None
+        record(
+            "MODEL_DECISION",
+            provider=provider,
+            model=model_used or None,
+            action=decision.action,
+            yf_ticker=decision.yf_ticker or None,
+            t212_ticker=decision.t212_ticker or None,
+            confidence=decision.confidence,
+            grounding_status=grounding_status,
+            monitors_proposed=len(decision.monitors_to_upsert),
+            wakeups_proposed=len(decision.wakeups_to_schedule),
+            wakeup_focuses=[w.focus for w in decision.wakeups_to_schedule if w.focus],
+        )
         devil_result: DevilAdvocateSchema | None = None
 
         # Hybrid Bear Review: 2nd LLM call ONLY when agent proposes BUY
@@ -552,6 +905,23 @@ class LLMRouter:
                     verdict_summary="Rejected defensively.",
                 )
 
+        if devil_result is not None:
+            record(
+                "DEVIL_ADVOCATE_VERDICT",
+                "ok" if devil_result.approve_trade else "warning",
+                provider=provider,
+                approve_trade=devil_result.approve_trade,
+                critical_flaws=devil_result.critical_flaws,
+                detail=devil_result.verdict_summary,
+            )
+        record(
+            "MODEL_PIPELINE_FINISHED",
+            provider=provider,
+            model=model_used or None,
+            action=decision.action,
+            grounding_status=grounding_status,
+            duration_ms=round((time.monotonic() - pipeline_started) * 1000),
+        )
         return RouterRunResult(
             ok=True,
             provider=provider,
@@ -561,6 +931,7 @@ class LLMRouter:
             grounding_status=grounding_status,
             grounding_notes=notes,
             raw_outputs=raw_outputs,
+            events=events,
         )
 
     async def _log_quota_call(
@@ -624,15 +995,31 @@ class LLMRouter:
         reason: str,
         reset_at: datetime | None,
         dry_run: bool,
+        events: list[dict[str, Any]] | None = None,
+        base_fields: dict[str, Any] | None = None,
+        focus: str = "",
     ) -> RouterRunResult:
+        events = events if events is not None else []
+        run_at = reset_at or (utcnow() + timedelta(hours=1))
+        if run_at <= utcnow():
+            run_at = utcnow() + timedelta(hours=1)
+        record_event(
+            events,
+            logger,
+            "MODEL_RUN_DEFERRED",
+            "deferred",
+            **(base_fields or {}),
+            detail=reason,
+            retry_at_utc=run_at.isoformat(),
+        )
         if not dry_run:
-            run_at = reset_at or (utcnow() + timedelta(hours=1))
             db.add(
                 ScheduledWakeup(
                     user_id=season.user_id,
                     season_id=season.id,
                     run_at_utc=run_at,
                     priority="routine",
+                    focus=focus,
                     context_note=f"Auto-deferred: {reason}",
                     status="deferred",
                 )
@@ -656,4 +1043,4 @@ class LLMRouter:
                     message=f"{reason}. Další pokus naplánován na {run_at.isoformat()} UTC. Ochranné SL/TP běží dál za 0 tokenů.",
                 )
             await db.commit()
-        return RouterRunResult(ok=False, deferred=True, error=reason)
+        return RouterRunResult(ok=False, deferred=True, error=reason, events=events)

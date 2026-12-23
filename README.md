@@ -43,6 +43,41 @@ Co se stane automaticky:
 
 ---
 
+## Logování, catch-up po výpadku a zaměření kontroly
+
+Backend píše strukturované jednolinové události na stdout, například
+`event="MODEL_CALL_STARTED"`, `MODEL_CALL_FINISHED`, `PROVIDER_CHECK`,
+`GROUNDING_VALIDATED`, `WAKEUP_CATCH_UP_STARTED`, `MCP_TOOL_FINISHED` a
+`HTTP_REQUEST`. Úroveň se nastavuje přes `LOG_LEVEL` (`INFO` výchozí).
+Prompty, raw výstupy modelů, hlavičky, query stringy a secrety se do logů
+nepíšou; u promptů/výstupů je jen délka a krátký SHA-256 otisk. Stejná
+timeline je uložená u každého nového běhu v záložce **Myšlení agenta**.
+
+Naplánované kontroly jsou uložené v databázi. Po startu backendu scheduler
+okamžitě projde market/monitory a hned poté splatné wakeupy, takže kontrola
+naplánovaná na dobu vypnutého serveru doběhne po jeho návratu. Více zmeškaných
+kontrol jedné sezóny se sloučí do jednoho catch-up běhu nad čerstvými daty;
+ostatní se označí `superseded`, aby agent zbytečně nevolal model několikrát
+nad stejným snapshotem. Wakeup zaseknutý ve stavu `running` po pádu/deployi
+se po 20 minutách vrátí do fronty.
+
+Model může další kontrolu naplánovat včetně volitelného `focus`, například:
+
+```json
+{
+  "run_at_utc": "2026-12-23T14:30:00Z",
+  "focus": "Zkontrolovat, zda AAPL po otevření US trhu drží nad SMA20 a zda se změnilo riziko pozice.",
+  "context_note": "Po otevření US trhu",
+  "priority": "routine"
+}
+```
+
+`focus` je primární zaměření příští kontroly, ne omezení práce: agent při ní
+stále kontroluje celé portfolio, pozice, SL/TP, limity, hotovost a čerstvost
+dat. Focus se zachová i při sloučení catch-up kontrol, quota deferu a retry.
+
+---
+
 ## Lokální vývoj a testy (bez Authentiku)
 
 ```powershell

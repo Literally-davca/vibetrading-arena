@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+import time
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
@@ -16,18 +18,33 @@ from app.db.models import User
 from app.db.session import get_session_factory
 from app.market_data.worker import get_market_worker_health
 from app.mcp_server.server import router as mcp_router
+from app.observability import configure_logging, log_event
 from app.scheduler.engine import arena_scheduler, get_scheduler_health
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Trigger fail-fast security validation immediately on startup
     settings = get_settings()
+    configure_logging(settings.log_level)
+    log_event(
+        logger,
+        "APP_STARTING",
+        app_env=settings.app_env,
+        t212_env=settings.t212_env,
+        log_level=settings.log_level,
+        scheduler_enabled=settings.app_env != "test",
+    )
     if settings.app_env != "test":
         await arena_scheduler.start()
+    log_event(logger, "APP_STARTED", scheduler=get_scheduler_health())
     yield
+    log_event(logger, "APP_STOPPING")
     if settings.app_env != "test":
         await arena_scheduler.stop_async()
+    log_event(logger, "APP_STOPPED")
 
 
 app = FastAPI(
@@ -72,6 +89,43 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
 
 
 app.add_middleware(SecurityHeadersMiddleware)
+
+
+class RequestLoggingMiddleware(BaseHTTPMiddleware):
+    """One safe line per HTTP action; never logs query, headers or bodies."""
+
+    async def dispatch(self, request: Request, call_next):
+        started = time.monotonic()
+        try:
+            response = await call_next(request)
+        except Exception as exc:
+            log_event(
+                logger,
+                "HTTP_REQUEST",
+                "error",
+                method=request.method,
+                path=request.url.path,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error_type=type(exc).__name__,
+                detail=str(exc),
+            )
+            raise
+        status = "error" if response.status_code >= 500 else "warning" if response.status_code >= 400 else "ok"
+        # Health is polled constantly; keep it available at DEBUG only.
+        log_event(
+            logger,
+            "HTTP_REQUEST",
+            status,
+            level=logging.DEBUG if request.url.path == "/health" and status == "ok" else None,
+            method=request.method,
+            path=request.url.path,
+            status_code=response.status_code,
+            duration_ms=round((time.monotonic() - started) * 1000),
+        )
+        return response
+
+
+app.add_middleware(RequestLoggingMiddleware)
 
 app.include_router(auth_router)
 app.include_router(arena_router)

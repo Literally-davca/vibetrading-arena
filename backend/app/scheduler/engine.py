@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -36,6 +37,7 @@ from app.llm_router.router import LLMRouter, RouterRunResult
 from app.market_data.worker import collect_active_global_tickers, fetch_and_cache_batch, fetch_rss_headlines
 from app.mcp_server.server import issue_scoped_mcp_token
 from app.notifications.dispatcher import send_notification
+from app.observability import log_event, record_event, text_fingerprint
 from app.prompts.builder import build_hygienic_context, ensure_default_prompt_version
 from app.rate_limiter.admission import AdmissionController
 from app.t212_guard.guard import T212Guard, detect_overnight_split_gap
@@ -49,21 +51,36 @@ _scheduler_state: dict[str, Any] = {
     "running": False,
     "last_heartbeat_at": None,
     "advisory_lock_acquired": False,
+    "started_at": None,
+    "last_catch_up_at": None,
+    "last_catch_up_wakeups": 0,
 }
 
 
 def get_scheduler_health() -> dict[str, Any]:
-    hb = _scheduler_state["last_heartbeat_at"]
+    def iso(value: Any) -> Any:
+        return value.isoformat() if isinstance(value, datetime) else value
+
     return {
         "running": _scheduler_state["running"],
-        "last_heartbeat_at": hb.isoformat() if isinstance(hb, datetime) else hb,
+        "last_heartbeat_at": iso(_scheduler_state["last_heartbeat_at"]),
         "advisory_lock_acquired": _scheduler_state["advisory_lock_acquired"],
+        "started_at": iso(_scheduler_state["started_at"]),
+        "last_catch_up_at": iso(_scheduler_state["last_catch_up_at"]),
+        "last_catch_up_wakeups": _scheduler_state["last_catch_up_wakeups"],
     }
 
 
 # --- Retry / backoff policy (bootstrap, wakeups, auto SL/TP) -----------------
 MAX_RUN_ATTEMPTS = 8
 AUTO_SELL_NOTIFY_AFTER_FAILURES = 3
+# A wakeup is a catch-up when it starts materially after its planned time
+# (normal scheduler tick jitter is one minute).
+CATCH_UP_THRESHOLD_SECONDS = 120
+# A claimed wakeup whose worker vanished (deploy/crash) becomes runnable
+# again after this long. Model calls are capped well below this in normal
+# operation; deterministic trade ids make a recovered run idempotent.
+STALE_RUNNING_WAKEUP_MINUTES = 20
 _ATTEMPT_RE = re.compile(r"\[attempt=(\d+)\]")
 _AUTO_SELL_FAILURES_RE = re.compile(r"\[auto_sell_failures=(\d+)\]")
 
@@ -81,6 +98,103 @@ def _attempt_from_note(note: str | None) -> int:
 def _note_with_attempt(note: str | None, attempt: int) -> str:
     base = _ATTEMPT_RE.sub("", note or "").strip()
     return f"{base} [attempt={attempt}]".strip()
+
+
+def _aware_utc(value: datetime) -> datetime:
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def wakeup_scheduling_metadata(
+    wakeups: list[ScheduledWakeup],
+    now: datetime,
+    primary_id: str | None = None,
+) -> dict[str, Any]:
+    """Describe planned vs actual start for logs, UI and the model prompt."""
+
+    if not wakeups:
+        return {"catch_up": False, "overdue_seconds": 0, "coalesced_wakeup_ids": []}
+    planned = [_aware_utc(w.run_at_utc) for w in wakeups]
+    primary_id = primary_id or wakeups[-1].id
+    earliest = min(planned)
+    latest = max(planned)
+    overdue = max(0, int((now - earliest).total_seconds()))
+    return {
+        "wakeup_ids": [w.id for w in wakeups],
+        "scheduled_for_utc": earliest.isoformat(),
+        "latest_scheduled_for_utc": latest.isoformat(),
+        "started_at_utc": now.isoformat(),
+        "overdue_seconds": overdue,
+        "catch_up": overdue > CATCH_UP_THRESHOLD_SECONDS,
+        "primary_wakeup_id": primary_id,
+        "coalesced_wakeup_ids": [w.id for w in wakeups if w.id != primary_id],
+        "coalesced_count": max(0, len(wakeups) - 1),
+    }
+
+
+def merge_wakeup_focus(wakeups: list[ScheduledWakeup]) -> str:
+    """Combine the focus of coalesced wakeups without losing any check."""
+    items: list[str] = []
+    seen: set[str] = set()
+    seen_notes: set[str] = set()
+    for wakeup in wakeups:
+        focus = str(getattr(wakeup, "focus", "") or "").strip()
+        note = str(getattr(wakeup, "context_note", "") or "").strip()
+        # Internal retry markers are operational metadata, not a check focus.
+        note = re.sub(r"\s*\[attempt=\d+\]\s*$", "", note).strip()
+        if focus and note and note.lower() not in focus.lower() and note not in seen_notes:
+            seen_notes.add(note)
+            item = f"{focus} (kontext: {note})"
+        else:
+            item = focus or note
+        if item and item not in seen:
+            seen.add(item)
+            items.append(item)
+    if len(items) <= 1:
+        return items[0] if items else ""
+    return "\n".join(f"- {item}" for item in items)
+
+
+async def recover_stale_running_wakeups(
+    db: AsyncSession, now: datetime | None = None
+) -> int:
+    """Return wakeups claimed by a vanished worker to the runnable queue."""
+
+    now = now or utcnow()
+    cutoff = now - timedelta(minutes=STALE_RUNNING_WAKEUP_MINUTES)
+    rows = list(
+        (
+            await db.execute(
+                select(ScheduledWakeup).where(ScheduledWakeup.status == "running")
+            )
+        )
+        .scalars()
+        .all()
+    )
+    recovered = 0
+    for wakeup in rows:
+        claimed_at = wakeup.last_attempt_at
+        if claimed_at is not None and _aware_utc(claimed_at) > cutoff:
+            continue
+        attempt = _attempt_from_note(wakeup.context_note) + 1
+        wakeup.context_note = _note_with_attempt(wakeup.context_note, attempt)
+        wakeup.status = "deferred"
+        wakeup.run_at_utc = now
+        recovered += 1
+        log_event(
+            logger,
+            "WAKEUP_RECOVERED",
+            "warning",
+            wakeup_id=wakeup.id,
+            season_id=wakeup.season_id,
+            user_id=wakeup.user_id,
+            claimed_at_utc=_aware_utc(claimed_at).isoformat() if claimed_at else None,
+            attempt=attempt,
+            focus=wakeup.focus or None,
+            reason="claimed wakeup had no finishing worker; scheduled for catch-up",
+        )
+    if recovered:
+        await db.commit()
+    return recovered
 
 
 async def notify_once(
@@ -117,6 +231,18 @@ async def defer_wakeup_with_backoff(
     wakeup.context_note = _note_with_attempt(wakeup.context_note, attempt)
     if attempt > MAX_RUN_ATTEMPTS:
         wakeup.status = "cancelled"
+        log_event(
+            logger,
+            "WAKEUP_CANCELLED",
+            "error",
+            wakeup_id=wakeup.id,
+            season_id=wakeup.season_id,
+            user_id=wakeup.user_id,
+            attempt=attempt,
+            focus=wakeup.focus or None,
+            detail=reason,
+            reason="attempt budget exhausted",
+        )
         await notify_once(
             db,
             wakeup.user_id,
@@ -128,9 +254,18 @@ async def defer_wakeup_with_backoff(
         return False
     wakeup.status = "deferred"
     wakeup.run_at_utc = now + timedelta(minutes=backoff_minutes(attempt))
-    logger.warning(
-        "Wakeup %s deferred (attempt %s, retry in %s min): %s",
-        wakeup.id, attempt, backoff_minutes(attempt), reason,
+    log_event(
+        logger,
+        "WAKEUP_DEFERRED",
+        "deferred",
+        wakeup_id=wakeup.id,
+        season_id=wakeup.season_id,
+        user_id=wakeup.user_id,
+        attempt=attempt,
+        retry_in_minutes=backoff_minutes(attempt),
+        retry_at_utc=wakeup.run_at_utc.isoformat(),
+        focus=wakeup.focus or None,
+        detail=reason,
     )
     return True
 
@@ -224,8 +359,35 @@ async def run_agent_cycle(
     priority: str = "routine",
     dry_run: bool = False,
     trigger_reason: str = "scheduled",
+    focus: str = "",
+    scheduling: dict[str, Any] | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute one complete AI cycle (HUD -> Context -> LLMRouter -> optional execution -> journal)."""
+    cycle_started_at = utcnow()
+    cycle_started = time.monotonic()
+    run_id = run_id or uuid.uuid4().hex[:12]
+    events: list[dict[str, Any]] = []
+    base_fields: dict[str, Any] = {
+        "run_id": run_id,
+        "user_id": season.user_id,
+        "season_id": season.id,
+        "season_name": season.name,
+        "trigger": trigger_reason,
+        "focus": focus or None,
+        "dry_run": dry_run,
+        "priority": priority,
+        "bootstrap": is_bootstrap,
+    }
+
+    def record(event: str, status: str = "ok", **fields: Any) -> dict[str, Any]:
+        return record_event(events, logger, event, status, **{**base_fields, **fields})
+
+    record(
+        "AGENT_CYCLE_STARTED",
+        "overdue" if scheduling and scheduling.get("catch_up") else "ok",
+        scheduling=scheduling,
+    )
     pv = await ensure_default_prompt_version(db)
     if season.prompt_version_id:
         pv_res = await db.execute(select(PromptVersion).where(PromptVersion.id == season.prompt_version_id))
@@ -269,9 +431,28 @@ async def run_agent_cycle(
         if rss_items:
             snapshots.append({"yf_ticker": "MACRO_RSS", "price": "0", "news": rss_items})
 
-    context_prompt = await build_hygienic_context(db, season, hud, snapshots, budgets)
+    context_prompt = await build_hygienic_context(
+        db,
+        season,
+        hud,
+        snapshots,
+        budgets,
+        focus=focus,
+        scheduling=scheduling,
+    )
     sys_prompt = pv.bootstrap_prompt if is_bootstrap else pv.system_prompt
-    run_id = uuid.uuid4().hex[:12]
+    record(
+        "AGENT_CONTEXT_BUILT",
+        prompt_version=pv.version_tag,
+        whitelist_tickers=yf_tickers,
+        snapshot_tickers=sorted(snapshots_by_yf),
+        snapshot_count=len(snapshots_by_yf),
+        rss_snapshot=any(s.get("yf_ticker") == "MACRO_RSS" for s in snapshots),
+        positions=len(hud.get("positions") or []),
+        equity_czk=hud.get("equity_czk"),
+        system_prompt=text_fingerprint(sys_prompt),
+        context_prompt=text_fingerprint(context_prompt),
+    )
     mcp_token = issue_scoped_mcp_token(season.user_id, season.id, run_id, dry_run=dry_run)
 
     router = LLMRouter()
@@ -286,6 +467,10 @@ async def run_agent_cycle(
         prompt_version_tag=pv.version_tag,
         dry_run=dry_run,
         devil_advocate_prompt=pv.devil_advocate_prompt,
+        event_sink=events,
+        run_id=run_id,
+        focus=focus,
+        trigger_reason=trigger_reason,
     )
 
     execution_result: dict[str, Any] | None = None
@@ -321,9 +506,24 @@ async def run_agent_cycle(
         )
         db.add(thesis)
         await db.flush()
+        record(
+            "AGENT_DECISION_PERSISTED",
+            thesis_id=thesis.id,
+            action=dec.action,
+            yf_ticker=dec.yf_ticker or None,
+            t212_ticker=dec.t212_ticker or None,
+            devil_approved=approved if dec.action == "BUY" else None,
+        )
 
         guard = T212Guard()
         if dec.action == "BUY" and approved and dec.amount_czk and dec.t212_ticker:
+            record(
+                "TRADE_EXECUTION_STARTED",
+                action="BUY",
+                t212_ticker=dec.t212_ticker,
+                amount_czk=dec.amount_czk,
+                client_cycle_id=f"{run_id}-buy-{dec.t212_ticker}",
+            )
             gres = await guard.buy_czk(
                 db=db,
                 season_id=season.id,
@@ -336,7 +536,22 @@ async def run_agent_cycle(
             )
             thesis.executed = gres.ok
             execution_result = {"ok": gres.ok, "status_code": gres.status_code, "detail": gres.detail}
+            record(
+                "TRADE_EXECUTION_FINISHED",
+                "ok" if gres.ok else "error",
+                action="BUY",
+                t212_ticker=dec.t212_ticker,
+                status_code=gres.status_code,
+                detail=gres.detail,
+            )
         elif dec.action == "SELL" and dec.sell_quantity and dec.t212_ticker:
+            record(
+                "TRADE_EXECUTION_STARTED",
+                action="SELL",
+                t212_ticker=dec.t212_ticker,
+                sell_quantity=dec.sell_quantity,
+                client_cycle_id=f"{run_id}-sell-{dec.t212_ticker}",
+            )
             gres = await guard.sell_shares(
                 db=db,
                 season_id=season.id,
@@ -347,6 +562,32 @@ async def run_agent_cycle(
             )
             thesis.executed = gres.ok
             execution_result = {"ok": gres.ok, "status_code": gres.status_code, "detail": gres.detail}
+            record(
+                "TRADE_EXECUTION_FINISHED",
+                "ok" if gres.ok else "error",
+                action="SELL",
+                t212_ticker=dec.t212_ticker,
+                status_code=gres.status_code,
+                detail=gres.detail,
+            )
+
+        if execution_result is None and dec.action in ("BUY", "SELL"):
+            execution_result = {
+                "ok": False,
+                "status_code": "NOT_EXECUTED",
+                "detail": (
+                    "Devil's Advocate rejected the BUY"
+                    if dec.action == "BUY" and not approved
+                    else "Decision lacked the fields required for execution"
+                ),
+            }
+            record(
+                "TRADE_EXECUTION_SKIPPED",
+                "warning",
+                action=dec.action,
+                t212_ticker=dec.t212_ticker or None,
+                detail=execution_result["detail"],
+            )
 
         if is_bootstrap:
             season.bootstrap_completed = True
@@ -356,11 +597,11 @@ async def run_agent_cycle(
         for mon_req in dec.monitors_to_upsert or []:
             yf_tk = str(mon_req.get("ticker") or mon_req.get("yf_ticker") or "")
             if not yf_tk:
+                record("MONITOR_PROPOSAL_REJECTED", "warning", detail="missing ticker")
                 continue
             tier = str(mon_req.get("poll_tier", PollTier.NORMAL.value))
-            adm = await admission.reserve_monitor(
-                db,
-                Monitor(
+            try:
+                monitor = Monitor(
                     user_id=season.user_id,
                     season_id=season.id,
                     t212_ticker=wl_by_yf.get(yf_tk, yf_tk),
@@ -371,7 +612,27 @@ async def run_agent_cycle(
                     cooldown_minutes=max(5, int(mon_req.get("cooldown_minutes", 60))),
                     expires_at=utcnow() + timedelta(hours=max(1, min(int(mon_req.get("expires_in_hours", 48)), 720))),
                     reason=str(mon_req.get("reason", "Agent decision")),
-                ),
+                )
+            except Exception as exc:
+                record(
+                    "MONITOR_PROPOSAL_REJECTED",
+                    "warning",
+                    yf_ticker=yf_tk,
+                    error_type=type(exc).__name__,
+                    detail=str(exc),
+                )
+                continue
+            adm = await admission.reserve_monitor(db, monitor)
+            record(
+                "MONITOR_PROPOSAL",
+                "ok" if adm.allowed else "rejected",
+                monitor_id=monitor.id if adm.allowed else None,
+                yf_ticker=yf_tk,
+                condition=monitor.condition,
+                threshold=str(monitor.threshold),
+                poll_tier=tier,
+                detail=adm.detail or None,
+                error_code=adm.error_code,
             )
             if not adm.allowed:
                 db.add(
@@ -386,24 +647,82 @@ async def run_agent_cycle(
                 )
 
         for wu_req in dec.wakeups_to_schedule or []:
-            if not wu_req.get("run_at_utc"):
+            if not wu_req.run_at_utc:
+                record(
+                    "WAKEUP_PROPOSAL_REJECTED",
+                    "warning",
+                    focus=wu_req.focus or None,
+                    detail="missing run_at_utc",
+                )
                 continue
             try:
-                run_at = datetime.fromisoformat(str(wu_req["run_at_utc"]).replace("Z", "+00:00"))
+                run_at = datetime.fromisoformat(wu_req.run_at_utc.replace("Z", "+00:00"))
                 if run_at.tzinfo is None:
                     run_at = run_at.replace(tzinfo=timezone.utc)
-            except Exception:
+                run_at = run_at.astimezone(timezone.utc)
+            except Exception as exc:
+                record(
+                    "WAKEUP_PROPOSAL_REJECTED",
+                    "warning",
+                    focus=wu_req.focus or None,
+                    requested_run_at_utc=wu_req.run_at_utc,
+                    error_type=type(exc).__name__,
+                    detail=str(exc),
+                )
                 continue
-            adm_w = await admission.reserve_wakeup(
-                db,
-                ScheduledWakeup(
-                    user_id=season.user_id,
-                    season_id=season.id,
-                    run_at_utc=run_at,
-                    recurrence=wu_req.get("recurrence"),
-                    priority=str(wu_req.get("priority", "routine")),
-                    context_note=str(wu_req.get("context_note", "")),
-                ),
+            requested_run_at = run_at
+            now_for_schedule = utcnow()
+            clamped = False
+            if run_at <= now_for_schedule:
+                # A model-proposed time in the past should not create an
+                # immediate quota-burning loop. Keep the focus and run the
+                # check soon; server-down catch-up handles genuinely missed
+                # persisted wakeups separately.
+                run_at = now_for_schedule + timedelta(minutes=15)
+                clamped = True
+            duplicate = (
+                await db.execute(
+                    select(ScheduledWakeup).where(
+                        ScheduledWakeup.season_id == season.id,
+                        ScheduledWakeup.status.in_(["pending", "deferred", "running"]),
+                        ScheduledWakeup.run_at_utc >= run_at - timedelta(seconds=60),
+                        ScheduledWakeup.run_at_utc <= run_at + timedelta(seconds=60),
+                        ScheduledWakeup.focus == wu_req.focus,
+                        ScheduledWakeup.context_note == wu_req.context_note,
+                    )
+                )
+            ).scalars().first()
+            if duplicate is not None:
+                record(
+                    "WAKEUP_PROPOSAL_DEDUPLICATED",
+                    "warning",
+                    wakeup_id=duplicate.id,
+                    run_at_utc=duplicate.run_at_utc.isoformat(),
+                    focus=wu_req.focus or None,
+                )
+                continue
+            wakeup = ScheduledWakeup(
+                user_id=season.user_id,
+                season_id=season.id,
+                run_at_utc=run_at,
+                recurrence=wu_req.recurrence,
+                priority=wu_req.priority,
+                focus=wu_req.focus,
+                context_note=wu_req.context_note,
+            )
+            adm_w = await admission.reserve_wakeup(db, wakeup)
+            record(
+                "WAKEUP_PROPOSAL",
+                "ok" if adm_w.allowed else "rejected",
+                wakeup_id=wakeup.id if adm_w.allowed else None,
+                requested_run_at_utc=requested_run_at.isoformat(),
+                run_at_utc=run_at.isoformat(),
+                clamped_from_past=clamped,
+                priority=wu_req.priority,
+                focus=wu_req.focus or None,
+                context_note=wu_req.context_note or None,
+                detail=adm_w.detail or None,
+                error_code=adm_w.error_code,
             )
             if not adm_w.allowed:
                 db.add(
@@ -426,13 +745,28 @@ async def run_agent_cycle(
         )
         await db.commit()
 
+    finished_at = utcnow()
+    duration_ms = round((time.monotonic() - cycle_started) * 1000)
+    record(
+        "AGENT_CYCLE_FINISHED",
+        "deferred" if result.deferred else "hard_fail" if result.grounding_status == "hard_fail" else "ok" if result.ok else "error",
+        provider=result.provider or None,
+        model=result.model_used or None,
+        action=result.decision.action if result.decision else None,
+        grounding_status=result.grounding_status,
+        execution=execution_result,
+        detail=result.error or None,
+        duration_ms=duration_ms,
+    )
+
     # Persist the full reasoning trace (inputs, prompt, raw attempts,
     # verdict) for the read-only "Myšlení agenta" view — also for dry-runs
     # and hard-fails, which otherwise left no trace. No secrets/tokens here.
     agent_run = AgentRun(
         user_id=season.user_id,
         season_id=season.id,
-        trigger_reason=trigger_reason,
+        trigger_reason=trigger_reason[:64],
+        focus=focus,
         dry_run=dry_run,
         ok=result.ok,
         deferred=result.deferred,
@@ -442,7 +776,13 @@ async def run_agent_cycle(
         model_used=result.model_used,
         prompt_version_tag=pv.version_tag,
         summary=(result.decision.journal_summary if result.decision else "") or result.error or trigger_reason,
-        input_snapshot={"hud": hud, "budgets": budgets, "market_snapshots": snapshots},
+        input_snapshot={
+            "hud": hud,
+            "budgets": budgets,
+            "market_snapshots": snapshots,
+            "focus": focus,
+            "scheduling": scheduling,
+        },
         system_prompt=sys_prompt,
         prompt_preview=context_prompt,
         raw_outputs=result.raw_outputs,
@@ -451,6 +791,10 @@ async def run_agent_cycle(
         decision=result.decision.model_dump() if result.decision else None,
         devil_advocate=result.devil_advocate.model_dump() if result.devil_advocate else None,
         execution=execution_result,
+        events=events,
+        started_at=cycle_started_at,
+        finished_at=finished_at,
+        duration_ms=duration_ms,
     )
     db.add(agent_run)
     await db.commit()
@@ -458,6 +802,13 @@ async def run_agent_cycle(
 
     return {
         "agent_run_id": agent_run.id,
+        "run_id": run_id,
+        "focus": focus,
+        "scheduling": scheduling,
+        "events": events,
+        "started_at": cycle_started_at.isoformat(),
+        "finished_at": finished_at.isoformat(),
+        "duration_ms": duration_ms,
         "ok": result.ok,
         "dry_run": dry_run,
         "deferred": result.deferred,
@@ -604,6 +955,10 @@ async def evaluate_zero_token_monitors(db: AsyncSession) -> list[dict[str, Any]]
                     season_id=mon.season_id,
                     run_at_utc=now,
                     priority="routine",
+                    focus=(
+                        f"Zkontrolovat {mon.yf_ticker}: monitor {mon.condition} {threshold} "
+                        f"se spustil při ceně {price}; ověřit dopad na pozici a riziko."
+                    ),
                     context_note=f"Monitor triggered: {mon.yf_ticker} {mon.condition} {threshold} (current {price})",
                     status="pending",
                 )
@@ -629,8 +984,34 @@ async def check_season_lifecycle_and_autopilot(db: AsyncSession) -> list[str]:
         if now < ends:
             continue
 
-        # Close current season
+        # Close current season. Persisted wakeups for a completed season
+        # must not resurrect after a restart or rollover.
         season.status = SeasonStatus.COMPLETED.value
+        stale_wakeups = list(
+            (
+                await db.execute(
+                    select(ScheduledWakeup).where(
+                        ScheduledWakeup.season_id == season.id,
+                        ScheduledWakeup.status.in_(["pending", "deferred", "running"]),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for wakeup in stale_wakeups:
+            wakeup.status = "cancelled"
+        if stale_wakeups:
+            log_event(
+                logger,
+                "SEASON_WAKEUPS_CANCELLED",
+                "warning",
+                season_id=season.id,
+                user_id=season.user_id,
+                count=len(stale_wakeups),
+                wakeup_ids=[w.id for w in stale_wakeups],
+                reason="season completed",
+            )
         lessons = await generate_post_mortem_lessons(db, season)
         season.post_mortem_lessons = lessons
         await send_notification(
@@ -808,6 +1189,7 @@ async def rollover_to_next_season(
             season_id=new_season.id,
             run_at_utc=now,
             priority="routine",
+            focus="Day 0 bootstrap nové sezóny: projít portfolio, whitelist, rizika a navrhnout hlídače i další kontroly.",
             context_note="Auto-Bootstrap Day 0 (Autopilot rollover)",
             status="pending",
         )
@@ -829,7 +1211,7 @@ async def ensure_watchdog_wakeup(db: AsyncSession, season: ArenaSeason, now: dat
             await db.execute(
                 select(func.count(ScheduledWakeup.id)).where(
                     ScheduledWakeup.season_id == season.id,
-                    ScheduledWakeup.status.in_(["pending", "deferred"]),
+                    ScheduledWakeup.status.in_(["pending", "deferred", "running"]),
                 )
             )
         ).scalar()
@@ -869,6 +1251,7 @@ async def ensure_watchdog_wakeup(db: AsyncSession, season: ArenaSeason, now: dat
             season_id=season.id,
             run_at_utc=now,
             priority="routine",
+            focus="Watchdog kontrola po více než 24 h ticha: ověřit pozice, rizika, čerstvost dat a naplánovat další hlídače/kontroly.",
             context_note="Watchdog wakeup: >24h without active price monitors or scheduled wakeups",
             status="pending",
         )
@@ -903,13 +1286,56 @@ class ArenaScheduler:
         except Exception as exc:
             logger.info("Advisory lock check skipped (non-Postgres or local dev): %s", exc)
 
-        self.scheduler.add_job(self._tick_market_and_monitors, "interval", seconds=60, id="market_monitors", replace_existing=True)
-        self.scheduler.add_job(self._tick_wakeups_and_lifecycle, "interval", seconds=60, id="wakeups_lifecycle", replace_existing=True)
-        self.scheduler.add_job(self._tick_nightly, "cron", hour=22, minute=30, id="nightly_eval", replace_existing=True)
+        now = utcnow()
+        # DB wakeups are the durable schedule. Running both ticks immediately
+        # on startup is the server-down fallback: anything planned while the
+        # process was off is caught up now instead of waiting for the next
+        # minute boundary. coalesce/max_instances prevent a backlog of
+        # duplicate interval executions after a long pause.
+        self.scheduler.add_job(
+            self._tick_market_and_monitors,
+            "interval",
+            seconds=60,
+            id="market_monitors",
+            replace_existing=True,
+            next_run_time=now,
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=300,
+        )
+        self.scheduler.add_job(
+            self._tick_wakeups_and_lifecycle,
+            "interval",
+            seconds=60,
+            id="wakeups_lifecycle",
+            replace_existing=True,
+            next_run_time=now + timedelta(seconds=2),
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=300,
+        )
+        self.scheduler.add_job(
+            self._tick_nightly,
+            "cron",
+            hour=22,
+            minute=30,
+            id="nightly_eval",
+            replace_existing=True,
+            coalesce=True,
+            max_instances=1,
+            misfire_grace_time=12 * 60 * 60,
+        )
         self.scheduler.start()
         _scheduler_state["running"] = True
-        _scheduler_state["last_heartbeat_at"] = utcnow()
-        logger.info("ArenaScheduler started (UTC).")
+        _scheduler_state["started_at"] = now
+        _scheduler_state["last_heartbeat_at"] = now
+        log_event(
+            logger,
+            "SCHEDULER_STARTED",
+            timezone="UTC",
+            catch_up_tick_at_utc=(now + timedelta(seconds=2)).isoformat(),
+            advisory_lock_acquired=_scheduler_state["advisory_lock_acquired"],
+        )
 
     async def stop_async(self) -> None:
         if self.scheduler.running:
@@ -922,6 +1348,7 @@ class ArenaScheduler:
             self._lock_conn = None
         _scheduler_state["running"] = False
         _scheduler_state["advisory_lock_acquired"] = False
+        log_event(logger, "SCHEDULER_STOPPED")
 
     def stop(self) -> None:
         if self.scheduler.running:
@@ -930,32 +1357,69 @@ class ArenaScheduler:
 
     async def _tick_market_and_monitors(self) -> None:
         _scheduler_state["last_heartbeat_at"] = utcnow()
+        started = time.monotonic()
         factory = get_session_factory()
         try:
             async with factory() as db:
                 tickers = await collect_active_global_tickers(db)
                 if tickers:
                     await fetch_and_cache_batch(db, tickers, refresh_daily=False)
-                await evaluate_zero_token_monitors(db)
-        except Exception:
+                events = await evaluate_zero_token_monitors(db)
+            if tickers or events:
+                log_event(
+                    logger,
+                    "MARKET_MONITOR_TICK",
+                    tickers=tickers,
+                    ticker_count=len(tickers),
+                    monitor_events=events,
+                    duration_ms=round((time.monotonic() - started) * 1000),
+                )
+        except Exception as exc:
+            log_event(
+                logger,
+                "MARKET_MONITOR_TICK",
+                "error",
+                error_type=type(exc).__name__,
+                detail=str(exc),
+                duration_ms=round((time.monotonic() - started) * 1000),
+            )
             logger.exception("Error in _tick_market_and_monitors")
 
     async def _tick_wakeups_and_lifecycle(self) -> None:
         _scheduler_state["last_heartbeat_at"] = utcnow()
         now = utcnow()
+        tick_started = time.monotonic()
         factory = get_session_factory()
         try:
             async with factory() as db:
+                recovered = await recover_stale_running_wakeups(db, now)
+                if recovered:
+                    log_event(
+                        logger,
+                        "SCHEDULER_CATCH_UP_RECOVERY",
+                        "warning",
+                        recovered_wakeups=recovered,
+                    )
                 await check_season_lifecycle_and_autopilot(db)
 
-                # Watchdog & reconciliation: check active seasons independently
                 active_res = await db.execute(
                     select(ArenaSeason).where(ArenaSeason.status == SeasonStatus.ACTIVE.value)
                 )
-                for season in active_res.scalars().all():
+                seasons = list(active_res.scalars().all())
+                due_total = 0
+                catch_up_total = 0
+                for season in seasons:
                     try:
                         if season.mode != AccountMode.VIRTUAL_OVERRIDE.value:
-                            await reconcile_pending_orders(db, season)
+                            reconcile_summary = await reconcile_pending_orders(db, season)
+                            if reconcile_summary:
+                                log_event(
+                                    logger,
+                                    "ORDER_RECONCILIATION",
+                                    season_id=season.id,
+                                    user_id=season.user_id,
+                                    summary=reconcile_summary,
+                                )
 
                         if not season.bootstrap_completed and season.autopilot_enabled:
                             await self._run_bootstrap_with_backoff(db, season, now)
@@ -969,45 +1433,131 @@ class ArenaScheduler:
                             ).order_by(ScheduledWakeup.run_at_utc.asc())
                         )
                         due = list(wu_res.scalars().all())
-                        for idx, wu in enumerate(due):
+                        if due:
+                            due_total += len(due)
+                            # Several checks missed while the server was off
+                            # become ONE catch-up run. Running each stale
+                            # check separately would burn quota and could
+                            # trade repeatedly on the same fresh snapshot.
+                            primary = max(
+                                due,
+                                key=lambda w: (
+                                    1 if w.priority == "critical" else 0,
+                                    _aware_utc(w.run_at_utc),
+                                ),
+                            )
+                            scheduling = wakeup_scheduling_metadata(due, now, primary.id)
+                            if scheduling["catch_up"]:
+                                catch_up_total += len(due)
+                                _scheduler_state["last_catch_up_at"] = now
+                                _scheduler_state["last_catch_up_wakeups"] = len(due)
+                            merged_focus = merge_wakeup_focus(due)
+                            if merged_focus:
+                                primary.focus = merged_focus
+                            for wakeup in due:
+                                if wakeup.id == primary.id:
+                                    wakeup.status = "running"
+                                    wakeup.last_attempt_at = now
+                                else:
+                                    wakeup.status = "superseded"
+                                    wakeup.executed_at = now
+                            await db.commit()
+                            trigger = (
+                                "catch_up_wakeup"
+                                if scheduling["catch_up"]
+                                else "monitor_wakeup"
+                                if (primary.context_note or "").startswith("Monitor triggered:")
+                                else "scheduled_wakeup"
+                            )
+                            log_event(
+                                logger,
+                                "WAKEUP_CATCH_UP_STARTED" if scheduling["catch_up"] else "WAKEUP_STARTED",
+                                "overdue" if scheduling["catch_up"] else "ok",
+                                wakeup_id=primary.id,
+                                season_id=season.id,
+                                user_id=season.user_id,
+                                priority=primary.priority,
+                                focus=merged_focus or None,
+                                scheduling=scheduling,
+                            )
                             try:
                                 result = await run_agent_cycle(
                                     db,
                                     season,
                                     is_bootstrap=not season.bootstrap_completed,
-                                    priority=wu.priority,
-                                    trigger_reason=wu.context_note or "scheduled_wakeup",
+                                    priority=primary.priority,
+                                    trigger_reason=trigger,
+                                    focus=merged_focus,
+                                    scheduling=scheduling,
+                                    run_id=f"wakeup-{primary.id}",
                                 )
                                 run_ok = bool(result.get("ok"))
                                 run_deferred = bool(result.get("deferred"))
                                 run_error = str(result.get("error") or "agent cycle failed")
                             except Exception as exc:
                                 run_ok, run_deferred, run_error = False, False, str(exc)
-                                logger.exception("Wakeup %s failed", wu.id)
+                                log_event(
+                                    logger,
+                                    "WAKEUP_FAILED",
+                                    "error",
+                                    wakeup_id=primary.id,
+                                    season_id=season.id,
+                                    user_id=season.user_id,
+                                    error_type=type(exc).__name__,
+                                    detail=str(exc),
+                                    scheduling=scheduling,
+                                )
+                                logger.exception("Wakeup %s failed", primary.id)
                             if run_ok or run_deferred:
                                 # Deferred: router already scheduled the retry
-                                # wakeup; this one is superseded, not retried.
-                                wu.status = "executed"
+                                # wakeup (preserving focus); this one is done.
+                                primary.status = "executed"
+                                primary.executed_at = utcnow()
+                                log_event(
+                                    logger,
+                                    "WAKEUP_FINISHED",
+                                    "deferred" if run_deferred else "ok",
+                                    wakeup_id=primary.id,
+                                    season_id=season.id,
+                                    user_id=season.user_id,
+                                    scheduling=scheduling,
+                                )
                             else:
-                                await defer_wakeup_with_backoff(db, wu, now, run_error)
-                                # Don't burn more LLM calls this tick: push the
-                                # remaining due wakeups out by the same backoff.
-                                for rest in due[idx + 1:]:
-                                    rest.status = "deferred"
-                                    rest.run_at_utc = now + timedelta(
-                                        minutes=backoff_minutes(_attempt_from_note(wu.context_note))
-                                    )
-                                await db.commit()
-                                break
-                            # Persist executed immediately; run_agent_cycle
-                            # already committed, so a later rollback at
-                            # session close must not resurrect this wakeup.
+                                await defer_wakeup_with_backoff(db, primary, now, run_error)
                             await db.commit()
 
                         await ensure_watchdog_wakeup(db, season, now)
-                    except Exception:
+                    except Exception as exc:
+                        log_event(
+                            logger,
+                            "SCHEDULER_SEASON_TICK",
+                            "error",
+                            season_id=season.id,
+                            user_id=season.user_id,
+                            error_type=type(exc).__name__,
+                            detail=str(exc),
+                        )
                         logger.exception("Error processing season %s in scheduler tick", season.id)
-        except Exception:
+                if due_total or recovered:
+                    log_event(
+                        logger,
+                        "SCHEDULER_WAKEUP_TICK",
+                        "overdue" if catch_up_total else "ok",
+                        active_seasons=len(seasons),
+                        due_wakeups=due_total,
+                        catch_up_wakeups=catch_up_total,
+                        recovered_wakeups=recovered,
+                        duration_ms=round((time.monotonic() - tick_started) * 1000),
+                    )
+        except Exception as exc:
+            log_event(
+                logger,
+                "SCHEDULER_WAKEUP_TICK",
+                "error",
+                error_type=type(exc).__name__,
+                detail=str(exc),
+                duration_ms=round((time.monotonic() - tick_started) * 1000),
+            )
             logger.exception("Error in _tick_wakeups_and_lifecycle")
 
     async def _run_bootstrap_with_backoff(
@@ -1015,22 +1565,21 @@ class ArenaScheduler:
     ) -> None:
         """Bootstrap exactly once successfully; failures retry with backoff.
 
-        A pending/deferred wakeup in the future (quota defer or a scheduled
-        bootstrap retry) suppresses the per-minute bootstrap attempt, and
-        after MAX_RUN_ATTEMPTS the season is left alone with one notification.
+        A pending/deferred/running wakeup in the future (quota defer or a
+        scheduled bootstrap retry) suppresses the per-minute bootstrap
+        attempt. Due wakeups missed while the server was off are coalesced
+        into one catch-up bootstrap, preserving every focus.
         """
         future_res = await db.execute(
             select(ScheduledWakeup).where(
                 ScheduledWakeup.season_id == season.id,
-                ScheduledWakeup.status.in_(["pending", "deferred"]),
+                ScheduledWakeup.status.in_(["pending", "deferred", "running"]),
                 ScheduledWakeup.run_at_utc > now,
             )
         )
         if future_res.scalars().first() is not None:
             return  # retry already scheduled; do not spam every minute
 
-        # Due wakeups (e.g. the rollover Day-0 wakeup) run as the bootstrap
-        # attempt so their attempt counter drives the backoff.
         due_res = await db.execute(
             select(ScheduledWakeup).where(
                 ScheduledWakeup.season_id == season.id,
@@ -1039,26 +1588,83 @@ class ArenaScheduler:
             ).order_by(ScheduledWakeup.run_at_utc.asc())
         )
         due = list(due_res.scalars().all())
-        wakeup = due[0] if due else None
+        wakeup = due[-1] if due else None
         if wakeup is not None and _attempt_from_note(wakeup.context_note) > MAX_RUN_ATTEMPTS:
             wakeup.status = "cancelled"
+            for other in due:
+                if other.id != wakeup.id:
+                    other.status = "superseded"
+                    other.executed_at = now
             await db.commit()
             return
 
+        scheduling = (
+            wakeup_scheduling_metadata(due, now, wakeup.id if wakeup else None)
+            if due
+            else {
+                "catch_up": False,
+                "overdue_seconds": 0,
+                "started_at_utc": now.isoformat(),
+            }
+        )
+        focus = merge_wakeup_focus(due) or (
+            "Day 0 bootstrap: projít portfolio, whitelist, rizika a navrhnout hlídače i další kontroly."
+        )
+        if wakeup is not None:
+            wakeup.focus = focus
+            wakeup.status = "running"
+            wakeup.last_attempt_at = now
+            for other in due:
+                if other.id != wakeup.id:
+                    other.status = "superseded"
+                    other.executed_at = now
+            await db.commit()
+            if scheduling["catch_up"]:
+                _scheduler_state["last_catch_up_at"] = now
+                _scheduler_state["last_catch_up_wakeups"] = len(due)
+                log_event(
+                    logger,
+                    "BOOTSTRAP_CATCH_UP_STARTED",
+                    "overdue",
+                    wakeup_id=wakeup.id,
+                    season_id=season.id,
+                    user_id=season.user_id,
+                    focus=focus,
+                    scheduling=scheduling,
+                )
+
         try:
             result = await run_agent_cycle(
-                db, season, is_bootstrap=True, trigger_reason="autopilot_bootstrap"
+                db,
+                season,
+                is_bootstrap=True,
+                trigger_reason="catch_up_bootstrap" if scheduling["catch_up"] else "autopilot_bootstrap",
+                focus=focus,
+                scheduling=scheduling,
+                run_id=f"wakeup-{wakeup.id}" if wakeup is not None else None,
             )
             run_ok = bool(result.get("ok"))
             run_deferred = bool(result.get("deferred"))
             run_error = str(result.get("error") or "bootstrap failed")
         except Exception as exc:
             run_ok, run_deferred, run_error = False, False, str(exc)
+            log_event(
+                logger,
+                "BOOTSTRAP_FAILED",
+                "error",
+                season_id=season.id,
+                user_id=season.user_id,
+                wakeup_id=wakeup.id if wakeup else None,
+                error_type=type(exc).__name__,
+                detail=str(exc),
+                scheduling=scheduling,
+            )
             logger.exception("Bootstrap failed for season %s", season.id)
 
         if run_ok or run_deferred:
             if wakeup is not None:
                 wakeup.status = "executed"
+                wakeup.executed_at = utcnow()
                 await db.commit()
             return
 
@@ -1068,6 +1674,7 @@ class ArenaScheduler:
                 season_id=season.id,
                 run_at_utc=now,
                 priority="routine",
+                focus=focus,
                 context_note="autopilot_bootstrap_retry",
                 status="deferred",
             )
@@ -1077,14 +1684,31 @@ class ArenaScheduler:
         await db.commit()
 
     async def _tick_nightly(self) -> None:
+        started = time.monotonic()
+        log_event(logger, "NIGHTLY_JOB_STARTED")
         factory = get_session_factory()
         try:
             async with factory() as db:
                 tickers = await collect_active_global_tickers(db)
                 if tickers:
                     await fetch_and_cache_batch(db, tickers, refresh_daily=True)
-                await run_nightly_evaluation_and_retention(db)
-        except Exception:
+                summary = await run_nightly_evaluation_and_retention(db)
+            log_event(
+                logger,
+                "NIGHTLY_JOB_FINISHED",
+                tickers=tickers,
+                summary=summary,
+                duration_ms=round((time.monotonic() - started) * 1000),
+            )
+        except Exception as exc:
+            log_event(
+                logger,
+                "NIGHTLY_JOB_FINISHED",
+                "error",
+                error_type=type(exc).__name__,
+                detail=str(exc),
+                duration_ms=round((time.monotonic() - started) * 1000),
+            )
             logger.exception("Error in _tick_nightly")
 
 

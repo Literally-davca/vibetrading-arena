@@ -9,6 +9,7 @@ import {
   MessageSquareText,
   PauseCircle,
   Scale,
+  ScrollText,
   ShieldCheck,
   Sparkles,
   TrendingDown,
@@ -59,6 +60,11 @@ interface AgentRun {
   source: string;
   createdAt?: string;
   trigger?: string;
+  focus?: string;
+  events?: AnyObj[];
+  durationMs?: number;
+  startedAt?: string;
+  finishedAt?: string;
   dryRun?: boolean;
   ok?: boolean;
   deferred?: boolean;
@@ -122,6 +128,11 @@ function normalizeRun(raw: AnyObj, source: string, fallbackKey: string): AgentRu
     source,
     createdAt: pick(raw, ["created_at", "started_at", "timestamp", "run_at_utc"]),
     trigger: pick(raw, ["trigger_reason", "trigger", "entry_type", "type"]),
+    focus: pick(raw, ["focus"]) || raw.input_snapshot?.focus || undefined,
+    events: asArray(raw.events) as AnyObj[] | undefined,
+    durationMs: pick(raw, ["duration_ms"]),
+    startedAt: pick(raw, ["started_at"]),
+    finishedAt: pick(raw, ["finished_at"]),
     dryRun: pick(raw, ["dry_run", "is_dry_run"]),
     ok: raw.ok,
     deferred: raw.deferred,
@@ -246,6 +257,11 @@ function RunDetail({
           {[
             ["Zdroj", run.source],
             ["Trigger", run.trigger],
+            ["Zaměření", run.focus],
+            [
+              "Délka běhu",
+              run.durationMs !== undefined ? `${(run.durationMs / 1000).toFixed(1)} s` : undefined,
+            ],
             ["Provider", run.provider],
             ["Model", run.model],
             ["Prompt", run.promptVersion],
@@ -266,6 +282,61 @@ function RunDetail({
           </p>
         )}
       </div>
+
+      <Section
+        title="Průběh akcí a volání modelu"
+        icon={<ScrollText className="h-4 w-4 text-accent" />}
+        defaultOpen
+        badge={run.events?.length ? <Badge>{run.events.length} událostí</Badge> : undefined}
+      >
+        {run.events && run.events.length > 0 ? (
+          <ol className="relative space-y-3 border-l border-line pl-5">
+            {run.events.map((event, i) => {
+              const status = String(event.status || "ok");
+              const bad = ["error", "failed", "hard_fail"].includes(status);
+              const warn = ["warning", "deferred", "rejected", "overdue", "retry"].includes(status);
+              const detail =
+                event.detail ||
+                event.reason ||
+                (event.call_kind ? `call_kind: ${event.call_kind}` : undefined);
+              return (
+                <li key={i} className="relative">
+                  <span
+                    className={`absolute -left-[1.65rem] top-1 h-2.5 w-2.5 rounded-full border-2 border-surface ${
+                      bad ? "bg-rose-500" : warn ? "bg-amber-500" : "bg-accent"
+                    }`}
+                  />
+                  <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                    <span className="font-semibold text-ink">{String(event.event || "EVENT")}</span>
+                    <Badge tone={bad ? "danger" : warn ? "warning" : "positive"}>{status}</Badge>
+                    {event.provider && <Badge>{String(event.provider)}</Badge>}
+                    {event.model && <Badge>{String(event.model)}</Badge>}
+                    {event.duration_ms !== undefined && (
+                      <span className="text-faint">{String(event.duration_ms)} ms</span>
+                    )}
+                    <span className="text-faint">{fmtTime(event.at)}</span>
+                  </div>
+                  {detail && (
+                    <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-ink-2">
+                      {String(detail)}
+                    </p>
+                  )}
+                  {event.focus && (
+                    <p className="mt-1 text-xs leading-relaxed text-ink-2">
+                      <span className="font-medium text-ink">Zaměření:</span> {String(event.focus)}
+                    </p>
+                  )}
+                </li>
+              );
+            })}
+          </ol>
+        ) : (
+          <EmptyState>
+            K tomuto staršímu běhu zatím není uložená timeline událostí. Nové běhy ji mají
+            včetně každého volání modelu, grounding validace a exekuce.
+          </EmptyState>
+        )}
+      </Section>
 
       <Section
         title="Vstupní data"
@@ -605,6 +676,11 @@ export function AgentThinking({
                   <span className="mt-1 line-clamp-2 block whitespace-normal text-xs leading-relaxed text-ink-2">
                     {r.summary || r.decision?.journal_summary || r.trigger || r.source}
                   </span>
+                  {r.focus && (
+                    <span className="mt-1 line-clamp-2 block whitespace-normal text-[11px] leading-relaxed text-accent">
+                      Zaměření: {r.focus}
+                    </span>
+                  )}
                   <span className="mt-0.5 block text-[11px] text-faint">
                     {[r.provider, r.model, r.source].filter(Boolean).join(" · ")}
                   </span>

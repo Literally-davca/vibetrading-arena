@@ -290,8 +290,14 @@ class ScheduledWakeup(Base):
     run_at_utc: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     recurrence: Mapped[str | None] = mapped_column(String(64), nullable=True)  # none | daily_us_open | cron
     priority: Mapped[str] = mapped_column(String(16), default="routine")  # routine | critical
+    # Optional primary emphasis for this check. It guides the next run but
+    # never replaces the agent's full portfolio/risk responsibilities.
+    focus: Mapped[str] = mapped_column(Text, default="")
     context_note: Mapped[str] = mapped_column(Text, default="")
-    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)  # pending | deferred | executed | cancelled
+    # pending | deferred | running | executed | superseded | cancelled
+    status: Mapped[str] = mapped_column(String(24), default="pending", index=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -399,6 +405,7 @@ class AgentRun(Base):
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     season_id: Mapped[str] = mapped_column(ForeignKey("arena_seasons.id", ondelete="CASCADE"), index=True)
     trigger_reason: Mapped[str] = mapped_column(String(64), default="scheduled")
+    focus: Mapped[str] = mapped_column(Text, default="")
     dry_run: Mapped[bool] = mapped_column(Boolean, default=False)
     ok: Mapped[bool] = mapped_column(Boolean, default=False)
     deferred: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -417,6 +424,13 @@ class AgentRun(Base):
     decision: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
     devil_advocate: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
     execution: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
+    # Ordered operational timeline: provider selection, every model call,
+    # grounding, execution and scheduling. Contents are sanitized and never
+    # include prompts, raw outputs, credentials or tokens.
+    events: Mapped[list] = mapped_column(JSONVariant, default=list)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 

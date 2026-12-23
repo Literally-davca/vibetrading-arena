@@ -48,7 +48,9 @@ async def test_t212_catalog_starter_seed_and_search(db_session):
     assert results[0]["t212_ticker"] == "VWCEd_EQ"
     assert results[0]["suggested_yf_ticker"] == "VWCE.DE"
 
-    # Verify newly expanded built-in tickers (US, EU ETF, UK, CZ)
+    # Verify newly expanded built-in tickers (Anthropic, US, EU ETF, UK, CZ)
+    ant = await search_t212_catalog(db_session, "Anthropic")
+    assert any(r["t212_ticker"] == "ANT_US_EQ" and r["suggested_yf_ticker"] == "ANT" for r in ant)
     crwd = await search_t212_catalog(db_session, "CRWD")
     assert any(r["t212_ticker"] == "CRWD_US_EQ" for r in crwd)
     vuaa = await search_t212_catalog(db_session, "VUAA")

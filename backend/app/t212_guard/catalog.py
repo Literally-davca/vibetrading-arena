@@ -84,6 +84,7 @@ STARTER_CATALOG: list[dict[str, str]] = [
     {"t212_ticker": "ULVRl_EQ", "short_name": "ULVR", "name": "Unilever PLC", "currency": "GBP", "isin": "GB00B10RZP78", "type": "STOCK"},
     {"t212_ticker": "CEZ1_EQ", "short_name": "CEZ", "name": "CEZ a.s.", "currency": "CZK", "isin": "CZ0005112300", "type": "STOCK"},
     # --- Additional US Tech, AI, Cloud, Cyber & Semis ---
+    {"t212_ticker": "ANT_US_EQ", "short_name": "ANT", "name": "Anthropic PBC", "currency": "USD", "isin": "", "type": "STOCK"},
     {"t212_ticker": "PANW_US_EQ", "short_name": "PANW", "name": "Palo Alto Networks Inc.", "currency": "USD", "isin": "US6974351057", "type": "STOCK"},
     {"t212_ticker": "CRWD_US_EQ", "short_name": "CRWD", "name": "CrowdStrike Holdings Inc.", "currency": "USD", "isin": "US22788C1053", "type": "STOCK"},
     {"t212_ticker": "NOW_US_EQ", "short_name": "NOW", "name": "ServiceNow Inc.", "currency": "USD", "isin": "US81762P1021", "type": "STOCK"},

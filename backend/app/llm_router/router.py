@@ -373,6 +373,7 @@ class LLMRouter:
         system_prompt: str,
         user_prompt: str,
         log_context: dict[str, Any] | None = None,
+        _retry_empty: bool = True,
     ) -> tuple[bool, str, str]:
         """Call openrouter/free auto-router and return the CONCRETE model ID returned by OpenRouter."""
         headers = {
@@ -389,7 +390,11 @@ class LLMRouter:
             ],
             "response_format": {"type": "json_object"},
             "temperature": 0.2,
-            "max_tokens": 2000,
+            # Reasoning free models (e.g. recursive/flint) burned the old
+            # 2000-token budget on hidden thinking and returned empty
+            # content with finish_reason="length" after ~90s.
+            "max_tokens": 4000,
+            "reasoning": {"exclude": True},
         }
         started = time.monotonic()
         context = log_context or {}
@@ -435,8 +440,18 @@ class LLMRouter:
                     output=text_fingerprint(content),
                     **context,
                 )
+                if not content and _retry_empty:
+                    log_event(logger, "MODEL_CALL_RETRY", "warning", provider="openrouter",
+                              model=concrete_model, reason="empty content", **context)
+                    return await self._call_openrouter_free(
+                        api_key, system_prompt, user_prompt,
+                        log_context=log_context, _retry_empty=False,
+                    )
                 if not content:
-                    return False, "", "OpenRouter returned an empty message content"
+                    return False, "", (
+                        f"OpenRouter returned empty content "
+                        f"(model={concrete_model}, finish_reason={choice.get('finish_reason')})"
+                    )
                 return True, content, concrete_model
         except Exception as exc:
             log_event(
@@ -984,7 +999,7 @@ class LLMRouter:
         logged_model = f"{model_used} [{marker}]" if marker != "attempt" else model_used
         if provider == "agy":
             try:
-                usage_after = await usage_fn(user_id)
+                usage_after = await usage_fn(user_id, force=True) if usage_fn is get_agy_usage else await usage_fn(user_id)
             except Exception:
                 usage_after = usage_before
             delta_5h = max(Decimal("0"), usage_before.remaining_5h_pct - usage_after.remaining_5h_pct)

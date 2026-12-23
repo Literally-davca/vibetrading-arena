@@ -9,7 +9,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 _SENSITIVE_KEY_RE = re.compile(
-    r"(secret|token|password|passwd|authorization|api[_-]?key|credential|cookie)",
+    r"(secret|password|passwd|authorization|api[_-]?key|credential|cookie|access_token|refresh_token|auth_token|mcp_token|bearer)",
     re.IGNORECASE,
 )
 _BEARER_RE = re.compile(r"Bearer\s+[A-Za-z0-9._~+/=-]+", re.IGNORECASE)

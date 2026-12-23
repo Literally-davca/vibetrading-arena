@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import warnings
 import re
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -173,7 +174,9 @@ def _fetch_batch_sync(tickers: list[str], refresh_daily: bool = False) -> dict[s
             # pairs and every agent cycle saw empty MARKET SNAPSHOTS.
             fast = None
             try:
-                fast = getattr(tk, "fast_info", None)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", DeprecationWarning)
+                    fast = getattr(tk, "fast_info", None)
             except Exception as exc:
                 logger.warning("yfinance fast_info failed for %s: %s", sym, exc)
             info: dict[str, Any] = {}

@@ -60,6 +60,9 @@ from app.t212_guard.catalog import (
 from app.t212_guard.guard import T212Guard
 from app.t212_guard.reconciler import check_live_position_discrepancies, reconcile_pending_orders
 
+import logging
+
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["arena"])
 
 
@@ -735,8 +738,13 @@ async def trigger_t212_catalog_sync(
         ex_count = await sync_t212_exchanges(db, client=client)
     except Exception as exc:
         await db.rollback()
+        logger.warning("T212 catalog sync failed: %s", exc)
         raise HTTPException(
-            status_code=502, detail=f"Trading 212 catalog sync failed: {exc}"
+            status_code=502,
+            detail=(
+                "Trading 212 catalog sync failed (check the stored API key/secret "
+                f"and demo/live environment): {str(exc)[:200]}"
+            ),
         ) from exc
     return {"status": "synced", "instruments": inst_count, "exchanges": ex_count}
 
@@ -1207,6 +1215,9 @@ async def get_quotas(user: User = Depends(get_current_user), db: AsyncSession = 
             "available": agy_usage.available,
             "remaining_5h_pct": str(agy_usage.remaining_5h_pct),
             "remaining_weekly_pct": str(agy_usage.remaining_weekly_pct),
+            "window_5h_reset_at": agy_usage.window_5h_reset_at.isoformat() if agy_usage.window_5h_reset_at else None,
+            "window_weekly_reset_at": agy_usage.window_weekly_reset_at.isoformat() if agy_usage.window_weekly_reset_at else None,
+            "buckets": agy_usage.buckets or {},
             "reason": agy_usage.reason,
         },
     }

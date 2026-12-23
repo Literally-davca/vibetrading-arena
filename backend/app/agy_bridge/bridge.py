@@ -31,6 +31,10 @@ class AgyUsageSnapshot:
     window_5h_reset_at: datetime | None = None
     window_weekly_reset_at: datetime | None = None
     reason: str = ""
+    # All quota buckets agy reported, keyed by bucket id
+    # (gemini-5h, gemini-weekly, 3p-5h, 3p-weekly, ...):
+    # {"remaining_pct": "87.92", "reset_at": iso|None, "group": name}
+    buckets: dict[str, dict[str, Any]] | None = None
 
 
 # user_id becomes a directory name under AGY_PROFILES_ROOT, so it must be a
@@ -226,36 +230,145 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
         return None
 
 
-async def get_agy_usage(user_id: str) -> AgyUsageSnapshot:
-    """Query `agy usage --json` in the user's isolated HOME."""
-    code, stdout, stderr = await _run_agy_subprocess(user_id, ["usage", "--json"], timeout_seconds=20)
-    if code != 0:
-        return AgyUsageSnapshot(available=False, reason=stderr.strip() or f"exit={code}")
+def parse_agy_usage(stdout: str) -> AgyUsageSnapshot:
+    """Parse real `agy usage --json` output.
 
+    The actual shape (agy >= 1.5.22) is NOT flat percentages; it is::
+
+        {"status": "SUCCESS", "command": {"data": {"groups": [
+            {"name": "Gemini Models", "buckets": [
+                {"id": "gemini-5h", "window": "5h",
+                 "remaining_fraction": 0.92, "reset_time": "...Z"},
+                {"id": "gemini-weekly", "window": "weekly",
+                 "remaining_fraction": 0.74, "reset_time": "...Z"}]},
+            {"name": "Claude and GPT models", "buckets": [
+                {"id": "3p-5h", ...}, {"id": "3p-weekly", ...}]}]}}}
+
+    Free/Plus plans report only the weekly bucket. Unused pools report
+    reset_time at the Unix epoch. The old parser looked for invented
+    flat keys (``remaining_5h_pct`` ...), never found them, and silently
+    defaulted both windows to 0% — so the reserve-floor check blocked
+    agy permanently and every run fell back to OpenRouter. Unknown
+    shapes now fail closed as unavailable (with the top-level keys in
+    the reason) instead of pretending the quota is exhausted.
+    """
     try:
         data = json.loads(stdout)
-        rem_5h = Decimal(str(data.get("remaining_5h_pct", data.get("window_5h", {}).get("remaining_pct", 0))))
-        rem_wk = Decimal(str(data.get("remaining_weekly_pct", data.get("weekly", {}).get("remaining_pct", 0))))
-        reset_5h = _parse_iso_utc(data.get("reset_5h_at") or data.get("window_5h", {}).get("reset_at"))
-        reset_wk = _parse_iso_utc(data.get("reset_weekly_at") or data.get("weekly", {}).get("reset_at"))
-        return AgyUsageSnapshot(
-            available=True,
-            remaining_5h_pct=rem_5h,
-            remaining_weekly_pct=rem_wk,
-            window_5h_reset_at=reset_5h,
-            window_weekly_reset_at=reset_wk,
-        )
     except Exception as exc:
-        log_event(
-            logger,
-            "AGY_USAGE_PARSE_FAILED",
-            "error",
-            user_id=user_id,
-            error_type=type(exc).__name__,
-            detail=str(exc),
-            stdout=text_fingerprint(stdout),
-        )
         return AgyUsageSnapshot(available=False, reason=f"Invalid agy usage JSON: {exc}")
+    if not isinstance(data, dict):
+        return AgyUsageSnapshot(available=False, reason="agy usage JSON is not an object")
+
+    buckets: dict[str, dict[str, Any]] = {}
+    groups = (
+        ((data.get("command") or {}).get("data") or {}).get("groups")
+        if isinstance(data.get("command"), dict)
+        else None
+    )
+    if isinstance(groups, list):
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            for bucket in group.get("buckets") or []:
+                if not isinstance(bucket, dict) or not bucket.get("id"):
+                    continue
+                frac = bucket.get("remaining_fraction")
+                if frac is None:
+                    continue
+                try:
+                    pct = (Decimal(str(frac)) * 100).quantize(Decimal("0.01"))
+                except Exception:
+                    continue
+                pct = max(Decimal("0"), min(Decimal("100"), pct))
+                reset = _parse_iso_utc(bucket.get("reset_time") or bucket.get("reset_at"))
+                if reset is not None and reset.year <= 1970:
+                    reset = None  # unused pool reports the epoch
+                buckets[str(bucket["id"])] = {
+                    "remaining_pct": str(pct),
+                    "reset_at": reset.isoformat() if reset else None,
+                    "group": str(group.get("name") or ""),
+                    "window": str(bucket.get("window") or ""),
+                }
+
+    if not buckets:
+        # Legacy flat shape (never shipped by agy, kept for tests/tools).
+        if "remaining_5h_pct" in data or "remaining_weekly_pct" in data:
+            return AgyUsageSnapshot(
+                available=True,
+                remaining_5h_pct=Decimal(str(data.get("remaining_5h_pct", 0))),
+                remaining_weekly_pct=Decimal(str(data.get("remaining_weekly_pct", 0))),
+                window_5h_reset_at=_parse_iso_utc(data.get("reset_5h_at")),
+                window_weekly_reset_at=_parse_iso_utc(data.get("reset_weekly_at")),
+            )
+        return AgyUsageSnapshot(
+            available=False,
+            reason=f"Unrecognized agy usage format (keys: {sorted(data)[:8]})",
+        )
+
+    def pick(*ids: str) -> dict[str, Any] | None:
+        for i in ids:
+            if i in buckets:
+                return buckets[i]
+        return None
+
+    # Headless runs use agy's default (Gemini) model, so the Gemini pool
+    # is the one that gates the arena. Fall back to the tightest bucket
+    # of each window if a future agy renames the pools.
+    five = pick("gemini-5h") or min(
+        (b for b in buckets.values() if b["window"] == "5h"),
+        key=lambda b: Decimal(b["remaining_pct"]), default=None,
+    )
+    weekly = pick("gemini-weekly") or min(
+        (b for b in buckets.values() if b["window"] == "weekly"),
+        key=lambda b: Decimal(b["remaining_pct"]), default=None,
+    )
+    if weekly is None:
+        return AgyUsageSnapshot(
+            available=False, reason=f"agy usage has no weekly bucket ({sorted(buckets)})",
+            buckets=buckets,
+        )
+    # Weekly-only plans (Free/Plus) have no 5h bucket: the weekly limit
+    # is the only gate, so mirror it instead of reporting 0%.
+    if five is None:
+        five = weekly
+    return AgyUsageSnapshot(
+        available=True,
+        remaining_5h_pct=Decimal(five["remaining_pct"]),
+        remaining_weekly_pct=Decimal(weekly["remaining_pct"]),
+        window_5h_reset_at=_parse_iso_utc(five["reset_at"]),
+        window_weekly_reset_at=_parse_iso_utc(weekly["reset_at"]),
+        buckets=buckets,
+    )
+
+
+_USAGE_CACHE: dict[str, tuple[float, AgyUsageSnapshot]] = {}
+_USAGE_CACHE_TTL_SECONDS = 60.0
+
+
+async def get_agy_usage(user_id: str, *, force: bool = False) -> AgyUsageSnapshot:
+    """Query `agy usage --json` in the user's isolated HOME (60s cache).
+
+    The subprocess takes ~3s; the quotas endpoint and every agent cycle
+    used to pay that on each load. Post-call accounting passes
+    ``force=True`` so quota deltas stay real.
+    """
+    now = time.monotonic()
+    cached = _USAGE_CACHE.get(user_id)
+    if not force and cached and now - cached[0] < _USAGE_CACHE_TTL_SECONDS:
+        return cached[1]
+    code, stdout, stderr = await _run_agy_subprocess(user_id, ["usage", "--json"], timeout_seconds=20)
+    if code != 0:
+        snap = AgyUsageSnapshot(available=False, reason=stderr.strip() or f"exit={code}")
+    else:
+        snap = parse_agy_usage(stdout)
+        if not snap.available:
+            log_event(
+                logger, "AGY_USAGE_PARSE_FAILED", "error",
+                user_id=user_id, detail=snap.reason,
+                stdout=text_fingerprint(stdout),
+            )
+    _USAGE_CACHE[user_id] = (now, snap)
+    return snap
 
 
 async def run_agy_headless(

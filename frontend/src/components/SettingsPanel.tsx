@@ -503,7 +503,7 @@ export function SettingsPanel({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25 text-xs"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Přidat startovní whitelist (9 instrumentů)
+                  Přidat startovní whitelist
                 </button>
               </div>
             ) : (
@@ -661,6 +661,21 @@ export function SettingsPanel({
               <AlertTriangle className="w-4 h-4 text-amber-400" />
             )}
           </div>
+          {quotasData?.agy_live?.available && quotasData.agy_live.buckets && (
+            <div className="text-xs space-y-1">
+              {Object.entries<any>(quotasData.agy_live.buckets).map(([id, b]) => (
+                <div key={id} className="flex justify-between font-mono">
+                  <span className="text-slate-400">{id}</span>
+                  <span className="text-slate-200">
+                    zbývá {b.remaining_pct} %{b.reset_at ? ` · reset ${new Date(b.reset_at).toLocaleString("cs-CZ")}` : ""}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          {quotasData?.agy_live && !quotasData.agy_live.available && quotasData.agy_live.reason && (
+            <p className="text-xs text-amber-300">Kvótu agy nelze přečíst: {quotasData.agy_live.reason}</p>
+          )}
           <p className="text-xs text-slate-400">
             Izolovaný profil <code className="text-slate-300">/data/agy/&lt;user_id&gt;</code> s natvrdo nastaveným{" "}
             <code className="text-slate-300">&quot;useG1Credits&quot;: false</code>.

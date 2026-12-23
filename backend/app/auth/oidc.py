@@ -10,7 +10,8 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import RedirectResponse
 from itsdangerous import BadSignature, URLSafeTimedSerializer
-from sqlalchemy import or_, select
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -43,12 +44,66 @@ async def _fetch_oidc_metadata(issuer_url: str) -> dict[str, Any]:
         return resp.json()
 
 
+def _email_verified_claim(value: Any) -> bool:
+    """IdPs send email_verified as bool, but some send the string "true"."""
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in ("true", "1", "yes")
+
+
 async def _get_or_create_user(
-    db: AsyncSession, oidc_sub: str, email: str, display_name: str
+    db: AsyncSession,
+    oidc_sub: str,
+    email: str,
+    display_name: str,
+    email_verified: bool = False,
 ) -> User:
-    res = await db.execute(select(User).where(or_(User.oidc_sub == oidc_sub, User.email == email)))
-    user = res.scalar_one_or_none()
-    if user is None:
+    """Resolve an OIDC identity to a local account.
+
+    Pairing an incoming identity with an existing account by e-mail (i.e.
+    replacing its oidc_sub) is only allowed when the IdP asserts
+    email_verified — otherwise anyone able to register an unverified
+    address at the IdP could take over the matching local account.
+    A sub/e-mail conflict (sub of account A, e-mail of account B) is a
+    409, never a 500 from the unique constraints.
+    """
+    by_sub = (
+        await db.execute(select(User).where(User.oidc_sub == oidc_sub))
+    ).scalar_one_or_none()
+    by_email = (
+        await db.execute(select(User).where(User.email == email))
+    ).scalar_one_or_none()
+
+    if by_sub is not None and by_email is not None and by_sub.id != by_email.id:
+        raise HTTPException(
+            status_code=409,
+            detail="OIDC subject and e-mail belong to different accounts",
+        )
+
+    try:
+        if by_sub is not None:
+            # Same identity; only follow an e-mail change the IdP verified
+            # (and which no other account owns — checked above).
+            if email_verified and by_sub.email != email:
+                by_sub.email = email
+                await db.commit()
+                await db.refresh(by_sub)
+            return by_sub
+
+        if by_email is not None:
+            if not email_verified:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        "An account with this e-mail already exists, but the "
+                        "identity provider did not verify the e-mail address"
+                    ),
+                )
+            by_email.oidc_sub = oidc_sub
+            await db.commit()
+            await db.refresh(by_email)
+            return by_email
+
         user = User(oidc_sub=oidc_sub, email=email, display_name=display_name or email)
         db.add(user)
         await db.flush()
@@ -56,11 +111,12 @@ async def _get_or_create_user(
         db.add(QuotaPolicy(user_id=user.id))
         await db.commit()
         await db.refresh(user)
-    elif user.oidc_sub != oidc_sub:
-        user.oidc_sub = oidc_sub
-        await db.commit()
-        await db.refresh(user)
-    return user
+        return user
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409, detail="OIDC subject or e-mail already belongs to another account"
+        ) from exc
 
 
 async def get_current_user(
@@ -87,6 +143,7 @@ async def get_current_user(
             oidc_sub="dev-local-user",
             email="dev@vibetrading.local",
             display_name="Dev Trader",
+            email_verified=True,
         )
 
     raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Authentication required")
@@ -185,11 +242,17 @@ async def callback(
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail=f"OIDC token/userinfo exchange failed: {exc}") from exc
 
+    email_verified = _email_verified_claim(info.get("email_verified"))
+    claimed_email = str(info.get("email") or "")
+    # An unverified e-mail claim is not trusted at all: it must neither pair
+    # with an existing account nor squat that address for a new one.
+    email = claimed_email if (claimed_email and email_verified) else f"{info['sub']}@oidc.local"
     user = await _get_or_create_user(
         db=db,
         oidc_sub=str(info["sub"]),
-        email=str(info.get("email") or f"{info['sub']}@oidc.local"),
+        email=email,
         display_name=str(info.get("name") or info.get("preferred_username") or ""),
+        email_verified=email_verified,
     )
 
     redirect_target = settings.frontend_url.rstrip("/") or "/"
@@ -219,4 +282,5 @@ async def me(user: User = Depends(get_current_user)):
         "id": user.id,
         "email": user.email,
         "display_name": user.display_name,
+        "is_admin": bool(user.is_admin),
     }

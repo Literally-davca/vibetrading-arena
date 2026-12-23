@@ -19,10 +19,12 @@ from app.db.models import (
     ArenaSeason,
     EncryptedCredential,
     GroundingStatus,
+    Notification,
     QuotaPolicy,
     QuotaUsageLog,
     ScheduledWakeup,
     TradeThesis,
+    WhitelistInstrument,
     utcnow,
 )
 from app.notifications.dispatcher import send_notification
@@ -84,8 +86,16 @@ def validate_grounding(
     raw_json_str: str,
     snapshots_by_yf: dict[str, dict[str, Any]],
     tolerance_pct: Decimal = Decimal("0.5"),
+    whitelist_by_yf: dict[str, str] | None = None,
 ) -> tuple[bool, AgentDecisionSchema | None, str]:
-    """Validate JSON schema and verify quoted entry_price matches authoritative snapshot within ±0.5%."""
+    """Validate JSON schema, t212_ticker identity and quoted entry_price.
+
+    For BUY/SELL the decision's t212_ticker must be exactly the whitelist
+    instrument mapped to its yf_ticker (``whitelist_by_yf`` from the DB, or
+    the snapshot's own t212_ticker when no mapping is supplied). A mismatch
+    — e.g. quoting AAPL's price while ordering a different instrument — is a
+    hard grounding failure. entry_price must match the snapshot within ±0.5%.
+    """
     try:
         cleaned = raw_json_str.strip()
         if cleaned.startswith("```"):
@@ -98,6 +108,23 @@ def validate_grounding(
     if decision.action in ("BUY", "SELL"):
         if not decision.yf_ticker or decision.yf_ticker not in snapshots_by_yf:
             return False, None, f"Ticker '{decision.yf_ticker}' not present in authoritative snapshot"
+        if whitelist_by_yf is not None:
+            expected_t212 = whitelist_by_yf.get(decision.yf_ticker)
+            if expected_t212 is None:
+                return (
+                    False,
+                    None,
+                    f"Ticker '{decision.yf_ticker}' is not on the season whitelist",
+                )
+        else:
+            expected_t212 = snapshots_by_yf[decision.yf_ticker].get("t212_ticker")
+        if expected_t212 and decision.t212_ticker != expected_t212:
+            return (
+                False,
+                None,
+                f"t212_ticker mismatch for {decision.yf_ticker}: decision orders "
+                f"'{decision.t212_ticker or '(empty)'}' but whitelist instrument is '{expected_t212}'",
+            )
         if decision.entry_price is None:
             return False, None, "entry_price is required for BUY/SELL decisions"
 
@@ -260,24 +287,28 @@ class LLMRouter:
         priority: str = "routine",
         prompt_version_tag: str = "v1",
         dry_run: bool = False,
+        run_kind: str | None = None,
         devil_advocate_prompt: str = DEFAULT_DEVIL_ADVOCATE_PROMPT_V1,
         # Optional dependency injection hooks for clean unit testing
         agy_usage_fn: Callable[[str], Awaitable[AgyUsageSnapshot]] | None = None,
         agy_run_fn: Callable[..., Awaitable[tuple[bool, str, str]]] | None = None,
         openrouter_fn: Callable[[str, str, str], Awaitable[tuple[bool, str, str]]] | None = None,
     ) -> RouterRunResult:
+        # dry-run/replay still call the real provider, so they are logged and
+        # counted like any other call, only marked with their run_kind.
+        effective_run_kind = run_kind or ("dry_run" if dry_run else "live")
         lock = get_season_run_lock(season.user_id, season.id)
         if dry_run:
             return await self._run_pipeline(
                 db, season, system_prompt, context_prompt, snapshots_by_yf, mcp_token,
                 priority, prompt_version_tag, dry_run, devil_advocate_prompt,
-                agy_usage_fn, agy_run_fn, openrouter_fn,
+                agy_usage_fn, agy_run_fn, openrouter_fn, effective_run_kind,
             )
         async with lock:
             return await self._run_pipeline(
                 db, season, system_prompt, context_prompt, snapshots_by_yf, mcp_token,
                 priority, prompt_version_tag, dry_run, devil_advocate_prompt,
-                agy_usage_fn, agy_run_fn, openrouter_fn,
+                agy_usage_fn, agy_run_fn, openrouter_fn, effective_run_kind,
             )
 
     async def _run_pipeline(
@@ -295,6 +326,7 @@ class LLMRouter:
         agy_usage_fn: Callable[[str], Awaitable[AgyUsageSnapshot]] | None,
         agy_run_fn: Callable[..., Awaitable[tuple[bool, str, str]]] | None,
         openrouter_fn: Callable[[str, str, str], Awaitable[tuple[bool, str, str]]] | None,
+        run_kind: str = "live",
     ) -> RouterRunResult:
         usage_fn = agy_usage_fn or get_agy_usage
         agy_exec = agy_run_fn or run_agy_headless
@@ -325,25 +357,44 @@ class LLMRouter:
                     dry_run,
                 )
 
-        async def _invoke(sys_p: str, usr_p: str) -> tuple[bool, str, str]:
+        # Authoritative yf -> t212 mapping for the Grounding Gate
+        wl_res = await db.execute(
+            select(WhitelistInstrument).where(WhitelistInstrument.season_id == season.id)
+        )
+        whitelist_by_yf = {w.yf_ticker: w.t212_ticker for w in wl_res.scalars().all()}
+
+        async def _invoke(sys_p: str, usr_p: str, call_kind: str) -> tuple[bool, str, str]:
+            """One real provider call = one QuotaUsageLog row, logged immediately.
+
+            Attempt, grounding retry and Devil's Advocate each burn quota, as
+            do dry-run/replay calls; all of them are counted (dry-run/replay
+            rows are marked in model_used so they can be reported separately).
+            """
+            usage_before_call = await usage_fn(season.user_id) if provider == "agy" else usage_before
             if provider == "agy":
-                return await agy_exec(
+                ok, out, model = await agy_exec(
                     user_id=season.user_id,
                     prompt=f"{sys_p}\n\n{usr_p}",
                     mcp_token=mcp_token,
                     json_schema=AgentDecisionSchema.model_json_schema(),
                 )
-            assert openrouter_key is not None
-            return await or_exec(openrouter_key, sys_p, usr_p)
+            else:
+                assert openrouter_key is not None
+                ok, out, model = await or_exec(openrouter_key, sys_p, usr_p)
+            await self._log_quota_call(
+                db, season.user_id, provider, model, priority,
+                usage_before_call, usage_fn, call_kind, run_kind,
+            )
+            return ok, out, model
 
         raw_outputs: list[str] = []
         # Attempt 1
-        ok1, out1, model_used = await _invoke(system_prompt, context_prompt)
+        ok1, out1, model_used = await _invoke(system_prompt, context_prompt, "attempt")
         raw_outputs.append(out1)
         if not ok1:
             return RouterRunResult(ok=False, provider=provider, model_used=model_used, error=out1 or model_used, raw_outputs=raw_outputs)
 
-        valid, decision, notes = validate_grounding(out1, snapshots_by_yf)
+        valid, decision, notes = validate_grounding(out1, snapshots_by_yf, whitelist_by_yf=whitelist_by_yf)
         grounding_status = GroundingStatus.PASSED.value
 
         # Grounding Gate: 1 automatic retry with explicit error feedback
@@ -353,11 +404,11 @@ class LLMRouter:
                 f"Předchozí výstup selhal na validaci: {notes}\n"
                 "Použij přesná čísla z MARKET SNAPSHOTS a vrať validní JSON."
             )
-            ok2, out2, model_used2 = await _invoke(system_prompt, retry_prompt)
+            ok2, out2, model_used2 = await _invoke(system_prompt, retry_prompt, "grounding_retry")
             raw_outputs.append(out2)
             if model_used2:
                 model_used = model_used2
-            valid2, decision2, notes2 = validate_grounding(out2, snapshots_by_yf) if ok2 else (False, None, "Retry call failed")
+            valid2, decision2, notes2 = validate_grounding(out2, snapshots_by_yf, whitelist_by_yf=whitelist_by_yf) if ok2 else (False, None, "Retry call failed")
             if valid2 and decision2 is not None:
                 decision = decision2
                 grounding_status = GroundingStatus.PASSED_AFTER_RETRY.value
@@ -365,7 +416,6 @@ class LLMRouter:
             else:
                 grounding_status = GroundingStatus.HARD_FAIL.value
                 notes = f"Attempt 1: {notes} | Attempt 2: {notes2}"
-                await self._log_quota(db, season.user_id, provider, model_used, priority, usage_before, usage_fn, dry_run)
                 if not dry_run:
                     db.add(
                         TradeThesis(
@@ -403,7 +453,7 @@ class LLMRouter:
                 f"Navržený obchod:\n{decision.model_dump_json(indent=2)}\n\n"
                 f"Kontext a data:\n{context_prompt}"
             )
-            da_ok, da_out, da_model = await _invoke(devil_advocate_prompt, da_user)
+            da_ok, da_out, da_model = await _invoke(devil_advocate_prompt, da_user, "devil_advocate")
             raw_outputs.append(da_out)
             if da_ok:
                 try:
@@ -424,8 +474,6 @@ class LLMRouter:
                     verdict_summary="Rejected defensively.",
                 )
 
-        await self._log_quota(db, season.user_id, provider, model_used, priority, usage_before, usage_fn, dry_run)
-
         return RouterRunResult(
             ok=True,
             provider=provider,
@@ -437,7 +485,7 @@ class LLMRouter:
             raw_outputs=raw_outputs,
         )
 
-    async def _log_quota(
+    async def _log_quota_call(
         self,
         db: AsyncSession,
         user_id: str,
@@ -446,19 +494,31 @@ class LLMRouter:
         priority: str,
         usage_before: AgyUsageSnapshot,
         usage_fn: Callable[[str], Awaitable[AgyUsageSnapshot]],
-        dry_run: bool,
+        call_kind: str,
+        run_kind: str,
     ) -> None:
-        if dry_run:
-            return
+        """Persist exactly one QuotaUsageLog row for one real provider call.
+
+        Committed immediately so the record survives a later failure (and the
+        dry-run path, which otherwise never commits). Non-live runs and
+        non-attempt calls are marked in model_used, e.g.
+        "model-x [dry_run:grounding_retry]", but still counted toward the
+        provider caps because they consume real quota.
+        """
+        marker = call_kind if run_kind == "live" else f"{run_kind}:{call_kind}"
+        logged_model = f"{model_used} [{marker}]" if marker != "attempt" else model_used
         if provider == "agy":
-            usage_after = await usage_fn(user_id)
+            try:
+                usage_after = await usage_fn(user_id)
+            except Exception:
+                usage_after = usage_before
             delta_5h = max(Decimal("0"), usage_before.remaining_5h_pct - usage_after.remaining_5h_pct)
             delta_wk = max(Decimal("0"), usage_before.remaining_weekly_pct - usage_after.remaining_weekly_pct)
             db.add(
                 QuotaUsageLog(
                     user_id=user_id,
                     provider="agy",
-                    model_used=model_used,
+                    model_used=logged_model[:128],
                     delta_5h_pct=delta_5h,
                     delta_weekly_pct=delta_wk,
                     remaining_5h_after=usage_after.remaining_5h_pct,
@@ -473,11 +533,11 @@ class LLMRouter:
                 QuotaUsageLog(
                     user_id=user_id,
                     provider="openrouter",
-                    model_used=model_used,
+                    model_used=logged_model[:128],
                     priority=priority,
                 )
             )
-        await db.flush()
+        await db.commit()
 
     async def _defer_run(
         self,
@@ -499,12 +559,23 @@ class LLMRouter:
                     status="deferred",
                 )
             )
-            await send_notification(
-                db,
-                user_id=season.user_id,
-                level="warning",
-                title=f"AI běh odložen (DEFER) — {season.name}",
-                message=f"{reason}. Další pokus naplánován na {run_at.isoformat()} UTC. Ochranné SL/TP běží dál za 0 tokenů.",
+            # Dedupe: repeated defers for the same season must not spam
+            # notifications (one per season per 6h is enough).
+            title = f"AI běh odložen (DEFER) — {season.name}"
+            recent = await db.execute(
+                select(Notification.id).where(
+                    Notification.user_id == season.user_id,
+                    Notification.title == title,
+                    Notification.created_at >= utcnow() - timedelta(hours=6),
+                )
             )
+            if recent.scalar_one_or_none() is None:
+                await send_notification(
+                    db,
+                    user_id=season.user_id,
+                    level="warning",
+                    title=title,
+                    message=f"{reason}. Další pokus naplánován na {run_at.isoformat()} UTC. Ochranné SL/TP běží dál za 0 tokenů.",
+                )
             await db.commit()
         return RouterRunResult(ok=False, deferred=True, error=reason)

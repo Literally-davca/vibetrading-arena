@@ -2,7 +2,9 @@ FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    TZ=UTC
+    TZ=UTC \
+    GEMINI_FORCE_FILE_STORAGE=true \
+    AGY_CLI_DISABLE_AUTO_UPDATE=1
 
 WORKDIR /app
 
@@ -10,7 +12,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     libpq-dev \
     curl \
+    ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# Antigravity (agy) CLI for the per-user agent login/headless runs. Installed
+# via the official installer; the binary lands in ~/.local/bin/agy and is
+# moved onto the system PATH. pipefail + `agy --version` make the build fail
+# loudly if the download/install breaks, instead of shipping an image where
+# login silently reports "CLI not installed".
+RUN bash -o pipefail -c 'curl -fsSL https://antigravity.google/cli/install.sh | bash' \
+    && install -m 0755 "$HOME/.local/bin/agy" /usr/local/bin/agy \
+    && agy --version
 
 COPY pyproject.toml ./
 RUN pip install --no-cache-dir .

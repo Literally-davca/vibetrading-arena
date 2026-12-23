@@ -63,7 +63,7 @@ async def test_buy_202_submitted_keeps_cash_reserved_for_reconciler(db_session, 
 
     monkeypatch.setattr(guard, "_get_t212_client", _fake_client)
 
-    res = await guard.buy_czk(db_session, season.id, "AAPL_US_EQ", Decimal("400"), "cyc-202-1")
+    res = await guard.buy_czk(db_session, season.id, "AAPL_US_EQ", Decimal("400"), "cyc-202-1", stop_loss=Decimal("185"))
     assert res.ok is True
     assert res.status_code == "202_SUBMITTED"
 

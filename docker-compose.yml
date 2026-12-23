@@ -6,7 +6,7 @@ services:
       TZ: UTC
       POSTGRES_DB: ${POSTGRES_DB:-vibetrading}
       POSTGRES_USER: ${POSTGRES_USER:-vibetrading}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_strong_password}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env (see .env.example)}
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -29,9 +29,9 @@ services:
     environment:
       TZ: UTC
       APP_ENV: ${APP_ENV:-production}
-      APP_SECRET: ${APP_SECRET}
-      ENCRYPTION_KEY: ${ENCRYPTION_KEY}
-      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-vibetrading}:${POSTGRES_PASSWORD:-changeme_strong_password}@postgres:5432/${POSTGRES_DB:-vibetrading}
+      APP_SECRET: ${APP_SECRET:?APP_SECRET must be set in .env (see .env.example)}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY must be set in .env (see .env.example)}
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-vibetrading}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env (see .env.example)}@postgres:5432/${POSTGRES_DB:-vibetrading}
       OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
       OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
       OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
@@ -49,7 +49,7 @@ services:
       BACKUP_DIR: /data/backups
     volumes:
       - agy_profiles:/data/agy
-      - db_backups:/data/backups
+      - db_backups:/data/backups:ro
     expose:
       - "8000"
     healthcheck:
@@ -80,16 +80,27 @@ services:
       PGHOST: postgres
       PGDATABASE: ${POSTGRES_DB:-vibetrading}
       PGUSER: ${POSTGRES_USER:-vibetrading}
-      PGPASSWORD: ${POSTGRES_PASSWORD:-changeme_strong_password}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env (see .env.example)}
     volumes:
       - db_backups:/backups
+    # First backup runs immediately at startup (not after 24h), then daily.
+    # pg_dump writes to a temp file that is only moved into place on success;
+    # on failure the temp file is removed and rotation is skipped, so a
+    # broken dump can never delete the last good backups.
     entrypoint: >
       /bin/sh -c '
+      set -e;
       while true; do
-        sleep 86400;
         TS=$$(date -u +"%Y%m%dT%H%M%SZ");
-        pg_dump -Fc > "/backups/vibetrading_$${TS}.dump";
-        find /backups -name "vibetrading_*.dump" -mtime +14 -delete;
+        TMP="/backups/.vibetrading_$${TS}.dump.tmp";
+        if pg_dump -Fc > "$${TMP}" && test -s "$${TMP}"; then
+          mv "$${TMP}" "/backups/vibetrading_$${TS}.dump";
+          find /backups -name "vibetrading_*.dump" -mtime +14 -delete;
+        else
+          echo "pg_dump failed at $${TS}; keeping existing backups, skipping rotation" >&2;
+          rm -f "$${TMP}";
+        fi;
+        sleep 86400;
       done'
 
 volumes:

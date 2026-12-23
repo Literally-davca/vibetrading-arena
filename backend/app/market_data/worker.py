@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.db.models import ArenaSeason, MarketCache, Monitor, SeasonStatus, WhitelistInstrument, utcnow
 from app.notifications.dispatcher import send_notification
+from app.security.ssrf import safe_get_sync
 
 logger = logging.getLogger(__name__)
 
@@ -229,7 +230,12 @@ def _fetch_rss_sync(feed_urls: list[str], max_items: int = 8) -> list[dict[str, 
     items: list[dict[str, str]] = []
     for url in feed_urls[:5]:
         try:
-            parsed = feedparser.parse(url)
+            # SSRF guard: feed URLs are user-supplied, so fetch them through
+            # the validator (public IPs only, every redirect re-validated,
+            # body size capped) and hand feedparser bytes — never let
+            # feedparser fetch an arbitrary URL itself.
+            content = safe_get_sync(url, timeout=10.0, max_bytes=2_000_000)
+            parsed = feedparser.parse(content)
             for entry in parsed.entries[:3]:
                 title = sanitize_news_text(str(entry.get("title", "")))
                 if title:
@@ -237,7 +243,9 @@ def _fetch_rss_sync(feed_urls: list[str], max_items: int = 8) -> list[dict[str, 
                 if len(items) >= max_items:
                     return items
         except Exception as exc:
-            logger.warning("RSS feed %s failed: %s", url, exc)
+            # No URL/exception text in the log line: feed URLs may carry
+            # credentials/tokens and httpx errors embed the request URL.
+            logger.warning("RSS feed fetch failed (%s)", type(exc).__name__)
     return items
 
 

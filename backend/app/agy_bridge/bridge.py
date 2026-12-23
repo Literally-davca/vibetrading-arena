@@ -31,10 +31,21 @@ class AgyUsageSnapshot:
     reason: str = ""
 
 
+# user_id becomes a directory name under AGY_PROFILES_ROOT, so it must be a
+# single safe path component (real ids are UUIDs). Anything else — "..",
+# slashes, absolute paths, NUL — is a path-traversal attempt.
+_USER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+
+
 def ensure_user_agy_home(user_id: str) -> Path:
     """Create isolated HOME=/data/agy/<user_id> and hard-enforce useG1Credits=false."""
+    if not isinstance(user_id, str) or not _USER_ID_RE.fullmatch(user_id) or ".." in user_id:
+        raise ValueError(f"Invalid user_id for agy home: {user_id!r}")
     settings = get_settings()
-    user_home = settings.agy_profiles_root / user_id
+    root = settings.agy_profiles_root.resolve()
+    user_home = (root / user_id).resolve()
+    if user_home.parent != root:
+        raise ValueError(f"Invalid user_id for agy home: {user_id!r}")
     gemini_dir = user_home / ".gemini"
     gemini_dir.mkdir(parents=True, exist_ok=True)
 
@@ -51,12 +62,55 @@ def ensure_user_agy_home(user_id: str) -> Path:
     return user_home
 
 
+# The agy subprocess runs user-influenced agent workloads, so it must NOT
+# inherit the backend's environment: APP_SECRET, ENCRYPTION_KEY,
+# DATABASE_URL, OIDC_CLIENT_SECRET etc. would otherwise be one `env` dump
+# (or prompt injection) away from leaking. Only this allowlist is copied;
+# per-run values may be added exclusively under the VTA_MCP_* prefix.
+_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "LANG",
+        "LANGUAGE",
+        "TERM",
+        "TZ",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "CURL_CA_BUNDLE",
+        "REQUESTS_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        # Windows basics so local dev keeps working; absent in the container.
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+    }
+)
+
+
 def _build_isolated_env(user_home: Path, extra_env: dict[str, str] | None = None) -> dict[str, str]:
-    env = dict(os.environ)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key in _ENV_ALLOWLIST or key.startswith("LC_")
+    }
+    env.setdefault("PATH", "/usr/local/bin:/usr/bin:/bin")
     env["HOME"] = str(user_home)
     env["TZ"] = "UTC"
+    # Credentials must live as files inside the isolated per-user HOME
+    # (no OS keyring in the container), and the CLI must never self-update
+    # itself out from under the pinned image.
+    env["GEMINI_FORCE_FILE_STORAGE"] = "true"
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
     if extra_env:
-        env.update(extra_env)
+        for key, value in extra_env.items():
+            if key.startswith("VTA_MCP_"):
+                env[key] = value
+            else:
+                logger.warning("Refusing non-VTA_MCP_* extra_env key for agy: %s", key)
     return env
 
 

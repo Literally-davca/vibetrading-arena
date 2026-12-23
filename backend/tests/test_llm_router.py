@@ -21,18 +21,18 @@ def test_fail_fast_security_invariants():
 
     # DEV_AUTH_BYPASS=true in production MUST raise ValueError
     with pytest.raises(ValueError, match="DEV_AUTH_BYPASS"):
-        Settings(app_env="production", t212_env="sandbox", dev_auth_bypass=True, encryption_key="invalid")
+        Settings(app_env="production", t212_env="sandbox", dev_auth_bypass=True, encryption_key="invalid", app_secret="x"*48, database_url="postgresql+asyncpg://u:Str0ng-Passw0rd-123@localhost/db")
 
     # Short or placeholder ENCRYPTION_KEY MUST raise ValueError
     with pytest.raises(ValueError, match="ENCRYPTION_KEY"):
         Settings(app_env="development", t212_env="sandbox", dev_auth_bypass=False, encryption_key="too-short-key")
     with pytest.raises(ValueError, match="ENCRYPTION_KEY"):
-        Settings(app_env="production", t212_env="sandbox", dev_auth_bypass=False, encryption_key="replace_with_valid_fernet_key_44_chars_base64=")
+        Settings(app_env="production", t212_env="sandbox", dev_auth_bypass=False, encryption_key="replace_with_valid_fernet_key_44_chars_base64=", app_secret="x"*48, database_url="postgresql+asyncpg://u:Str0ng-Passw0rd-123@localhost/db")
 
     # 64-char hex key and >=32-char Coolify secret MUST normalize cleanly to 44-char Fernet key
-    s_hex = Settings(app_env="production", t212_env="sandbox", dev_auth_bypass=False, encryption_key="a" * 64)
+    s_hex = Settings(app_env="production", t212_env="sandbox", dev_auth_bypass=False, encryption_key="a" * 64, app_secret="x"*48, database_url="postgresql+asyncpg://u:Str0ng-Passw0rd-123@localhost/db")
     assert len(s_hex.encryption_key) == 44
-    s_coolify = Settings(app_env="production", t212_env="sandbox", dev_auth_bypass=False, encryption_key="X9kL2mP8qR4vT7wZ1nB5cF0jH3yD6sA9")
+    s_coolify = Settings(app_env="production", t212_env="sandbox", dev_auth_bypass=False, encryption_key="X9kL2mP8qR4vT7wZ1nB5cF0jH3yD6sA9", app_secret="x"*48, database_url="postgresql+asyncpg://u:Str0ng-Passw0rd-123@localhost/db")
     assert len(s_coolify.encryption_key) == 44
 
 

@@ -90,6 +90,11 @@ async def sync_t212_catalog(db: AsyncSession, client: Trading212Client | None = 
             if i.get("ticker")
         ]
     else:
+        # Starter catalog only seeds an EMPTY cache; it must never overwrite
+        # a real catalog synced with a user's T212 credentials.
+        existing = (await db.execute(select(T212InstrumentCache).limit(1))).scalar_one_or_none()
+        if existing is not None:
+            return 0
         items = STARTER_CATALOG
 
     count = 0
@@ -148,7 +153,7 @@ async def sync_t212_exchanges(db: AsyncSession, client: Trading212Client) -> int
 
 
 async def search_t212_catalog(db: AsyncSession, query: str, limit: int = 20) -> list[dict[str, Any]]:
-    """Search cached T212 instruments by ticker, short name, name, or ISIN; auto-seeds starter catalog if empty."""
+    """Search cached T212 instruments; seeds the starter catalog only if empty."""
     existing = (await db.execute(select(T212InstrumentCache).limit(1))).scalar_one_or_none()
     if existing is None:
         await sync_t212_catalog(db, client=None, force=True)

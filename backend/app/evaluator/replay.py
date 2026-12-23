@@ -38,9 +38,14 @@ async def run_historical_replay(
     pv = await ensure_default_prompt_version(db)
     if prompt_version_tag:
         pv_res = await db.execute(
-            select(PromptVersion).where(PromptVersion.version_tag == prompt_version_tag)
+            select(PromptVersion).where(
+                PromptVersion.version_tag == prompt_version_tag,
+                (PromptVersion.user_id == season.user_id) | (PromptVersion.user_id.is_(None)),
+            )
         )
-        found = pv_res.scalar_one_or_none()
+        # Prefer the season owner's own prompt over the system one with same tag.
+        candidates = list(pv_res.scalars().all())
+        found = next((c for c in candidates if c.user_id == season.user_id), candidates[0] if candidates else None)
         if found is not None:
             pv = found
 

@@ -4,7 +4,8 @@ import asyncio
 import csv
 import io
 import logging
-from datetime import timedelta
+import re
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -29,52 +30,98 @@ from app.db.models import (
 logger = logging.getLogger(__name__)
 
 
+def _bar_date(bar: dict[str, Any]) -> date | None:
+    raw = bar.get("date") or bar.get("timestamp") or bar.get("ts")
+    if raw is None:
+        return None
+    if isinstance(raw, datetime):
+        return raw.date()
+    if isinstance(raw, date):
+        return raw
+    try:
+        return date.fromisoformat(str(raw)[:10])
+    except ValueError:
+        return None
+
+
+def filter_bars_to_window(
+    bars: list[dict[str, Any]],
+    entry_at: datetime | date | None,
+    horizon_days: int | None,
+) -> list[dict[str, Any]]:
+    """Keep only bars inside [entry, entry + horizon_days].
+
+    Dated bars are filtered by their date (bars before entry or after the
+    horizon must never trigger SL/TP). Undated bars cannot be dated, so they
+    are at least capped to horizon_days+1 daily bars (entry day + horizon).
+    """
+    if entry_at is None or horizon_days is None:
+        return list(bars)
+    entry_date = entry_at.date() if isinstance(entry_at, datetime) else entry_at
+    end_date = entry_date + timedelta(days=horizon_days)
+    dated = [b for b in bars if _bar_date(b) is not None]
+    if dated:
+        return [b for b in dated if entry_date <= _bar_date(b) <= end_date]  # type: ignore[operator]
+    return list(bars)[: horizon_days + 1]
+
+
 def evaluate_triple_barrier_on_bars(
     entry_price: Decimal,
     stop_loss: Decimal | None,
     take_profit: Decimal | None,
-    bars: list[dict[str, Decimal]],
+    bars: list[dict[str, Any]],
     horizon_expired: bool = False,
+    action: str = "BUY",
+    entry_at: datetime | date | None = None,
+    horizon_days: int | None = None,
 ) -> tuple[str, Decimal, Decimal]:
     """
-    Evaluate Triple Barrier over daily OHLC bars.
+    Evaluate Triple Barrier over daily OHLC bars inside [entry, entry+horizon].
     Conservative tie-breaker: if BOTH stop_loss and take_profit fall inside the same bar's [low, high],
     SL wins (returns 'SL').
+    SELL theses are short: SL sits above entry, TP below, and the return is
+    inverted ((entry - exit) / entry). MAE stays <= 0 (worst adverse move).
     Returns: (outcome, realized_return_pct, mae_pct).
     """
+    bars = filter_bars_to_window(bars, entry_at, horizon_days)
     if entry_price <= 0 or not bars:
         return "OPEN", Decimal("0"), Decimal("0")
 
+    is_sell = str(action).upper() == "SELL"
+    sign = Decimal("-1") if is_sell else Decimal("1")
     worst_adverse_pct = Decimal("0")
     last_close = entry_price
 
     for bar in bars:
-        low = bar["low"]
-        high = bar["high"]
-        close = bar["close"]
+        low = Decimal(str(bar["low"]))
+        high = Decimal(str(bar["high"]))
+        close = Decimal(str(bar["close"]))
         last_close = close
 
-        adverse = ((low - entry_price) / entry_price) * Decimal("100")
+        # Adverse excursion: down-move for long, up-move for short (reported <= 0)
+        adverse_raw = (high - entry_price) if is_sell else (low - entry_price)
+        adverse = sign * (adverse_raw / entry_price) * Decimal("100")
         if adverse < worst_adverse_pct:
             worst_adverse_pct = adverse
 
-        hit_sl = stop_loss is not None and low <= stop_loss
-        hit_tp = take_profit is not None and high >= take_profit
+        if is_sell:
+            hit_sl = stop_loss is not None and high >= stop_loss
+            hit_tp = take_profit is not None and low <= take_profit
+        else:
+            hit_sl = stop_loss is not None and low <= stop_loss
+            hit_tp = take_profit is not None and high >= take_profit
 
         # Conservative tie-breaker: SL wins if both hit in the same daily bar
         if hit_sl:
-            ret = ((stop_loss - entry_price) / entry_price) * Decimal("100")  # type: ignore[operator]
+            ret = sign * ((stop_loss - entry_price) / entry_price) * Decimal("100")  # type: ignore[operator]
             return "SL", ret.quantize(Decimal("0.0001")), worst_adverse_pct.quantize(Decimal("0.0001"))
         if hit_tp:
-            ret = ((take_profit - entry_price) / entry_price) * Decimal("100")  # type: ignore[operator]
+            ret = sign * ((take_profit - entry_price) / entry_price) * Decimal("100")  # type: ignore[operator]
             return "TP", ret.quantize(Decimal("0.0001")), worst_adverse_pct.quantize(Decimal("0.0001"))
 
-    if horizon_expired:
-        ret = ((last_close - entry_price) / entry_price) * Decimal("100")
-        return "TIME_EXPIRED", ret.quantize(Decimal("0.0001")), worst_adverse_pct.quantize(Decimal("0.0001"))
-
-    ret = ((last_close - entry_price) / entry_price) * Decimal("100")
-    return "OPEN", ret.quantize(Decimal("0.0001")), worst_adverse_pct.quantize(Decimal("0.0001"))
+    ret = sign * ((last_close - entry_price) / entry_price) * Decimal("100")
+    outcome = "TIME_EXPIRED" if horizon_expired else "OPEN"
+    return outcome, ret.quantize(Decimal("0.0001")), worst_adverse_pct.quantize(Decimal("0.0001"))
 
 
 def compute_brier_score(confidence: Decimal, outcome_success: bool) -> Decimal:
@@ -82,11 +129,18 @@ def compute_brier_score(confidence: Decimal, outcome_success: bool) -> Decimal:
     return ((confidence - y) ** 2).quantize(Decimal("0.000001"))
 
 
-def _download_raw_bars_sync(symbol: str, start_date: str) -> list[dict[str, Decimal]]:
-    """Fetch unadjusted daily OHLCV (auto_adjust=False, actions=True) so dividends never distort SL/TP."""
+def _download_raw_bars_sync(
+    symbol: str, start_date: str, end_date: str | None = None
+) -> list[dict[str, Any]]:
+    """Fetch unadjusted daily OHLCV (auto_adjust=False, actions=True) so dividends never distort SL/TP.
+
+    ``end_date`` is exclusive (yfinance semantics); callers pass
+    entry+horizon+1day so no post-horizon bar is ever downloaded.
+    """
     df = yf.download(
         tickers=symbol,
         start=start_date,
+        end=end_date,
         interval="1d",
         auto_adjust=False,
         actions=True,
@@ -95,14 +149,15 @@ def _download_raw_bars_sync(symbol: str, start_date: str) -> list[dict[str, Deci
     )
     if df is None or df.empty:
         return []
-    bars: list[dict[str, Decimal]] = []
+    bars: list[dict[str, Any]] = []
     if isinstance(df.columns, pd.MultiIndex):
         df = df.droplevel(1, axis=1)
-    for _, row in df.iterrows():
+    for idx, row in df.iterrows():
         if pd.isna(row.get("Low")) or pd.isna(row.get("High")) or pd.isna(row.get("Close")):
             continue
         bars.append(
             {
+                "date": idx.date().isoformat() if hasattr(idx, "date") else str(idx)[:10],
                 "low": Decimal(str(round(float(row["Low"]), 6))),
                 "high": Decimal(str(round(float(row["High"]), 6))),
                 "close": Decimal(str(round(float(row["Close"]), 6))),
@@ -121,14 +176,15 @@ async def evaluate_thesis(
     now = utcnow()
     created = thesis.created_at
     if created.tzinfo is None:
-        from datetime import timezone
         created = created.replace(tzinfo=timezone.utc)
     horizon_expired = now >= (created + timedelta(days=thesis.horizon_days))
 
     bars = bars_override
     if bars is None and thesis.yf_ticker:
         start_str = created.strftime("%Y-%m-%d")
-        bars = await asyncio.to_thread(_download_raw_bars_sync, thesis.yf_ticker, start_str)
+        # yfinance end is exclusive: entry + horizon + 1 day bounds the window
+        end_str = (created + timedelta(days=thesis.horizon_days + 1)).strftime("%Y-%m-%d")
+        bars = await asyncio.to_thread(_download_raw_bars_sync, thesis.yf_ticker, start_str, end_str)
 
     outcome, realized_ret, mae_pct = evaluate_triple_barrier_on_bars(
         entry_price=Decimal(thesis.entry_price),
@@ -136,6 +192,9 @@ async def evaluate_thesis(
         take_profit=Decimal(thesis.take_profit) if thesis.take_profit is not None else None,
         bars=bars or [],
         horizon_expired=horizon_expired,
+        action=thesis.action,
+        entry_at=created,
+        horizon_days=thesis.horizon_days,
     )
 
     alpha = (realized_ret - benchmark_return_pct).quantize(Decimal("0.0001"))
@@ -179,9 +238,14 @@ async def purge_old_logs(db: AsyncSession, retention_days: int | None = None) ->
     }
 
 
-async def _compute_benchmark_return_pct(symbol: str, start_date: str) -> Decimal:
+async def _compute_benchmark_return_pct(
+    symbol: str, start_date: str, horizon_days: int | None = None
+) -> Decimal:
     try:
-        bars = await asyncio.to_thread(_download_raw_bars_sync, symbol, start_date)
+        end_str = None
+        if horizon_days is not None:
+            end_str = (date.fromisoformat(start_date) + timedelta(days=horizon_days + 1)).isoformat()
+        bars = await asyncio.to_thread(_download_raw_bars_sync, symbol, start_date, end_str)
         if len(bars) >= 2 and bars[0]["close"] > 0:
             ret = ((bars[-1]["close"] - bars[0]["close"]) / bars[0]["close"]) * Decimal("100")
             return ret.quantize(Decimal("0.0001"))
@@ -195,7 +259,7 @@ async def run_nightly_evaluation_and_retention(db: AsyncSession) -> dict[str, An
     res = await db.execute(select(TradeThesis).where(TradeThesis.action.in_(["BUY", "SELL"])))
     theses = list(res.scalars().all())
     evaluated_count = 0
-    benchmark_cache: dict[tuple[str, str], Decimal] = {}
+    benchmark_cache: dict[tuple[str, str, int], Decimal] = {}
     for thesis in theses:
         ev_res = await db.execute(select(ThesisEvaluation).where(ThesisEvaluation.thesis_id == thesis.id))
         existing = ev_res.scalar_one_or_none()
@@ -206,9 +270,11 @@ async def run_nightly_evaluation_and_retention(db: AsyncSession) -> dict[str, An
             season = s_res.scalar_one_or_none()
             bench_sym = season.target_benchmark if season else "^GSPC"
             start_str = thesis.created_at.strftime("%Y-%m-%d")
-            cache_key = (bench_sym, start_str)
+            cache_key = (bench_sym, start_str, thesis.horizon_days)
             if cache_key not in benchmark_cache:
-                benchmark_cache[cache_key] = await _compute_benchmark_return_pct(bench_sym, start_str)
+                benchmark_cache[cache_key] = await _compute_benchmark_return_pct(
+                    bench_sym, start_str, thesis.horizon_days
+                )
             await evaluate_thesis(db, thesis, benchmark_return_pct=benchmark_cache[cache_key])
             evaluated_count += 1
         except Exception as exc:
@@ -256,6 +322,22 @@ async def generate_post_mortem_lessons(db: AsyncSession, season: ArenaSeason) ->
     return lessons[:8]
 
 
+_PURE_NUMBER_RE = re.compile(r"^-?\d+(\.\d+)?$")
+
+
+def csv_safe_cell(value: Any) -> str:
+    """Neutralize spreadsheet formula injection (OWASP): prefix cells whose
+    first non-space character is one of = + - @ (or tab/CR) with a single
+    quote. Pure numbers (e.g. a negative quantity "-5") stay numeric."""
+    text = "" if value is None else str(value)
+    stripped = text.lstrip(" \t\r\n")
+    if stripped[:1] in ("=", "+", "-", "@") and not _PURE_NUMBER_RE.match(stripped):
+        return "'" + text
+    if text[:1] in ("\t", "\r"):
+        return "'" + text
+    return text
+
+
 async def export_season_report_csv(db: AsyncSession, season: ArenaSeason) -> str:
     """Export all season orders, fills, FX rates, and fees as CSV."""
     res = await db.execute(
@@ -283,17 +365,17 @@ async def export_season_report_csv(db: AsyncSession, season: ArenaSeason) -> str
     for row in res.scalars().all():
         writer.writerow(
             [
-                row.created_at.isoformat(),
-                row.client_cycle_id or "",
-                row.action,
-                row.t212_ticker or "",
-                str(row.quantity) if row.quantity is not None else "",
-                str(row.fill_price) if row.fill_price is not None else "",
-                row.currency or "",
-                str(row.fx_rate) if row.fx_rate is not None else "",
-                str(row.fx_fee_czk) if row.fx_fee_czk is not None else "",
-                row.status_code,
-                row.detail,
+                csv_safe_cell(row.created_at.isoformat()),
+                csv_safe_cell(row.client_cycle_id or ""),
+                csv_safe_cell(row.action),
+                csv_safe_cell(row.t212_ticker or ""),
+                csv_safe_cell(str(row.quantity) if row.quantity is not None else ""),
+                csv_safe_cell(str(row.fill_price) if row.fill_price is not None else ""),
+                csv_safe_cell(row.currency or ""),
+                csv_safe_cell(str(row.fx_rate) if row.fx_rate is not None else ""),
+                csv_safe_cell(str(row.fx_fee_czk) if row.fx_fee_czk is not None else ""),
+                csv_safe_cell(row.status_code),
+                csv_safe_cell(row.detail),
             ]
         )
     return buf.getvalue()

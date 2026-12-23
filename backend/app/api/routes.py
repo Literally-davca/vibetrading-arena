@@ -2,12 +2,15 @@ from __future__ import annotations
 
 from datetime import timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import PlainTextResponse
-from pydantic import BaseModel, Field
-from sqlalchemy import desc, select
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from sqlalchemy import delete as sa_delete
+from sqlalchemy import desc, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agy_bridge.bridge import agy_login_manager, get_agy_usage
@@ -21,6 +24,8 @@ from app.db.models import (
     Monitor,
     Notification,
     OrderAuditLog,
+    PendingOrder,
+    PollTier,
     PromptVersion,
     QuotaPolicy,
     ScheduledWakeup,
@@ -30,6 +35,7 @@ from app.db.models import (
     TradeThesis,
     User,
     VirtualCashBalance,
+    VirtualPosition,
     WhitelistInstrument,
     utcnow,
 )
@@ -51,67 +57,193 @@ from app.t212_guard.reconciler import check_live_position_discrepancies, reconci
 router = APIRouter(prefix="/api", tags=["arena"])
 
 
+def _validate_http_url(value: str, *, field: str) -> str:
+    """http/https URL with a host and no embedded credentials.
+
+    SSRF protection for actually fetching the URL lives in the fetcher
+    (segment A); this only rejects malformed/dangerous shapes at input time.
+    """
+    v = value.strip()
+    if not v or any(ch.isspace() for ch in v) or len(v) > 2048:
+        raise ValueError(f"{field} must be a valid URL")
+    parsed = urlparse(v)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"{field} must be an http(s) URL with a host")
+    if parsed.username or parsed.password:
+        raise ValueError(f"{field} must not contain embedded credentials")
+    return v
+
+
 class CreateSeasonRequest(BaseModel):
     name: str = Field(min_length=2, max_length=128)
     mode: AccountMode = AccountMode.VIRTUAL_OVERRIDE
     duration_days: int = Field(default=30, ge=1, le=365)
     autopilot_enabled: bool = True
     autopilot_reset_cash_on_paper: bool = False
-    initial_budget_czk: Decimal = Field(default=Decimal("1000.00"), gt=0)
-    target_benchmark: str = "^GSPC"
-    target_min_return_pct: Decimal = Decimal("2.0")
-    max_drawdown_pct: Decimal = Decimal("15.0")
-    max_position_pct: Decimal = Decimal("50.0")
-    max_sector_pct: Decimal = Decimal("60.0")
-    max_currency_pct: Decimal = Decimal("80.0")
-    max_risk_per_trade_pct: Decimal = Decimal("3.0")
-    min_trade_czk: Decimal = Decimal("100.0")
-    max_trades_per_day: int = 2
+    initial_budget_czk: Decimal = Field(default=Decimal("1000.00"), gt=0, le=Decimal("1000000000"))
+    target_benchmark: str = Field(default="^GSPC", min_length=1, max_length=32)
+    target_min_return_pct: Decimal = Field(default=Decimal("2.0"), ge=0, le=100)
+    max_drawdown_pct: Decimal = Field(default=Decimal("15.0"), gt=0, le=100)
+    max_position_pct: Decimal = Field(default=Decimal("50.0"), gt=0, le=100)
+    max_sector_pct: Decimal = Field(default=Decimal("60.0"), gt=0, le=100)
+    max_currency_pct: Decimal = Field(default=Decimal("80.0"), gt=0, le=100)
+    max_risk_per_trade_pct: Decimal = Field(default=Decimal("3.0"), gt=0, le=100)
+    min_trade_czk: Decimal = Field(default=Decimal("100.0"), gt=0, le=Decimal("1000000000"))
+    max_trades_per_day: int = Field(default=2, ge=0, le=100)
     keep_native_currency_on_sell: bool = True
-    rss_feeds: list[str] = Field(default_factory=list)
+    rss_feeds: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("rss_feeds")
+    @classmethod
+    def _check_rss_feeds(cls, feeds: list[str]) -> list[str]:
+        return [_validate_http_url(f, field="rss_feeds entry") for f in feeds]
 
 
 class WhitelistAddRequest(BaseModel):
-    t212_ticker: str
-    yf_ticker: str
-    display_name: str = ""
-    currency: str = "USD"
-    sector: str = "Unknown"
-    quantity_precision: int = 6
-    unlocked_user_shares: Decimal = Decimal("0")
+    t212_ticker: str = Field(min_length=1, max_length=64)
+    yf_ticker: str = Field(min_length=1, max_length=64)
+    display_name: str = Field(default="", max_length=128)
+    currency: str = Field(default="USD", min_length=3, max_length=3)
+    sector: str = Field(default="Unknown", max_length=64)
+    quantity_precision: int = Field(default=6, ge=0, le=12)
+    # Shares of the user's own holding the bot may sell; never negative.
+    unlocked_user_shares: Decimal = Field(default=Decimal("0"), ge=0, le=Decimal("1000000000"))
+
+    @field_validator("t212_ticker", "yf_ticker")
+    @classmethod
+    def _strip_ticker(cls, v: str) -> str:
+        v = v.strip()
+        if not v or any(ch.isspace() for ch in v):
+            raise ValueError("ticker must not be empty or contain whitespace")
+        return v
+
+    @field_validator("currency")
+    @classmethod
+    def _check_currency(cls, v: str) -> str:
+        v = v.strip().upper()
+        if len(v) != 3 or not v.isalpha():
+            raise ValueError("currency must be a 3-letter code")
+        return v
+
+
+class _ApiKeyPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    api_key: str = Field(min_length=1, max_length=1024)
+
+    @field_validator("api_key")
+    @classmethod
+    def _strip_key(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("api_key must not be empty")
+        return v
+
+
+class _DiscordPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    webhook_url: str = Field(min_length=1, max_length=2048)
+
+    @field_validator("webhook_url")
+    @classmethod
+    def _check_webhook(cls, v: str) -> str:
+        v = _validate_http_url(v, field="webhook_url")
+        parsed = urlparse(v)
+        if parsed.scheme != "https" or parsed.hostname not in (
+            "discord.com",
+            "discordapp.com",
+            "canary.discord.com",
+            "ptb.discord.com",
+        ):
+            raise ValueError("webhook_url must be an https Discord webhook URL")
+        return v
+
+
+class _TelegramPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    bot_token: str = Field(min_length=1, max_length=256)
+    chat_id: str = Field(min_length=1, max_length=64)
+
+    @field_validator("bot_token", "chat_id", mode="before")
+    @classmethod
+    def _coerce_str(cls, v: Any) -> Any:
+        return str(v) if isinstance(v, int) else v
+
+    @field_validator("bot_token", "chat_id")
+    @classmethod
+    def _strip(cls, v: str) -> str:
+        v = v.strip()
+        if not v or any(ch.isspace() for ch in v):
+            raise ValueError("value must not be empty or contain whitespace")
+        return v
+
+
+# Typed credential payloads per provider — no arbitrary dicts are stored.
+CREDENTIAL_PAYLOAD_MODELS: dict[str, type[BaseModel]] = {
+    "t212_demo": _ApiKeyPayload,
+    "t212_live": _ApiKeyPayload,
+    "openrouter": _ApiKeyPayload,
+    "discord": _DiscordPayload,
+    "telegram": _TelegramPayload,
+}
 
 
 class CredentialUpsertRequest(BaseModel):
-    provider: str  # t212_demo | t212_live | openrouter | discord | telegram
+    provider: Literal["t212_demo", "t212_live", "openrouter", "discord", "telegram"]
     payload: dict[str, Any]
+
+    @model_validator(mode="after")
+    def _validate_payload(self) -> "CredentialUpsertRequest":
+        model = CREDENTIAL_PAYLOAD_MODELS[self.provider]
+        try:
+            typed = model.model_validate(self.payload)
+        except ValidationError as exc:
+            raise ValueError(
+                f"Invalid payload for provider '{self.provider}': "
+                + "; ".join(
+                    f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()
+                )
+            ) from exc
+        self.payload = typed.model_dump()
+        return self
 
 
 class QuotaPolicyUpdateRequest(BaseModel):
-    floor_5h_pct: Decimal = Decimal("40.0")
-    floor_weekly_pct: Decimal = Decimal("30.0")
-    bot_cap_5h_pct: Decimal = Decimal("25.0")
-    bot_cap_weekly_pct: Decimal = Decimal("35.0")
-    openrouter_daily_limit: int = 50
-    openrouter_urgent_reserve: int = 10
-    critical_fallback_mode: str = "FALLBACK"
+    floor_5h_pct: Decimal = Field(default=Decimal("40.0"), ge=0, le=100)
+    floor_weekly_pct: Decimal = Field(default=Decimal("30.0"), ge=0, le=100)
+    bot_cap_5h_pct: Decimal = Field(default=Decimal("25.0"), ge=0, le=100)
+    bot_cap_weekly_pct: Decimal = Field(default=Decimal("35.0"), ge=0, le=100)
+    openrouter_daily_limit: int = Field(default=50, ge=0, le=100000)
+    openrouter_urgent_reserve: int = Field(default=10, ge=0, le=100000)
+    critical_fallback_mode: Literal["FALLBACK", "DEFER"] = "FALLBACK"
+
+    @model_validator(mode="after")
+    def _reserve_within_limit(self) -> "QuotaPolicyUpdateRequest":
+        if self.openrouter_urgent_reserve > self.openrouter_daily_limit:
+            raise ValueError("openrouter_urgent_reserve must not exceed openrouter_daily_limit")
+        return self
 
 
 class AgyCodeSubmitRequest(BaseModel):
-    code: str
+    code: str = Field(min_length=1, max_length=512)
 
 
 class PromptVersionCreateRequest(BaseModel):
-    version_tag: str = Field(min_length=2, max_length=64)
-    system_prompt: str = Field(min_length=10)
-    bootstrap_prompt: str = Field(min_length=10)
-    devil_advocate_prompt: str = Field(min_length=10)
+    version_tag: str = Field(
+        min_length=2, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    )
+    system_prompt: str = Field(min_length=10, max_length=20000)
+    bootstrap_prompt: str = Field(min_length=10, max_length=20000)
+    devil_advocate_prompt: str = Field(min_length=10, max_length=20000)
 
 
 class ReplayRequest(BaseModel):
-    yf_ticker: str
+    yf_ticker: str = Field(min_length=1, max_length=64)
     lookback_days: int = Field(default=30, ge=7, le=180)
     max_llm_calls: int = Field(default=5, ge=1, le=15)
-    prompt_version_tag: str | None = None
+    prompt_version_tag: str | None = Field(default=None, max_length=64)
 
 
 async def _get_user_season(db: AsyncSession, user: User, season_id: str) -> ArenaSeason:
@@ -141,6 +273,27 @@ async def create_season(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    # At most one live (active/paused) season per user — parallel seasons
+    # would each get the full budget and multiply the money at risk.
+    # NOTE: rollover to the next season lives in the scheduler
+    # (rollover_to_next_season); it completes the old season first, so it
+    # does not trip this limit. Its cash/positions/unlocked-shares carry-over
+    # is intentionally not changed here.
+    existing = (
+        await db.execute(
+            select(ArenaSeason.id).where(
+                ArenaSeason.user_id == user.id,
+                ArenaSeason.status.in_(
+                    [SeasonStatus.ACTIVE.value, SeasonStatus.PAUSED.value]
+                ),
+            )
+        )
+    ).first()
+    if existing is not None:
+        raise HTTPException(
+            status_code=409,
+            detail="User already has an active or paused season; finish it before creating another",
+        )
     pv = await ensure_default_prompt_version(db)
     now = utcnow()
     season = ArenaSeason(
@@ -190,9 +343,76 @@ async def toggle_autopilot(
     db: AsyncSession = Depends(get_db),
 ):
     season = await _get_user_season(db, user, season_id)
+    if enabled and season.status in (
+        SeasonStatus.COMPLETED.value,
+        SeasonStatus.KILL_SWITCHED.value,
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot enable autopilot on a {season.status} season",
+        )
     season.autopilot_enabled = enabled
     await db.commit()
     return {"season_id": season.id, "autopilot_enabled": season.autopilot_enabled}
+
+
+async def _reactivate_auto_sl_tp_monitors(db: AsyncSession, season: ArenaSeason) -> int:
+    """Ensure every open position with SL/TP has an active auto_sl/auto_tp monitor.
+
+    Monitors deactivated by an older emergency-pause (or a split breaker)
+    are reactivated with the position's current threshold; missing ones are
+    created. Returns how many monitors were (re)activated/created.
+    """
+    positions = (
+        await db.execute(
+            select(VirtualPosition).where(
+                VirtualPosition.season_id == season.id,
+                VirtualPosition.quantity > 0,
+            )
+        )
+    ).scalars().all()
+    touched = 0
+    for pos in positions:
+        for condition, threshold in (
+            ("auto_sl", pos.stop_loss),
+            ("auto_tp", pos.take_profit),
+        ):
+            if threshold is None:
+                continue
+            mon = (
+                await db.execute(
+                    select(Monitor)
+                    .where(
+                        Monitor.season_id == season.id,
+                        Monitor.t212_ticker == pos.t212_ticker,
+                        Monitor.condition == condition,
+                    )
+                    .order_by(desc(Monitor.created_at))
+                )
+            ).scalars().first()
+            if mon is None:
+                db.add(
+                    Monitor(
+                        user_id=season.user_id,
+                        season_id=season.id,
+                        t212_ticker=pos.t212_ticker,
+                        yf_ticker=pos.yf_ticker,
+                        condition=condition,
+                        threshold=threshold,
+                        poll_tier=PollTier.FAST.value,
+                        cooldown_minutes=5,
+                        expires_at=season.ends_at,
+                        reason=f"Deterministic 0-token {condition} (restored on unpause)",
+                        is_active=True,
+                    )
+                )
+                touched += 1
+            elif not mon.is_active:
+                mon.is_active = True
+                mon.threshold = threshold
+                mon.expires_at = season.ends_at
+                touched += 1
+    return touched
 
 
 @router.post("/seasons/{season_id}/emergency-pause")
@@ -203,15 +423,81 @@ async def emergency_pause(
     db: AsyncSession = Depends(get_db),
 ):
     season = await _get_user_season(db, user, season_id)
-    season.status = SeasonStatus.PAUSED.value if paused else SeasonStatus.ACTIVE.value
     if paused:
-        mon_res = await db.execute(
-            select(Monitor).where(Monitor.season_id == season.id, Monitor.is_active.is_(True))
-        )
-        for m in mon_res.scalars().all():
-            m.is_active = False
+        if season.status == SeasonStatus.PAUSED.value:
+            return {"season_id": season.id, "status": season.status}
+        if season.status != SeasonStatus.ACTIVE.value:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot pause a {season.status} season",
+            )
+        season.status = SeasonStatus.PAUSED.value
+        # Monitors are deliberately NOT deactivated: the scheduler already
+        # skips paused seasons, so SL/TP (and price) monitors stay armed and
+        # simply resume on unpause instead of being lost forever.
+    else:
+        # Unpause must never resurrect a completed / kill-switched season.
+        if season.status != SeasonStatus.PAUSED.value:
+            raise HTTPException(
+                status_code=409,
+                detail=f"Cannot unpause a season in status {season.status}; only a paused season can be resumed",
+            )
+        season.status = SeasonStatus.ACTIVE.value
+        # Belt and braces for monitors an older pause switched off.
+        await _reactivate_auto_sl_tp_monitors(db, season)
     await db.commit()
     return {"season_id": season.id, "status": season.status}
+
+
+@router.delete("/seasons/{season_id}")
+async def delete_season(
+    season_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    season = await _get_user_season(db, user, season_id)
+    # Dependent rows without ON DELETE CASCADE must go first (FK order).
+    thesis_ids = select(TradeThesis.id).where(TradeThesis.season_id == season.id)
+    await db.execute(
+        sa_delete(ThesisEvaluation).where(ThesisEvaluation.thesis_id.in_(thesis_ids))
+    )
+    for model in (
+        TradeThesis,
+        Monitor,
+        ScheduledWakeup,
+        PendingOrder,
+        SurvivalJournal,
+        OrderAuditLog,
+    ):
+        await db.execute(sa_delete(model).where(model.season_id == season.id))
+    # Whitelist/cash/positions cascade via ORM relationships.
+    await db.delete(season)
+    await db.commit()
+    return {"status": "deleted", "id": season_id}
+
+
+@router.delete("/seasons/{season_id}/monitors/{monitor_id}")
+async def delete_monitor(
+    season_id: str,
+    monitor_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    season = await _get_user_season(db, user, season_id)
+    mon = (
+        await db.execute(
+            select(Monitor).where(
+                Monitor.id == monitor_id,
+                Monitor.season_id == season.id,
+                Monitor.user_id == user.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if mon is None:
+        raise HTTPException(status_code=404, detail="Monitor not found")
+    await db.delete(mon)
+    await db.commit()
+    return {"status": "deleted", "id": monitor_id}
 
 
 @router.post("/seasons/{season_id}/dry-run")
@@ -354,14 +640,38 @@ async def trigger_t212_catalog_sync(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
+    # The catalog is global/shared: only a user who actually connected T212
+    # credentials may refresh it, and a user without credentials must never
+    # overwrite the real catalog with the built-in starter catalog.
+    has_cred = (
+        await db.execute(
+            select(EncryptedCredential.id).where(
+                EncryptedCredential.user_id == user.id,
+                EncryptedCredential.provider.in_(["t212_demo", "t212_live"]),
+            )
+        )
+    ).first()
+    if has_cred is None:
+        raise HTTPException(
+            status_code=403,
+            detail="Connect Trading 212 credentials before refreshing the shared catalog",
+        )
     try:
         client = await T212Guard()._get_t212_client(db, user.id)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Stored Trading 212 credentials do not match the configured environment",
+        ) from exc
+    try:
         inst_count = await sync_t212_catalog(db, client=client, force=force)
         ex_count = await sync_t212_exchanges(db, client=client)
-        return {"status": "synced", "instruments": inst_count, "exchanges": ex_count}
-    except ValueError:
-        inst_count = await sync_t212_catalog(db, client=None, force=force)
-        return {"status": "seeded_starter_catalog", "instruments": inst_count, "exchanges": 0}
+    except Exception as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=502, detail=f"Trading 212 catalog sync failed: {exc}"
+        ) from exc
+    return {"status": "synced", "instruments": inst_count, "exchanges": ex_count}
 
 
 @router.post("/seasons/{season_id}/reconcile")
@@ -595,10 +905,6 @@ async def upsert_credential(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    allowed = {"t212_demo", "t212_live", "openrouter", "discord", "telegram"}
-    if req.provider not in allowed:
-        raise HTTPException(status_code=400, detail=f"Unsupported provider. Must be one of {sorted(allowed)}")
-
     enc = encrypt_secret_dict(req.payload)
     res = await db.execute(
         select(EncryptedCredential).where(
@@ -614,6 +920,29 @@ async def upsert_credential(
         cred.encrypted_payload = enc
     await db.commit()
     return {"status": "saved", "provider": req.provider}
+
+
+@router.delete("/settings/credentials/{provider}")
+async def delete_credential(
+    provider: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if provider not in CREDENTIAL_PAYLOAD_MODELS:
+        raise HTTPException(status_code=400, detail=f"Unsupported provider '{provider}'")
+    cred = (
+        await db.execute(
+            select(EncryptedCredential).where(
+                EncryptedCredential.user_id == user.id,
+                EncryptedCredential.provider == provider,
+            )
+        )
+    ).scalar_one_or_none()
+    if cred is None:
+        raise HTTPException(status_code=404, detail=f"No stored credential for '{provider}'")
+    await db.delete(cred)
+    await db.commit()
+    return {"status": "deleted", "provider": provider}
 
 
 @router.get("/settings/credentials/status")
@@ -641,7 +970,13 @@ async def list_prompt_versions(
     db: AsyncSession = Depends(get_db),
 ):
     await ensure_default_prompt_version(db)
-    res = await db.execute(select(PromptVersion).order_by(desc(PromptVersion.created_at)))
+    # Own prompts plus system seeds (user_id IS NULL); other users' prompts
+    # are never exposed.
+    res = await db.execute(
+        select(PromptVersion)
+        .where(or_(PromptVersion.user_id == user.id, PromptVersion.user_id.is_(None)))
+        .order_by(desc(PromptVersion.created_at))
+    )
     return [
         {
             "id": pv.id,
@@ -650,6 +985,7 @@ async def list_prompt_versions(
             "bootstrap_prompt": pv.bootstrap_prompt,
             "devil_advocate_prompt": pv.devil_advocate_prompt,
             "is_active": pv.is_active,
+            "is_system": pv.user_id is None,
             "created_at": pv.created_at.isoformat(),
         }
         for pv in res.scalars().all()
@@ -662,12 +998,32 @@ async def create_prompt_version(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    existing = (
-        await db.execute(select(PromptVersion).where(PromptVersion.version_tag == req.version_tag))
-    ).scalar_one_or_none()
-    if existing is not None:
-        raise HTTPException(status_code=409, detail=f"Prompt version '{req.version_tag}' already exists")
+    # "v1" is the system seed the scheduler/builder look up by tag; a user
+    # copy would shadow/duplicate it, so the tag is reserved outright.
+    if req.version_tag.lower() == "v1":
+        raise HTTPException(
+            status_code=403, detail="Prompt version 'v1' is a reserved system version"
+        )
+    await ensure_default_prompt_version(db)
+    conflict = (
+        await db.execute(
+            select(PromptVersion).where(
+                PromptVersion.version_tag == req.version_tag,
+                or_(
+                    PromptVersion.user_id == user.id,
+                    PromptVersion.user_id.is_(None),
+                ),
+            )
+        )
+    ).scalars().first()
+    if conflict is not None:
+        scope = "system" if conflict.user_id is None else "your"
+        raise HTTPException(
+            status_code=409,
+            detail=f"Prompt version '{req.version_tag}' already exists in {scope} prompts",
+        )
     pv = PromptVersion(
+        user_id=user.id,
         version_tag=req.version_tag,
         system_prompt=req.system_prompt,
         bootstrap_prompt=req.bootstrap_prompt,
@@ -675,8 +1031,14 @@ async def create_prompt_version(
         is_active=True,
     )
     db.add(pv)
-    await db.commit()
-    return {"id": pv.id, "version_tag": pv.version_tag}
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409, detail=f"Prompt version '{req.version_tag}' already exists"
+        ) from exc
+    return {"id": pv.id, "version_tag": pv.version_tag, "is_system": False}
 
 
 @router.get("/settings/quotas")

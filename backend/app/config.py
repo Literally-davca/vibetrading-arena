@@ -7,10 +7,46 @@ import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
+from urllib.parse import unquote, urlsplit
 
 from cryptography.fernet import Fernet
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+# Known/placeholder secret values that must never reach production. The
+# built-in APP_SECRET default is public knowledge (it ships in this repo),
+# so production and live trading refuse to start with it — or with anything
+# short or obviously templated.
+_PLACEHOLDER_MARKERS = (
+    "changeme",
+    "change-me",
+    "change_in_production",
+    "change-in-production",
+    "replace_with",
+    "replace-with",
+    "dev-only",
+    "dev_only",
+    "placeholder",
+    "example",
+    "your-secret",
+    "your_secret",
+)
+_KNOWN_WEAK_DB_PASSWORDS = {
+    "changeme",
+    "change-me",
+    "password",
+    "postgres",
+    "vibetrading",
+    "secret",
+    "admin",
+    "letmein",
+}
+
+
+def _looks_like_placeholder(value: str) -> bool:
+    lowered = value.strip().strip("\"'").lower()
+    return any(marker in lowered for marker in _PLACEHOLDER_MARKERS)
 
 
 class Settings(BaseSettings):
@@ -69,6 +105,33 @@ class Settings(BaseSettings):
                     "FATAL SECURITY ERROR: DEV_AUTH_BYPASS=true is only allowed when APP_ENV=development."
                 )
 
+        # Fail-fast: production (or live T212) must not run on the known
+        # default APP_SECRET, a short secret, a placeholder, or a database
+        # URL still carrying the template "changeme" password. Development
+        # and test keep the convenient defaults.
+        if self.app_env == "production" or self.t212_env == "live":
+            secret = (self.app_secret or "").strip().strip("\"'")
+            if len(secret) < 32 or _looks_like_placeholder(secret):
+                raise ValueError(
+                    "FATAL SECURITY ERROR: APP_SECRET must be set to a unique random "
+                    "value of at least 32 characters in production / live mode "
+                    "(the built-in default and placeholders are refused). "
+                    "Generate one with: python -c \"import secrets; print(secrets.token_urlsafe(48))\""
+                )
+            try:
+                db_password = unquote(urlsplit(self.database_url).password or "")
+            except ValueError:
+                db_password = ""
+            if db_password and (
+                db_password.lower() in _KNOWN_WEAK_DB_PASSWORDS
+                or _looks_like_placeholder(db_password)
+            ):
+                raise ValueError(
+                    "FATAL SECURITY ERROR: DATABASE_URL still contains a known/placeholder "
+                    "database password in production / live mode. Set a strong "
+                    "POSTGRES_PASSWORD and rebuild DATABASE_URL from it."
+                )
+
         # Fail-fast: validate ENCRYPTION_KEY format
         if not self.encryption_key:
             if self.app_env in ("development", "test"):
@@ -84,7 +147,12 @@ class Settings(BaseSettings):
 
         # Strip accidental surrounding quotes from Coolify / .env UI
         key_str = self.encryption_key.strip().strip('"').strip("'")
-        if not key_str or key_str.startswith("replace_with_") or len(key_str) < 32:
+        if (
+            not key_str
+            or key_str.startswith("replace_with_")
+            or "changeme" in key_str.lower()
+            or len(key_str) < 32
+        ):
             raise ValueError(
                 "FATAL SECURITY ERROR: ENCRYPTION_KEY must be at least 32 characters (Fernet base64, 64-char hex, or strong random secret)."
             )

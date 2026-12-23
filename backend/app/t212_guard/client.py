@@ -10,9 +10,19 @@ logger = logging.getLogger(__name__)
 
 
 class T212ApiError(Exception):
-    def __init__(self, status_code: int, message: str):
+    """T212 error.
+
+    ``ambiguous=True`` means the order may or may not have been placed
+    (5xx response, or a transport error after the request was sent).
+    Callers must NOT retry such an order automatically; it has to be
+    reconciled instead. A definitive 4xx rejection is not ambiguous:
+    the order was definitely not placed.
+    """
+
+    def __init__(self, status_code: int, message: str, ambiguous: bool = False):
         super().__init__(message)
         self.status_code = status_code
+        self.ambiguous = ambiguous or status_code >= 500
 
 
 class Trading212Client:
@@ -68,18 +78,26 @@ class Trading212Client:
             return resp.json()
 
     async def place_market_order(self, ticker: str, quantity: Decimal) -> dict[str, Any]:
-        """Place a market order (positive quantity = buy, negative = sell)."""
+        """Place a market order (positive quantity = buy, negative = sell).
+
+        Transport errors are raised as ambiguous T212ApiError(0): the
+        request may have reached T212, so the caller must reconcile
+        rather than retry.
+        """
         payload = {"ticker": ticker, "quantity": str(quantity)}
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.post(
-                f"{self.base_url}/equity/orders/market",
-                headers=self._headers(),
-                json=payload,
-            )
-            self._capture_ratelimit(resp)
-            if resp.status_code >= 400:
-                raise T212ApiError(resp.status_code, resp.text)
-            return resp.json()
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(
+                    f"{self.base_url}/equity/orders/market",
+                    headers=self._headers(),
+                    json=payload,
+                )
+        except httpx.HTTPError as exc:
+            raise T212ApiError(0, f"Transport error placing order: {exc}", ambiguous=True) from exc
+        self._capture_ratelimit(resp)
+        if resp.status_code >= 400:
+            raise T212ApiError(resp.status_code, resp.text)
+        return resp.json()
 
     async def get_order(self, order_id: str) -> dict[str, Any]:
         async with httpx.AsyncClient(timeout=15.0) as client:

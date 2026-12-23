@@ -6,6 +6,7 @@ import {
   BookOpen,
   Bot,
   Download,
+  LogOut,
   PauseCircle,
   PlayCircle,
   Radio,
@@ -13,8 +14,9 @@ import {
   Settings,
   ShieldAlert,
   Terminal,
+  Trash2,
 } from "lucide-react";
-import { apiFetch, SeasonHud } from "./api/client";
+import { apiFetch, confirmAction, SeasonHud } from "./api/client";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { cs } from "./i18n/cs";
 
@@ -52,7 +54,7 @@ export default function App() {
       setAuthError(false);
       const list = await apiFetch<SeasonHud[]>("/api/seasons");
       setSeasons(list);
-      if (list.length > 0 && !selectedId) {
+      if (list.length > 0 && !list.some((x) => x.season_id === selectedId)) {
         setSelectedId(list[0].season_id);
       }
       const [q, notifs] = await Promise.all([
@@ -113,6 +115,17 @@ export default function App() {
 
   async function handleToggleAutopilot() {
     if (!activeSeason) return;
+    const enabling = !activeSeason.autopilot_enabled;
+    if (
+      enabling &&
+      activeSeason.mode !== "VIRTUAL_OVERRIDE" &&
+      !confirmAction(
+        `Zapnout autopilota na LIVE sezóně "${activeSeason.season_name}" (${activeSeason.mode})? ` +
+          `Bot bude samostatně obchodovat se skutečnými penězi (rozpočet ${activeSeason.initial_budget_czk} Kč).`
+      )
+    ) {
+      return;
+    }
     setBusy(true);
     try {
       await apiFetch(
@@ -127,9 +140,18 @@ export default function App() {
 
   async function handleEmergencyPause() {
     if (!activeSeason) return;
+    const nextPaused = activeSeason.status !== "paused";
+    if (
+      !confirmAction(
+        nextPaused
+          ? `Nouzově pozastavit sezónu "${activeSeason.season_name}"? Bot přestane obchodovat; SL/TP hlídače zůstanou nastavené a po obnovení se znovu aktivují.`
+          : `Obnovit sezónu "${activeSeason.season_name}"? Bot znovu začne obchodovat a SL/TP hlídače se znovu aktivují.`
+      )
+    ) {
+      return;
+    }
     setBusy(true);
     try {
-      const nextPaused = activeSeason.status !== "paused";
       await apiFetch(
         `/api/seasons/${activeSeason.season_id}/emergency-pause?paused=${nextPaused}`,
         { method: "POST" }
@@ -168,6 +190,61 @@ export default function App() {
         `Rekonciliace hotova: ${res.orders.reconciled} vyplněno, ${res.orders.cancelled} zrušeno, ${res.halted_tickers.length} zastavených tickerů.`
       );
       await loadCore();
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleLogout() {
+    try {
+      await apiFetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      // Even if the request fails, drop local state and show the login screen.
+    }
+    setUser(null);
+    setSeasons([]);
+    setSelectedId("");
+    setAuthError(true);
+  }
+
+  async function handleDeleteSeason() {
+    if (!activeSeason) return;
+    if (
+      !confirmAction(
+        `Smazat sezónu "${activeSeason.season_name}" včetně pozic, hlídačů a deníku? Tuto akci nelze vrátit.`
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await apiFetch(`/api/seasons/${activeSeason.season_id}`, { method: "DELETE" });
+      setStatusMsg(`Sezóna "${activeSeason.season_name}" smazána.`);
+      await loadCore();
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteMonitor(monitor: any) {
+    if (!activeSeason) return;
+    if (
+      !confirmAction(
+        `Smazat hlídače ${monitor.yf_ticker} (${monitor.condition} @ ${monitor.threshold})?`
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await apiFetch(`/api/seasons/${activeSeason.season_id}/monitors/${monitor.id}`, {
+        method: "DELETE",
+      });
+      await loadSeasonDetails(activeSeason.season_id);
     } catch (err: any) {
       setStatusMsg(err.message);
     } finally {
@@ -251,6 +328,15 @@ export default function App() {
               )}
             </button>
 
+            <button
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700"
+              title="Odhlásit se"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Odhlásit
+            </button>
+
             {activeSeason && activeSeason.mode !== "VIRTUAL_OVERRIDE" && (
               <button
                 onClick={handleReconcile}
@@ -301,6 +387,16 @@ export default function App() {
                     <PauseCircle className="w-3.5 h-3.5" />
                   )}
                   {activeSeason.status === "paused" ? cs.actions.resumeSeason : cs.actions.emergencyPause}
+                </button>
+
+                <button
+                  onClick={handleDeleteSeason}
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 border border-slate-700 text-slate-400 hover:text-rose-300 hover:border-rose-500/40 transition"
+                  title="Smazat sezónu"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Smazat sezónu
                 </button>
               </>
             )}
@@ -550,7 +646,17 @@ export default function App() {
                           <td className="py-2 pr-2">{m.condition}</td>
                           <td className="py-2 pr-2">{m.threshold}</td>
                           <td className="py-2 pr-2">{m.poll_tier}</td>
-                          <td className="py-2 text-slate-400">{m.expires_at.slice(0, 16)}</td>
+                          <td className="py-2 pr-2 text-slate-400">{m.expires_at.slice(0, 16)}</td>
+                          <td className="py-2">
+                            <button
+                              onClick={() => handleDeleteMonitor(m)}
+                              disabled={busy}
+                              className="p-1 text-slate-500 hover:text-rose-400"
+                              title="Smazat hlídače"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </td>
                         </tr>
                       ))}
                     </tbody>

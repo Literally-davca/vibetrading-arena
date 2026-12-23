@@ -2,11 +2,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import timedelta
 from decimal import Decimal, ROUND_DOWN
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -35,6 +34,78 @@ logger = logging.getLogger(__name__)
 
 SAFETY_BUFFER_PCT = Decimal("0.02")  # 2% safety buffer on BUY CZK -> quantity
 FX_FEE_RATE = Decimal("0.0015")      # Trading 212 0.15% FX fee
+
+# Remote (T212) order statuses. Settlement happens ONLY for FILLED
+# (partial fills settle the filledQuantity). REJECTED/CANCELLED never
+# settle: the reservation is released and the position is untouched.
+REMOTE_FILLED = "FILLED"
+REMOTE_REJECTED = frozenset({"REJECTED", "CANCELLED", "CANCELED", "EXPIRED"})
+REMOTE_PENDING = frozenset({"LOCAL", "NEW", "UNCONFIRMED", "CONFIRMED", "SUBMITTED", "PENDING"})
+
+
+def parse_remote_order(resp: dict[str, Any], requested_qty: Decimal) -> tuple[str, Decimal, Decimal | None]:
+    """Return (remote_status, filled_qty, fill_price) from a T212 order payload.
+
+    filled_qty is only meaningful when remote_status == FILLED; a missing
+    status with a positive filledQuantity is treated as FILLED for
+    backwards compatibility with payloads that omit the status.
+    """
+    status = str(resp.get("status", "") or "").upper()
+    raw_filled = resp.get("filledQuantity")
+    filled_qty = abs(Decimal(str(raw_filled))) if raw_filled not in (None, "") else None
+    if not status and filled_qty:
+        status = REMOTE_FILLED
+    if status == REMOTE_FILLED and filled_qty is None:
+        filled_qty = abs(requested_qty)
+    fill_price: Decimal | None = None
+    raw_value = resp.get("filledValue")
+    if raw_value not in (None, "") and filled_qty:
+        fill_price = (abs(Decimal(str(raw_value))) / filled_qty).quantize(Decimal("0.000001"))
+    return status, (filled_qty or Decimal("0")), fill_price
+
+
+async def ensure_auto_sl_tp_monitors(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    season_id: str,
+    t212_ticker: str,
+    yf_ticker: str,
+    stop_loss: Decimal | None,
+    take_profit: Decimal | None,
+    expires_at: Any,
+) -> None:
+    """Create deterministic auto_sl/auto_tp monitors unless active ones exist."""
+    for condition, threshold, label in (
+        ("auto_sl", stop_loss, "Stop-Loss"),
+        ("auto_tp", take_profit, "Take-Profit"),
+    ):
+        if threshold is None or Decimal(str(threshold)) <= 0:
+            continue
+        existing = await db.execute(
+            select(Monitor).where(
+                Monitor.season_id == season_id,
+                Monitor.t212_ticker == t212_ticker,
+                Monitor.condition == condition,
+                Monitor.is_active.is_(True),
+            )
+        )
+        if existing.scalar_one_or_none() is not None:
+            continue
+        db.add(
+            Monitor(
+                user_id=user_id,
+                season_id=season_id,
+                t212_ticker=t212_ticker,
+                yf_ticker=yf_ticker,
+                condition=condition,
+                threshold=Decimal(str(threshold)),
+                poll_tier=PollTier.FAST.value,
+                cooldown_minutes=5,
+                expires_at=expires_at,
+                reason=f"Deterministic 0-token {label}",
+            )
+        )
 
 
 @dataclass
@@ -294,17 +365,62 @@ class T212Guard:
             await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
             return GuardResult(False, "403", msg)
 
-        # 4. Daily trade frequency cap
+        # An earlier BUY for this ticker that was committed/sent but not
+        # yet settled also blocks a new BUY (the position row is still
+        # flat until reconciliation, so the pyramiding check above is
+        # not enough on its own).
+        inflight_res = await db.execute(
+            select(PendingOrder).where(
+                PendingOrder.season_id == season.id,
+                PendingOrder.side == "BUY",
+                PendingOrder.t212_ticker == t212_ticker,
+                PendingOrder.status.in_(
+                    [
+                        PendingOrderStatus.RESERVED.value,
+                        PendingOrderStatus.SUBMITTED.value,
+                        PendingOrderStatus.NEEDS_RECONCILE.value,
+                    ]
+                ),
+            )
+        )
+        if inflight_res.scalar_one_or_none() is not None:
+            msg = f"An unsettled BUY for {t212_ticker} is already in flight; reconcile it first"
+            await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
+            return GuardResult(False, "403", msg)
+
+        # 4. Daily trade frequency cap. Submitted (202_SUBMITTED) orders
+        # count too, not just filled ones: an order already sent to T212
+        # is a trade for cap purposes even before it fills. Pending
+        # orders committed before submission are unioned in (deduplicated
+        # by client_cycle_id) so a crash between commit and the audit
+        # write cannot slip past the cap.
         day_start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-        cnt_res = await db.execute(
-            select(func.count(OrderAuditLog.id)).where(
+        audit_res = await db.execute(
+            select(OrderAuditLog.client_cycle_id).where(
                 OrderAuditLog.season_id == season.id,
                 OrderAuditLog.action == "BUY",
-                OrderAuditLog.status_code == "200",
+                OrderAuditLog.status_code.in_(["200", "202_SUBMITTED"]),
                 OrderAuditLog.created_at >= day_start,
             )
         )
-        trades_today = int(cnt_res.scalar() or 0)
+        counted_cycles = {c for c in audit_res.scalars().all() if c}
+        pending_res = await db.execute(
+            select(PendingOrder.client_cycle_id).where(
+                PendingOrder.season_id == season.id,
+                PendingOrder.side == "BUY",
+                PendingOrder.status.in_(
+                    [
+                        PendingOrderStatus.RESERVED.value,
+                        PendingOrderStatus.SUBMITTED.value,
+                        PendingOrderStatus.NEEDS_RECONCILE.value,
+                        PendingOrderStatus.FILLED.value,
+                    ]
+                ),
+                PendingOrder.created_at >= day_start,
+            )
+        )
+        counted_cycles.update(c for c in pending_res.scalars().all() if c)
+        trades_today = len(counted_cycles)
         if trades_today >= season.max_trades_per_day:
             msg = f"Daily trade limit reached ({trades_today}/{season.max_trades_per_day})"
             await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
@@ -341,7 +457,11 @@ class T212Guard:
             fx_p = await get_fx_rate_to_czk(db, p.currency)
             val_czk = Decimal(p.quantity) * Decimal(p.avg_entry_price) * fx_p
             w = wl_by_t212.get(p.t212_ticker)
-            if w is not None and w.sector == instrument.sector and instrument.sector != "Unknown":
+            # "Unknown" is a real bucket for the sector cap, not an
+            # exemption: unknown-sector exposure counts towards the
+            # limit like any other sector.
+            pos_sector = w.sector if w is not None else "Unknown"
+            if pos_sector == (instrument.sector or "Unknown"):
                 sector_exposure_czk += val_czk
             if p.currency == instrument.currency:
                 currency_exposure_czk += val_czk
@@ -370,7 +490,24 @@ class T212Guard:
         if price <= 0:
             return GuardResult(False, "STALE_DATA", "Invalid cached price <= 0")
 
-        # Max risk per trade check (if stop_loss provided)
+        # Stop-loss is mandatory for live-money modes: without a valid
+        # SL the max-risk-per-trade check cannot be evaluated, so the
+        # BUY is refused instead of silently skipping the risk check.
+        # (Virtual/paper mode keeps SL optional.)
+        is_live_mode = season.mode in (
+            AccountMode.VIRTUAL_BUDGET_ON_LIVE.value,
+            AccountMode.REAL_SYNC.value,
+        )
+        if stop_loss is not None and (stop_loss <= 0 or stop_loss >= price):
+            msg = f"Invalid stop_loss {stop_loss}: must be > 0 and below current price {price}"
+            await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
+            return GuardResult(False, "403", msg)
+        if is_live_mode and stop_loss is None:
+            msg = "BUY without stop_loss is refused in live mode (max-risk check requires an SL)"
+            await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
+            return GuardResult(False, "403", msg)
+
+        # Max risk per trade check
         if stop_loss is not None and stop_loss < price and total_equity_czk > 0:
             risk_fraction = (price - stop_loss) / price
             risk_czk = amount_czk * risk_fraction
@@ -431,75 +568,195 @@ class T212Guard:
             await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
             return GuardResult(False, "403", msg)
 
-        # 8. Phase 1 of 2-phase commit: reserve cash & record pending order
+        # 8. Phase 1 of 2-phase commit: reserve cash & record pending order.
+        # In live modes the pending order + reservation are COMMITTED
+        # before anything is sent to T212, so a crash after submission
+        # can never lose track of the order (and the same
+        # client_cycle_id can never be re-sent: the idempotency check
+        # above finds the committed row).
+        season_pk, season_user_id = season.id, season.user_id
+        season_ends_at = season.ends_at
+        inst_yf, inst_currency = instrument.yf_ticker, instrument.currency
         spend_pocket.reserved_amount = Decimal(spend_pocket.reserved_amount) + reserve_amount
         pending = PendingOrder(
-            season_id=season.id,
+            season_id=season_pk,
             client_cycle_id=client_cycle_id,
             side="BUY",
             t212_ticker=t212_ticker,
-            yf_ticker=instrument.yf_ticker,
+            yf_ticker=inst_yf,
             requested_quantity=qty,
             reserved_currency=spend_currency,
             reserved_amount=reserve_amount,
             status=PendingOrderStatus.RESERVED.value,
         )
         db.add(pending)
+        # Persist SL/TP/thesis on a flat placeholder position so the
+        # reconciler can create auto_sl/auto_tp monitors after a
+        # deferred fill (PendingOrder has no SL/TP columns).
+        if existing_pos is None:
+            existing_pos = VirtualPosition(
+                season_id=season_pk,
+                t212_ticker=t212_ticker,
+                yf_ticker=inst_yf,
+                quantity=Decimal("0"),
+                avg_entry_price=Decimal("0"),
+                currency=inst_currency,
+                stop_loss=stop_loss,
+                take_profit=take_profit,
+                latest_thesis_id=thesis_id,
+            )
+            db.add(existing_pos)
+        else:
+            existing_pos.stop_loss = stop_loss
+            existing_pos.take_profit = take_profit
+            existing_pos.latest_thesis_id = thesis_id
         await db.flush()
+        pending_id = pending.id
 
         # 9. Execute order (VIRTUAL_OVERRIDE vs T212 API)
         fill_price = price
         filled_qty = qty
-        if season.mode in (AccountMode.VIRTUAL_BUDGET_ON_LIVE.value, AccountMode.REAL_SYNC.value):
+        if is_live_mode:
+            # Resolve the client BEFORE committing/submitting: a missing
+            # credential means the order was definitely never sent.
             try:
-                client = await self._get_t212_client(db, season.user_id)
-                pending.status = PendingOrderStatus.SUBMITTED.value
-                await db.flush()
-                order_resp = await client.place_market_order(t212_ticker, qty)
-                pending.t212_order_id = str(order_resp.get("id", ""))
-                remote_status = str(order_resp.get("status", "")).upper()
-                if remote_status in ("LOCAL", "NEW", "UNCONFIRMED", "CONFIRMED") and not order_resp.get("filledQuantity"):
-                    # Keep reserved_amount locked; reconciler.py will settle once T212 reports FILLED
-                    await self._audit(
-                        db,
-                        season,
-                        action="BUY",
-                        status_code="202_SUBMITTED",
-                        detail=f"Order {pending.t212_order_id} submitted ({remote_status}); awaiting T212 fill reconciliation",
-                        t212_ticker=t212_ticker,
-                        client_cycle_id=client_cycle_id,
-                        quantity=qty,
-                        currency=instrument.currency,
-                    )
-                    await db.commit()
-                    return GuardResult(
-                        ok=True,
-                        status_code="202_SUBMITTED",
-                        detail=f"Submitted to T212 ({remote_status}); pending reconciliation",
-                        order_id=pending.id,
-                    )
-                if order_resp.get("filledQuantity"):
-                    filled_qty = Decimal(str(order_resp["filledQuantity"]))
-                if order_resp.get("filledValue") and filled_qty > 0:
-                    fill_price = (Decimal(str(order_resp["filledValue"])) / filled_qty).quantize(Decimal("0.000001"))
-            except T212ApiError as exc:
+                client = await self._get_t212_client(db, season_user_id)
+            except Exception as exc:
                 spend_pocket.reserved_amount = max(
                     Decimal("0"), Decimal(spend_pocket.reserved_amount) - reserve_amount
                 )
                 pending.status = PendingOrderStatus.FAILED.value
                 pending.error_message = str(exc)
-                await self._audit(db, season, "BUY", f"T212_{exc.status_code}", str(exc), t212_ticker, client_cycle_id)
+                await self._audit(db, season, "BUY", "T212_CLIENT_ERROR", str(exc), t212_ticker, client_cycle_id)
                 await db.commit()
-                return GuardResult(False, f"T212_{exc.status_code}", str(exc))
-            except Exception as exc:
+                return GuardResult(False, "T212_CLIENT_ERROR", str(exc), order_id=pending_id)
+
+            pending.status = PendingOrderStatus.SUBMITTED.value
+            await db.commit()  # <-- durable BEFORE the T212 call
+
+            order_resp: dict[str, Any] | None = None
+            send_error: Exception | None = None
+            try:
+                order_resp = await client.place_market_order(t212_ticker, qty)
+            except Exception as exc:  # noqa: BLE001 - classified below
+                send_error = exc
+
+            # Re-acquire rows (commit expired/released the locks).
+            season = (
+                await db.execute(
+                    select(ArenaSeason).where(ArenaSeason.id == season_pk).with_for_update()
+                )
+            ).scalar_one()
+            pending = (
+                await db.execute(
+                    select(PendingOrder).where(PendingOrder.id == pending_id).with_for_update()
+                )
+            ).scalar_one()
+            spend_pocket = (
+                await db.execute(
+                    select(VirtualCashBalance)
+                    .where(
+                        VirtualCashBalance.season_id == season_pk,
+                        VirtualCashBalance.currency == spend_currency,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one()
+            existing_pos = (
+                await db.execute(
+                    select(VirtualPosition)
+                    .where(
+                        VirtualPosition.season_id == season_pk,
+                        VirtualPosition.t212_ticker == t212_ticker,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+
+            if send_error is not None:
+                exc = send_error
+                if isinstance(exc, T212ApiError) and not exc.ambiguous:
+                    # Definitive 4xx rejection: order was not placed.
+                    spend_pocket.reserved_amount = max(
+                        Decimal("0"), Decimal(spend_pocket.reserved_amount) - reserve_amount
+                    )
+                    pending.status = PendingOrderStatus.FAILED.value
+                    pending.error_message = str(exc)
+                    await self._audit(db, season, "BUY", f"T212_{exc.status_code}", str(exc), t212_ticker, client_cycle_id)
+                    await db.commit()
+                    return GuardResult(False, f"T212_{exc.status_code}", str(exc), order_id=pending_id)
+                # Ambiguous failure (5xx / transport / crash path): the
+                # order may exist at T212. Keep the reservation, mark
+                # NEEDS_RECONCILE and never auto-retry this cycle id.
                 pending.status = PendingOrderStatus.NEEDS_RECONCILE.value
                 pending.error_message = str(exc)
                 await self._audit(db, season, "BUY", "NEEDS_RECONCILE", str(exc), t212_ticker, client_cycle_id)
                 await db.commit()
-                return GuardResult(False, "NEEDS_RECONCILE", str(exc))
+                return GuardResult(False, "NEEDS_RECONCILE", str(exc), order_id=pending_id)
 
-        # 10. Phase 2 settle: release reservation, deduct actual cost, create position & auto SL/TP monitors
+            assert order_resp is not None
+            pending.t212_order_id = str(order_resp.get("id", "")) or None
+            remote_status, remote_filled, remote_price = parse_remote_order(order_resp, qty)
+
+            if remote_status in REMOTE_REJECTED:
+                # REJECTED/CANCELLED is NOT a fill: release the
+                # reservation, leave cash and position untouched.
+                spend_pocket.reserved_amount = max(
+                    Decimal("0"), Decimal(spend_pocket.reserved_amount) - reserve_amount
+                )
+                pending.status = PendingOrderStatus.CANCELLED.value
+                pending.error_message = f"T212 order {remote_status}"
+                await self._audit(
+                    db, season, "BUY", f"T212_{remote_status}",
+                    f"Order {pending.t212_order_id} {remote_status}; reservation released, no fill booked",
+                    t212_ticker, client_cycle_id,
+                )
+                await db.commit()
+                return GuardResult(
+                    False, f"T212_{remote_status}",
+                    f"T212 order {remote_status}; no fill booked", order_id=pending_id,
+                )
+
+            if remote_status in REMOTE_PENDING:
+                # Keep reserved_amount locked; reconciler settles on FILLED.
+                await self._audit(
+                    db,
+                    season,
+                    action="BUY",
+                    status_code="202_SUBMITTED",
+                    detail=f"Order {pending.t212_order_id} submitted ({remote_status}); awaiting T212 fill reconciliation",
+                    t212_ticker=t212_ticker,
+                    client_cycle_id=client_cycle_id,
+                    quantity=qty,
+                    currency=inst_currency,
+                )
+                await db.commit()
+                return GuardResult(
+                    ok=True,
+                    status_code="202_SUBMITTED",
+                    detail=f"Submitted to T212 ({remote_status}); pending reconciliation",
+                    order_id=pending_id,
+                )
+
+            if remote_status != REMOTE_FILLED or remote_filled <= 0:
+                pending.status = PendingOrderStatus.NEEDS_RECONCILE.value
+                pending.error_message = f"Unexpected T212 status {remote_status!r}"
+                await self._audit(db, season, "BUY", "NEEDS_RECONCILE", pending.error_message, t212_ticker, client_cycle_id)
+                await db.commit()
+                return GuardResult(False, "NEEDS_RECONCILE", pending.error_message, order_id=pending_id)
+
+            # FILLED (possibly partial): settle exactly filledQuantity.
+            filled_qty = remote_filled
+            if remote_price is not None:
+                fill_price = remote_price
+
+        # 10. Phase 2 settle: release reservation, deduct actual cost,
+        # create/update position & auto SL/TP monitors. Reached only
+        # for a virtual fill or a remote FILLED.
         actual_native_cost = filled_qty * fill_price
+        if spend_currency == "CZK" and filled_qty != qty and inst_currency != "CZK":
+            # Partial fill: FX fee on the actually filled amount only.
+            fx_fee_czk = (actual_native_cost * fx_rate * FX_FEE_RATE).quantize(Decimal("0.01"))
         if spend_currency == "CZK":
             actual_spend = (actual_native_cost * fx_rate + fx_fee_czk).quantize(Decimal("0.000001"))
         else:
@@ -511,12 +768,12 @@ class T212Guard:
 
         if existing_pos is None:
             existing_pos = VirtualPosition(
-                season_id=season.id,
+                season_id=season_pk,
                 t212_ticker=t212_ticker,
-                yf_ticker=instrument.yf_ticker,
+                yf_ticker=inst_yf,
                 quantity=filled_qty,
                 avg_entry_price=fill_price,
-                currency=instrument.currency,
+                currency=inst_currency,
                 stop_loss=stop_loss,
                 take_profit=take_profit,
                 latest_thesis_id=thesis_id,
@@ -525,56 +782,35 @@ class T212Guard:
         else:
             existing_pos.quantity = filled_qty
             existing_pos.avg_entry_price = fill_price
+            existing_pos.currency = inst_currency
             existing_pos.stop_loss = stop_loss
             existing_pos.take_profit = take_profit
             existing_pos.latest_thesis_id = thesis_id
 
-        # Register deterministic 0-token SL/TP monitors
-        exp = season.ends_at
-        if stop_loss is not None:
-            db.add(
-                Monitor(
-                    user_id=season.user_id,
-                    season_id=season.id,
-                    t212_ticker=t212_ticker,
-                    yf_ticker=instrument.yf_ticker,
-                    condition="auto_sl",
-                    threshold=stop_loss,
-                    poll_tier=PollTier.FAST.value,
-                    cooldown_minutes=5,
-                    expires_at=exp,
-                    reason="Deterministic 0-token Stop-Loss",
-                )
-            )
-        if take_profit is not None:
-            db.add(
-                Monitor(
-                    user_id=season.user_id,
-                    season_id=season.id,
-                    t212_ticker=t212_ticker,
-                    yf_ticker=instrument.yf_ticker,
-                    condition="auto_tp",
-                    threshold=take_profit,
-                    poll_tier=PollTier.FAST.value,
-                    cooldown_minutes=5,
-                    expires_at=exp,
-                    reason="Deterministic 0-token Take-Profit",
-                )
-            )
+        await ensure_auto_sl_tp_monitors(
+            db,
+            user_id=season_user_id,
+            season_id=season_pk,
+            t212_ticker=t212_ticker,
+            yf_ticker=inst_yf,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            expires_at=season_ends_at,
+        )
 
         await self._audit(
             db,
             season,
             action="BUY",
             status_code="200",
-            detail=f"Filled BUY {filled_qty} {t212_ticker} @ {fill_price} {instrument.currency}",
+            detail=f"Filled BUY {filled_qty} {t212_ticker} @ {fill_price} {inst_currency}",
             t212_ticker=t212_ticker,
             client_cycle_id=client_cycle_id,
             quantity=filled_qty,
             fill_price=fill_price,
             fx_rate=fx_rate,
             fx_fee_czk=fx_fee_czk,
-            currency=instrument.currency,
+            currency=inst_currency,
         )
         await db.commit()
 
@@ -582,10 +818,10 @@ class T212Guard:
             ok=True,
             status_code="200",
             detail="Order filled",
-            order_id=pending.id,
+            order_id=pending_id,
             filled_quantity=filled_qty,
             fill_price=fill_price,
-            currency=instrument.currency,
+            currency=inst_currency,
             fx_rate=fx_rate,
             fx_fee_czk=fx_fee_czk,
         )
@@ -599,8 +835,18 @@ class T212Guard:
         client_cycle_id: str,
         reason: str = "",
         action_label: str = "SELL",
+        allow_in_paused: bool = False,
     ) -> GuardResult:
+        """Sell shares through the guard.
+
+        Season-state rule: a manual / MCP sell is allowed only while
+        the season is ACTIVE. Internal auto SL/TP liquidation may also
+        run while PAUSED -- pass ``allow_in_paused=True`` (the scheduler
+        passes action_label="AUTO_SL"/"AUTO_TP", which implies it).
+        COMPLETED and KILL_SWITCHED seasons never sell through here.
+        """
         quantity = Decimal(str(quantity))
+        is_auto_liquidation = allow_in_paused or action_label.upper() in ("AUTO_SL", "AUTO_TP")
 
         s_res = await db.execute(
             select(ArenaSeason).where(ArenaSeason.id == season_id).with_for_update()
@@ -612,8 +858,39 @@ class T212Guard:
         dup_res = await db.execute(
             select(PendingOrder).where(PendingOrder.client_cycle_id == client_cycle_id)
         )
-        if dup_res.scalar_one_or_none() is not None:
-            return GuardResult(False, "409_IDEMPOTENT", f"Duplicate client_cycle_id={client_cycle_id}")
+        existing_order = dup_res.scalar_one_or_none()
+        if existing_order is not None:
+            # Idempotent replay: return the existing order, never sell twice.
+            return GuardResult(
+                ok=existing_order.status
+                in (
+                    PendingOrderStatus.FILLED.value,
+                    PendingOrderStatus.SUBMITTED.value,
+                    PendingOrderStatus.NEEDS_RECONCILE.value,
+                    PendingOrderStatus.RESERVED.value,
+                ),
+                status_code="409_IDEMPOTENT",
+                detail=(
+                    f"Duplicate client_cycle_id={client_cycle_id} "
+                    f"(status={existing_order.status}); existing order returned"
+                ),
+                order_id=existing_order.id,
+            )
+
+        allowed_statuses = {SeasonStatus.ACTIVE.value}
+        if is_auto_liquidation:
+            allowed_statuses.add(SeasonStatus.PAUSED.value)
+        if season.status not in allowed_statuses:
+            msg = (
+                f"Season is not sellable (status={season.status}); "
+                + (
+                    "auto SL/TP liquidation is allowed only in ACTIVE/PAUSED"
+                    if is_auto_liquidation
+                    else "manual/MCP sell requires an ACTIVE season"
+                )
+            )
+            await self._audit(db, season, action_label, "403", msg, t212_ticker, client_cycle_id)
+            return GuardResult(False, "403", msg)
 
         wl_res = await db.execute(
             select(WhitelistInstrument).where(
@@ -644,7 +921,26 @@ class T212Guard:
         pos = pos_res.scalar_one_or_none()
         bot_qty = Decimal(pos.quantity) if pos is not None else Decimal("0")
         unlocked_qty = Decimal(instrument.unlocked_user_shares)
-        max_sellable = bot_qty + unlocked_qty
+
+        # Shares already committed to an unsettled SELL are not sellable again.
+        inflight_res = await db.execute(
+            select(PendingOrder).where(
+                PendingOrder.season_id == season.id,
+                PendingOrder.side == "SELL",
+                PendingOrder.t212_ticker == t212_ticker,
+                PendingOrder.status.in_(
+                    [
+                        PendingOrderStatus.RESERVED.value,
+                        PendingOrderStatus.SUBMITTED.value,
+                        PendingOrderStatus.NEEDS_RECONCILE.value,
+                    ]
+                ),
+            )
+        )
+        inflight_qty = sum(
+            (Decimal(o.requested_quantity) for o in inflight_res.scalars().all()), Decimal("0")
+        )
+        max_sellable = bot_qty + unlocked_qty - inflight_qty
 
         # Always ROUND_DOWN fractional sells to instrument precision
         sell_qty = quantize_down(quantity, instrument.quantity_precision)
@@ -665,29 +961,39 @@ class T212Guard:
 
         price = Decimal(mc.price)
         fx_rate = await get_fx_rate_to_czk(db, instrument.currency)
+        is_live_mode = season.mode in (
+            AccountMode.VIRTUAL_BUDGET_ON_LIVE.value,
+            AccountMode.REAL_SYNC.value,
+        )
+        season_pk, season_user_id, season_mode = season.id, season.user_id, season.mode
+        inst_yf, inst_currency = instrument.yf_ticker, instrument.currency
+        inst_precision = instrument.quantity_precision
+        keep_native = bool(season.keep_native_currency_on_sell)
 
         pending = PendingOrder(
-            season_id=season.id,
+            season_id=season_pk,
             client_cycle_id=client_cycle_id,
             side="SELL",
             t212_ticker=t212_ticker,
-            yf_ticker=instrument.yf_ticker,
+            yf_ticker=inst_yf,
             requested_quantity=sell_qty,
-            reserved_currency=instrument.currency,
+            reserved_currency=inst_currency,
             reserved_amount=Decimal("0"),
             status=PendingOrderStatus.RESERVED.value,
         )
         db.add(pending)
         await db.flush()
+        pending_id = pending.id
 
         fill_price = price
         filled_qty = sell_qty
 
-        if season.mode in (AccountMode.VIRTUAL_BUDGET_ON_LIVE.value, AccountMode.REAL_SYNC.value):
+        if is_live_mode:
+            # Client + discrepancy check BEFORE committing/submitting:
+            # failures here mean the order was definitely never sent.
             try:
-                client = await self._get_t212_client(db, season.user_id)
-                # Discrepancy check before sending sell in VIRTUAL_BUDGET_ON_LIVE
-                if season.mode == AccountMode.VIRTUAL_BUDGET_ON_LIVE.value:
+                client = await self._get_t212_client(db, season_user_id)
+                if season_mode == AccountMode.VIRTUAL_BUDGET_ON_LIVE.value:
                     real_positions = await client.get_positions()
                     real_qty = Decimal("0")
                     for rp in real_positions:
@@ -703,7 +1009,7 @@ class T212Guard:
                         await self._audit(db, season, action_label, "DISCREPANCY_HALT", instrument.halt_reason, t212_ticker, client_cycle_id)
                         await send_notification(
                             db,
-                            user_id=season.user_id,
+                            user_id=season_user_id,
                             level="critical",
                             title=f"Nesoulad pozice: {t212_ticker}",
                             message=(
@@ -712,29 +1018,125 @@ class T212Guard:
                             ),
                         )
                         await db.commit()
-                        return GuardResult(False, "DISCREPANCY_HALT", instrument.halt_reason)
-
-                pending.status = PendingOrderStatus.SUBMITTED.value
-                await db.flush()
-                # T212 market sell uses negative quantity
-                order_resp = await client.place_market_order(t212_ticker, -sell_qty)
-                pending.t212_order_id = str(order_resp.get("id", ""))
-                if order_resp.get("filledQuantity"):
-                    filled_qty = abs(Decimal(str(order_resp["filledQuantity"])))
-                if order_resp.get("filledValue") and filled_qty > 0:
-                    fill_price = (abs(Decimal(str(order_resp["filledValue"]))) / filled_qty).quantize(Decimal("0.000001"))
-            except T212ApiError as exc:
+                        return GuardResult(False, "DISCREPANCY_HALT", instrument.halt_reason, order_id=pending_id)
+            except Exception as exc:
                 pending.status = PendingOrderStatus.FAILED.value
                 pending.error_message = str(exc)
-                await self._audit(db, season, action_label, f"T212_{exc.status_code}", str(exc), t212_ticker, client_cycle_id)
+                await self._audit(db, season, action_label, "T212_CLIENT_ERROR", str(exc), t212_ticker, client_cycle_id)
                 await db.commit()
-                return GuardResult(False, f"T212_{exc.status_code}", str(exc))
+                return GuardResult(False, "T212_CLIENT_ERROR", str(exc), order_id=pending_id)
 
-        # Deduct from bot position first, then unlocked_user_shares
+            pending.status = PendingOrderStatus.SUBMITTED.value
+            await db.commit()  # <-- durable BEFORE the T212 call
+
+            order_resp: dict[str, Any] | None = None
+            send_error: Exception | None = None
+            try:
+                # T212 market sell uses negative quantity
+                order_resp = await client.place_market_order(t212_ticker, -sell_qty)
+            except Exception as exc:  # noqa: BLE001 - classified below
+                send_error = exc
+
+            # Re-acquire rows (commit expired/released the locks).
+            season = (
+                await db.execute(
+                    select(ArenaSeason).where(ArenaSeason.id == season_pk).with_for_update()
+                )
+            ).scalar_one()
+            pending = (
+                await db.execute(
+                    select(PendingOrder).where(PendingOrder.id == pending_id).with_for_update()
+                )
+            ).scalar_one()
+            instrument = (
+                await db.execute(
+                    select(WhitelistInstrument).where(
+                        WhitelistInstrument.season_id == season_pk,
+                        WhitelistInstrument.t212_ticker == t212_ticker,
+                    )
+                )
+            ).scalar_one()
+            pos = (
+                await db.execute(
+                    select(VirtualPosition)
+                    .where(
+                        VirtualPosition.season_id == season_pk,
+                        VirtualPosition.t212_ticker == t212_ticker,
+                    )
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+
+            if send_error is not None:
+                exc = send_error
+                if isinstance(exc, T212ApiError) and not exc.ambiguous:
+                    pending.status = PendingOrderStatus.FAILED.value
+                    pending.error_message = str(exc)
+                    await self._audit(db, season, action_label, f"T212_{exc.status_code}", str(exc), t212_ticker, client_cycle_id)
+                    await db.commit()
+                    return GuardResult(False, f"T212_{exc.status_code}", str(exc), order_id=pending_id)
+                pending.status = PendingOrderStatus.NEEDS_RECONCILE.value
+                pending.error_message = str(exc)
+                await self._audit(db, season, action_label, "NEEDS_RECONCILE", str(exc), t212_ticker, client_cycle_id)
+                await db.commit()
+                return GuardResult(False, "NEEDS_RECONCILE", str(exc), order_id=pending_id)
+
+            assert order_resp is not None
+            pending.t212_order_id = str(order_resp.get("id", "")) or None
+            remote_status, remote_filled, remote_price = parse_remote_order(order_resp, sell_qty)
+
+            if remote_status in REMOTE_REJECTED:
+                # REJECTED/CANCELLED is NOT a fill: position and cash
+                # stay exactly as they were.
+                pending.status = PendingOrderStatus.CANCELLED.value
+                pending.error_message = f"T212 order {remote_status}"
+                await self._audit(
+                    db, season, action_label, f"T212_{remote_status}",
+                    f"Order {pending.t212_order_id} {remote_status}; no fill booked",
+                    t212_ticker, client_cycle_id,
+                )
+                await db.commit()
+                return GuardResult(
+                    False, f"T212_{remote_status}",
+                    f"T212 order {remote_status}; no fill booked", order_id=pending_id,
+                )
+
+            if remote_status in REMOTE_PENDING:
+                await self._audit(
+                    db,
+                    season,
+                    action=action_label,
+                    status_code="202_SUBMITTED",
+                    detail=f"Order {pending.t212_order_id} submitted ({remote_status}); awaiting T212 fill reconciliation",
+                    t212_ticker=t212_ticker,
+                    client_cycle_id=client_cycle_id,
+                    quantity=sell_qty,
+                    currency=inst_currency,
+                )
+                await db.commit()
+                return GuardResult(
+                    ok=True,
+                    status_code="202_SUBMITTED",
+                    detail=f"Submitted to T212 ({remote_status}); pending reconciliation",
+                    order_id=pending_id,
+                )
+
+            if remote_status != REMOTE_FILLED or remote_filled <= 0:
+                pending.status = PendingOrderStatus.NEEDS_RECONCILE.value
+                pending.error_message = f"Unexpected T212 status {remote_status!r}"
+                await self._audit(db, season, action_label, "NEEDS_RECONCILE", pending.error_message, t212_ticker, client_cycle_id)
+                await db.commit()
+                return GuardResult(False, "NEEDS_RECONCILE", pending.error_message, order_id=pending_id)
+
+            filled_qty = remote_filled
+            if remote_price is not None:
+                fill_price = remote_price
+
+        # Settlement: virtual fill or remote FILLED only.
         remaining_to_deduct = filled_qty
         if pos is not None and Decimal(pos.quantity) > 0:
             from_bot = min(Decimal(pos.quantity), remaining_to_deduct)
-            pos.quantity = quantize_down(Decimal(pos.quantity) - from_bot, instrument.quantity_precision)
+            pos.quantity = quantize_down(Decimal(pos.quantity) - from_bot, inst_precision)
             remaining_to_deduct -= from_bot
         if remaining_to_deduct > 0:
             instrument.unlocked_user_shares = max(
@@ -743,20 +1145,20 @@ class T212Guard:
 
         # Credit multi-currency cash pocket (native currency or CZK with 0.15% FX fee)
         proceeds_native = filled_qty * fill_price
-        if season.keep_native_currency_on_sell and instrument.currency != "CZK":
-            credit_currency = instrument.currency
+        if keep_native and inst_currency != "CZK":
+            credit_currency = inst_currency
             credit_amount = proceeds_native.quantize(Decimal("0.000001"))
             fx_fee_czk = Decimal("0")
         else:
             credit_currency = "CZK"
             gross_czk = proceeds_native * fx_rate
-            fx_fee_czk = (gross_czk * FX_FEE_RATE).quantize(Decimal("0.01")) if instrument.currency != "CZK" else Decimal("0")
+            fx_fee_czk = (gross_czk * FX_FEE_RATE).quantize(Decimal("0.01")) if inst_currency != "CZK" else Decimal("0")
             credit_amount = (gross_czk - fx_fee_czk).quantize(Decimal("0.000001"))
 
         pocket_res = await db.execute(
             select(VirtualCashBalance)
             .where(
-                VirtualCashBalance.season_id == season.id,
+                VirtualCashBalance.season_id == season_pk,
                 VirtualCashBalance.currency == credit_currency,
             )
             .with_for_update()
@@ -764,7 +1166,7 @@ class T212Guard:
         pocket = pocket_res.scalar_one_or_none()
         if pocket is None:
             pocket = VirtualCashBalance(
-                season_id=season.id,
+                season_id=season_pk,
                 currency=credit_currency,
                 amount=credit_amount,
                 reserved_amount=Decimal("0"),
@@ -777,7 +1179,7 @@ class T212Guard:
         if pos is None or Decimal(pos.quantity) <= 0:
             mon_res = await db.execute(
                 select(Monitor).where(
-                    Monitor.season_id == season.id,
+                    Monitor.season_id == season_pk,
                     Monitor.t212_ticker == t212_ticker,
                     Monitor.condition.in_(["auto_sl", "auto_tp"]),
                     Monitor.is_active.is_(True),
@@ -792,7 +1194,7 @@ class T212Guard:
             season,
             action=action_label,
             status_code="200",
-            detail=f"Filled SELL {filled_qty} {t212_ticker} @ {fill_price} {instrument.currency} ({reason})",
+            detail=f"Filled SELL {filled_qty} {t212_ticker} @ {fill_price} {inst_currency} ({reason})",
             t212_ticker=t212_ticker,
             client_cycle_id=client_cycle_id,
             quantity=filled_qty,
@@ -807,7 +1209,7 @@ class T212Guard:
             ok=True,
             status_code="200",
             detail="Sell filled",
-            order_id=pending.id,
+            order_id=pending_id,
             filled_quantity=filled_qty,
             fill_price=fill_price,
             currency=credit_currency,

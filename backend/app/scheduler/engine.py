@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -15,6 +16,7 @@ from app.db.models import (
     ArenaSeason,
     MarketCache,
     Monitor,
+    Notification,
     OrderAuditLog,
     PollTier,
     PromptVersion,
@@ -56,6 +58,90 @@ def get_scheduler_health() -> dict[str, Any]:
         "last_heartbeat_at": hb.isoformat() if isinstance(hb, datetime) else hb,
         "advisory_lock_acquired": _scheduler_state["advisory_lock_acquired"],
     }
+
+
+# --- Retry / backoff policy (bootstrap, wakeups, auto SL/TP) -----------------
+MAX_RUN_ATTEMPTS = 8
+AUTO_SELL_NOTIFY_AFTER_FAILURES = 3
+_ATTEMPT_RE = re.compile(r"\[attempt=(\d+)\]")
+_AUTO_SELL_FAILURES_RE = re.compile(r"\[auto_sell_failures=(\d+)\]")
+
+
+def backoff_minutes(attempt: int) -> int:
+    """Exponential backoff: 5, 10, 20, ... capped at 6 hours."""
+    return min(360, 5 * (2 ** max(0, attempt - 1)))
+
+
+def _attempt_from_note(note: str | None) -> int:
+    m = _ATTEMPT_RE.search(note or "")
+    return int(m.group(1)) if m else 0
+
+
+def _note_with_attempt(note: str | None, attempt: int) -> str:
+    base = _ATTEMPT_RE.sub("", note or "").strip()
+    return f"{base} [attempt={attempt}]".strip()
+
+
+async def notify_once(
+    db: AsyncSession,
+    user_id: str,
+    title: str,
+    message: str,
+    level: str = "warning",
+    window_hours: int = 24,
+) -> bool:
+    """Send a notification unless an identical title was sent recently."""
+    recent = await db.execute(
+        select(Notification.id).where(
+            Notification.user_id == user_id,
+            Notification.title == title,
+            Notification.created_at >= utcnow() - timedelta(hours=window_hours),
+        )
+    )
+    if recent.scalar_one_or_none() is not None:
+        return False
+    await send_notification(db, user_id=user_id, level=level, title=title, message=message)  # type: ignore[arg-type]
+    return True
+
+
+async def defer_wakeup_with_backoff(
+    db: AsyncSession, wakeup: ScheduledWakeup, now: datetime, reason: str
+) -> bool:
+    """Reschedule a failed wakeup with exponential backoff.
+
+    Returns False when the attempt budget is exhausted (wakeup cancelled and
+    the user notified once) so a permanently failing run cannot loop forever.
+    """
+    attempt = _attempt_from_note(wakeup.context_note) + 1
+    wakeup.context_note = _note_with_attempt(wakeup.context_note, attempt)
+    if attempt > MAX_RUN_ATTEMPTS:
+        wakeup.status = "cancelled"
+        await notify_once(
+            db,
+            wakeup.user_id,
+            "AI běh opakovaně selhává — automatické pokusy zastaveny",
+            f"Wakeup pro sezónu {wakeup.season_id} selhal {attempt - 1}x ({reason}). "
+            "Další automatické pokusy byly zastaveny; ochranné SL/TP běží dál za 0 tokenů.",
+            level="critical",
+        )
+        return False
+    wakeup.status = "deferred"
+    wakeup.run_at_utc = now + timedelta(minutes=backoff_minutes(attempt))
+    logger.warning(
+        "Wakeup %s deferred (attempt %s, retry in %s min): %s",
+        wakeup.id, attempt, backoff_minutes(attempt), reason,
+    )
+    return True
+
+
+def _auto_sell_failures(mon: Monitor) -> int:
+    m = _AUTO_SELL_FAILURES_RE.search(mon.reason or "")
+    return int(m.group(1)) if m else 0
+
+
+def _set_auto_sell_failures(mon: Monitor, failures: int) -> None:
+    base = _AUTO_SELL_FAILURES_RE.sub("", mon.reason or "").strip()
+    mon.reason = f"{base} [auto_sell_failures={failures}]".strip() if failures else base
 
 
 async def build_season_hud(db: AsyncSession, season: ArenaSeason) -> dict[str, Any]:
@@ -156,6 +242,7 @@ async def run_agent_cycle(
     wl_items = list(wl_res.scalars().all())
     yf_tickers = [w.yf_ticker for w in wl_items]
 
+    wl_t212_by_yf = {w.yf_ticker: w.t212_ticker for w in wl_items}
     snapshots: list[dict[str, Any]] = []
     snapshots_by_yf: dict[str, dict[str, Any]] = {}
     if yf_tickers:
@@ -163,6 +250,7 @@ async def run_agent_cycle(
         for mc in mc_res.scalars().all():
             snap = {
                 "yf_ticker": mc.yf_ticker,
+                "t212_ticker": wl_t212_by_yf.get(mc.yf_ticker, ""),
                 "price": str(mc.price),
                 "prev_close": str(mc.prev_close) if mc.prev_close is not None else None,
                 "currency": mc.currency,
@@ -269,23 +357,22 @@ async def run_agent_cycle(
             if not yf_tk:
                 continue
             tier = str(mon_req.get("poll_tier", PollTier.NORMAL.value))
-            adm = await admission.check_monitor_admission(db, season.user_id, yf_tk, tier)
-            if adm.allowed:
-                db.add(
-                    Monitor(
-                        user_id=season.user_id,
-                        season_id=season.id,
-                        t212_ticker=wl_by_yf.get(yf_tk, yf_tk),
-                        yf_ticker=yf_tk,
-                        condition=str(mon_req.get("condition", "price_below")),
-                        threshold=Decimal(str(mon_req.get("threshold", "0"))),
-                        poll_tier=tier,
-                        cooldown_minutes=max(5, int(mon_req.get("cooldown_minutes", 60))),
-                        expires_at=utcnow() + timedelta(hours=max(1, min(int(mon_req.get("expires_in_hours", 48)), 720))),
-                        reason=str(mon_req.get("reason", "Agent decision")),
-                    )
-                )
-            else:
+            adm = await admission.reserve_monitor(
+                db,
+                Monitor(
+                    user_id=season.user_id,
+                    season_id=season.id,
+                    t212_ticker=wl_by_yf.get(yf_tk, yf_tk),
+                    yf_ticker=yf_tk,
+                    condition=str(mon_req.get("condition", "price_below")),
+                    threshold=Decimal(str(mon_req.get("threshold", "0"))),
+                    poll_tier=tier,
+                    cooldown_minutes=max(5, int(mon_req.get("cooldown_minutes", 60))),
+                    expires_at=utcnow() + timedelta(hours=max(1, min(int(mon_req.get("expires_in_hours", 48)), 720))),
+                    reason=str(mon_req.get("reason", "Agent decision")),
+                ),
+            )
+            if not adm.allowed:
                 db.add(
                     OrderAuditLog(
                         user_id=season.user_id,
@@ -300,25 +387,24 @@ async def run_agent_cycle(
         for wu_req in dec.wakeups_to_schedule or []:
             if not wu_req.get("run_at_utc"):
                 continue
-            adm_w = await admission.check_wakeup_admission(db, season.user_id)
-            if adm_w.allowed:
-                try:
-                    run_at = datetime.fromisoformat(str(wu_req["run_at_utc"]).replace("Z", "+00:00"))
-                    if run_at.tzinfo is None:
-                        run_at = run_at.replace(tzinfo=timezone.utc)
-                    db.add(
-                        ScheduledWakeup(
-                            user_id=season.user_id,
-                            season_id=season.id,
-                            run_at_utc=run_at,
-                            recurrence=wu_req.get("recurrence"),
-                            priority=str(wu_req.get("priority", "routine")),
-                            context_note=str(wu_req.get("context_note", "")),
-                        )
-                    )
-                except Exception:
-                    pass
-            else:
+            try:
+                run_at = datetime.fromisoformat(str(wu_req["run_at_utc"]).replace("Z", "+00:00"))
+                if run_at.tzinfo is None:
+                    run_at = run_at.replace(tzinfo=timezone.utc)
+            except Exception:
+                continue
+            adm_w = await admission.reserve_wakeup(
+                db,
+                ScheduledWakeup(
+                    user_id=season.user_id,
+                    season_id=season.id,
+                    run_at_utc=run_at,
+                    recurrence=wu_req.get("recurrence"),
+                    priority=str(wu_req.get("priority", "routine")),
+                    context_note=str(wu_req.get("context_note", "")),
+                ),
+            )
+            if not adm_w.allowed:
                 db.add(
                     OrderAuditLog(
                         user_id=season.user_id,
@@ -420,19 +506,58 @@ async def evaluate_zero_token_monitors(db: AsyncSession) -> list[dict[str, Any]]
                     )
                 )
                 pos = pos_res.scalar_one_or_none()
-                if pos is not None:
-                    res = await guard.sell_shares(
-                        db=db,
-                        season_id=season.id,
-                        t212_ticker=mon.t212_ticker,
-                        quantity=Decimal(pos.quantity),
-                        client_cycle_id=f"{mon.condition}-{mon.id}-{int(now.timestamp())}",
-                        reason=f"0-token {mon.condition} triggered @ {price} (threshold {threshold})",
-                        action_label=mon.condition.upper(),
-                    )
+                if pos is None:
+                    # Already flat: nothing left to protect.
                     mon.last_triggered_at = now
                     mon.is_active = False
-                    events.append({"event": mon.condition, "ticker": mon.t212_ticker, "ok": res.ok})
+                    _set_auto_sell_failures(mon, 0)
+                    events.append({"event": mon.condition, "ticker": mon.t212_ticker, "ok": True, "flat": True})
+                else:
+                    try:
+                        res = await guard.sell_shares(
+                            db=db,
+                            season_id=season.id,
+                            t212_ticker=mon.t212_ticker,
+                            quantity=Decimal(pos.quantity),
+                            client_cycle_id=f"{mon.condition}-{mon.id}-{int(now.timestamp())}",
+                            reason=f"0-token {mon.condition} triggered @ {price} (threshold {threshold})",
+                            action_label=mon.condition.upper(),
+                        )
+                        sell_ok, sell_detail = res.ok, res.detail
+                    except Exception as exc:  # sell blew up: same handling as a failed sell
+                        sell_ok, sell_detail = False, str(exc)
+                    mon.last_triggered_at = now
+                    if sell_ok:
+                        # Deactivate only after a successful sell.
+                        mon.is_active = False
+                        _set_auto_sell_failures(mon, 0)
+                        events.append({"event": mon.condition, "ticker": mon.t212_ticker, "ok": True})
+                    else:
+                        # Keep the monitor armed and retry with exponential
+                        # cooldown (last_triggered_at + cooldown gate above).
+                        failures = _auto_sell_failures(mon) + 1
+                        _set_auto_sell_failures(mon, failures)
+                        mon.is_active = True
+                        mon.cooldown_minutes = backoff_minutes(failures)
+                        events.append({
+                            "event": mon.condition,
+                            "ticker": mon.t212_ticker,
+                            "ok": False,
+                            "failures": failures,
+                            "retry_cooldown_minutes": mon.cooldown_minutes,
+                            "detail": sell_detail,
+                        })
+                        if failures >= AUTO_SELL_NOTIFY_AFTER_FAILURES:
+                            await notify_once(
+                                db,
+                                mon.user_id,
+                                f"Auto {mon.condition.upper()} prodej selhává — {mon.t212_ticker}",
+                                f"Prodej {mon.t212_ticker} ({mon.condition} @ {price}, práh {threshold}) "
+                                f"selhal {failures}x: {sell_detail}. Monitor zůstává aktivní, "
+                                f"další pokus za {mon.cooldown_minutes} min.",
+                                level="critical",
+                                window_hours=6,
+                            )
             continue
 
         # Standard agent wakeup price monitors
@@ -501,9 +626,31 @@ async def rollover_to_next_season(
     lessons: list[str],
     next_duration_days: int | None = None,
 ) -> ArenaSeason:
-    """Create Season N+1 inheriting duration_days (unless overridden), whitelist, cash/positions, and post-mortem lessons."""
+    """Create Season N+1 inheriting duration_days (unless overridden), whitelist, cash/positions, and post-mortem lessons.
+
+    Cash, positions and unlocked user shares are MOVED, never copied: the
+    previous season must not keep spendable/sellable balances that also exist
+    in the new season (double-counted equity, double-sellable user shares).
+    Idempotent: if season N+1 already exists it is returned as-is.
+    """
     now = utcnow()
     duration = next_duration_days or prev_season.duration_days
+
+    existing_res = await db.execute(
+        select(ArenaSeason).where(
+            ArenaSeason.user_id == prev_season.user_id,
+            ArenaSeason.name == prev_season.name,
+            ArenaSeason.season_number == prev_season.season_number + 1,
+        )
+    )
+    existing = existing_res.scalars().first()
+    if existing is not None:
+        return existing
+
+    reset_cash = (
+        prev_season.mode == AccountMode.VIRTUAL_OVERRIDE.value
+        and prev_season.autopilot_reset_cash_on_paper
+    )
 
     new_season = ArenaSeason(
         user_id=prev_season.user_id,
@@ -535,7 +682,20 @@ async def rollover_to_next_season(
     db.add(new_season)
     await db.flush()
 
-    # Copy whitelist
+    # Previous season's monitors must not leak admission budget or fire into
+    # a completed season; remember auto SL/TP thresholds as a fallback for
+    # carried positions whose stop_loss/take_profit columns are empty.
+    prev_mon_res = await db.execute(
+        select(Monitor).where(Monitor.season_id == prev_season.id, Monitor.is_active.is_(True))
+    )
+    prev_auto_thresholds: dict[tuple[str, str], Decimal] = {}
+    for mon in prev_mon_res.scalars().all():
+        if mon.condition in ("auto_sl", "auto_tp"):
+            prev_auto_thresholds[(mon.t212_ticker, mon.condition)] = Decimal(mon.threshold)
+        mon.is_active = False
+
+    # Copy whitelist; unlocked user shares move with the positions (or are
+    # dropped on a paper reset) so they can never be sold twice.
     wl_res = await db.execute(
         select(WhitelistInstrument).where(WhitelistInstrument.season_id == prev_season.id)
     )
@@ -549,12 +709,15 @@ async def rollover_to_next_season(
                 currency=w.currency,
                 sector=w.sector,
                 quantity_precision=w.quantity_precision,
-                unlocked_user_shares=w.unlocked_user_shares,
+                unlocked_user_shares=Decimal("0") if reset_cash else w.unlocked_user_shares,
+                is_ticker_halted=w.is_ticker_halted,
+                halt_reason=w.halt_reason,
             )
         )
+        if not reset_cash:
+            w.unlocked_user_shares = Decimal("0")
 
-    # Carry over cash & positions (or reset cash on paper if configured)
-    if prev_season.mode == AccountMode.VIRTUAL_OVERRIDE.value and prev_season.autopilot_reset_cash_on_paper:
+    if reset_cash:
         db.add(
             VirtualCashBalance(
                 season_id=new_season.id,
@@ -564,38 +727,47 @@ async def rollover_to_next_season(
             )
         )
     else:
+        # Move cash pockets (reserved_amount included: pending orders of the
+        # old season still hold that money) and open positions.
         cash_res = await db.execute(
             select(VirtualCashBalance).where(VirtualCashBalance.season_id == prev_season.id)
         )
         for c in cash_res.scalars().all():
-            db.add(
-                VirtualCashBalance(
-                    season_id=new_season.id,
-                    currency=c.currency,
-                    amount=c.amount,
-                    reserved_amount=Decimal("0"),
-                )
-            )
+            c.season_id = new_season.id
+
         pos_res = await db.execute(
             select(VirtualPosition).where(
                 VirtualPosition.season_id == prev_season.id,
                 VirtualPosition.quantity > 0,
             )
         )
-        for p in pos_res.scalars().all():
-            db.add(
-                VirtualPosition(
-                    season_id=new_season.id,
-                    t212_ticker=p.t212_ticker,
-                    yf_ticker=p.yf_ticker,
-                    quantity=p.quantity,
-                    avg_entry_price=p.avg_entry_price,
-                    currency=p.currency,
-                    stop_loss=p.stop_loss,
-                    take_profit=p.take_profit,
-                    latest_thesis_id=p.latest_thesis_id,
-                )
-            )
+        for pos in pos_res.scalars().all():
+            pos.season_id = new_season.id
+            if pos.stop_loss is None:
+                pos.stop_loss = prev_auto_thresholds.get((pos.t212_ticker, "auto_sl"))
+            if pos.take_profit is None:
+                pos.take_profit = prev_auto_thresholds.get((pos.t212_ticker, "auto_tp"))
+            # Carried positions get fresh deterministic SL/TP monitors in the
+            # new season (the old ones were deactivated above).
+            for condition, threshold, label in (
+                ("auto_sl", pos.stop_loss, "Stop-Loss"),
+                ("auto_tp", pos.take_profit, "Take-Profit"),
+            ):
+                if threshold is not None:
+                    db.add(
+                        Monitor(
+                            user_id=new_season.user_id,
+                            season_id=new_season.id,
+                            t212_ticker=pos.t212_ticker,
+                            yf_ticker=pos.yf_ticker,
+                            condition=condition,
+                            threshold=Decimal(threshold),
+                            poll_tier=PollTier.FAST.value,
+                            cooldown_minutes=5,
+                            expires_at=new_season.ends_at,
+                            reason=f"Deterministic 0-token {label} (rollover)",
+                        )
+                    )
 
     # Schedule immediate Day 0 Bootstrap wakeup for the new season
     db.add(
@@ -754,7 +926,7 @@ class ArenaScheduler:
                             await reconcile_pending_orders(db, season)
 
                         if not season.bootstrap_completed and season.autopilot_enabled:
-                            await run_agent_cycle(db, season, is_bootstrap=True, trigger_reason="autopilot_bootstrap")
+                            await self._run_bootstrap_with_backoff(db, season, now)
                             continue
 
                         wu_res = await db.execute(
@@ -762,24 +934,115 @@ class ArenaScheduler:
                                 ScheduledWakeup.season_id == season.id,
                                 ScheduledWakeup.status.in_(["pending", "deferred"]),
                                 ScheduledWakeup.run_at_utc <= now,
-                            )
+                            ).order_by(ScheduledWakeup.run_at_utc.asc())
                         )
-                        for wu in wu_res.scalars().all():
-                            wu.status = "executed"
-                            await db.flush()
-                            await run_agent_cycle(
-                                db,
-                                season,
-                                is_bootstrap=not season.bootstrap_completed,
-                                priority=wu.priority,
-                                trigger_reason=wu.context_note or "scheduled_wakeup",
-                            )
+                        due = list(wu_res.scalars().all())
+                        for idx, wu in enumerate(due):
+                            try:
+                                result = await run_agent_cycle(
+                                    db,
+                                    season,
+                                    is_bootstrap=not season.bootstrap_completed,
+                                    priority=wu.priority,
+                                    trigger_reason=wu.context_note or "scheduled_wakeup",
+                                )
+                                run_ok = bool(result.get("ok"))
+                                run_deferred = bool(result.get("deferred"))
+                                run_error = str(result.get("error") or "agent cycle failed")
+                            except Exception as exc:
+                                run_ok, run_deferred, run_error = False, False, str(exc)
+                                logger.exception("Wakeup %s failed", wu.id)
+                            if run_ok or run_deferred:
+                                # Deferred: router already scheduled the retry
+                                # wakeup; this one is superseded, not retried.
+                                wu.status = "executed"
+                            else:
+                                await defer_wakeup_with_backoff(db, wu, now, run_error)
+                                # Don't burn more LLM calls this tick: push the
+                                # remaining due wakeups out by the same backoff.
+                                for rest in due[idx + 1:]:
+                                    rest.status = "deferred"
+                                    rest.run_at_utc = now + timedelta(
+                                        minutes=backoff_minutes(_attempt_from_note(wu.context_note))
+                                    )
+                                await db.commit()
+                                break
+                            # Persist executed immediately; run_agent_cycle
+                            # already committed, so a later rollback at
+                            # session close must not resurrect this wakeup.
+                            await db.commit()
 
                         await ensure_watchdog_wakeup(db, season, now)
                     except Exception:
                         logger.exception("Error processing season %s in scheduler tick", season.id)
         except Exception:
             logger.exception("Error in _tick_wakeups_and_lifecycle")
+
+    async def _run_bootstrap_with_backoff(
+        self, db: AsyncSession, season: ArenaSeason, now: datetime
+    ) -> None:
+        """Bootstrap exactly once successfully; failures retry with backoff.
+
+        A pending/deferred wakeup in the future (quota defer or a scheduled
+        bootstrap retry) suppresses the per-minute bootstrap attempt, and
+        after MAX_RUN_ATTEMPTS the season is left alone with one notification.
+        """
+        future_res = await db.execute(
+            select(ScheduledWakeup).where(
+                ScheduledWakeup.season_id == season.id,
+                ScheduledWakeup.status.in_(["pending", "deferred"]),
+                ScheduledWakeup.run_at_utc > now,
+            )
+        )
+        if future_res.scalars().first() is not None:
+            return  # retry already scheduled; do not spam every minute
+
+        # Due wakeups (e.g. the rollover Day-0 wakeup) run as the bootstrap
+        # attempt so their attempt counter drives the backoff.
+        due_res = await db.execute(
+            select(ScheduledWakeup).where(
+                ScheduledWakeup.season_id == season.id,
+                ScheduledWakeup.status.in_(["pending", "deferred"]),
+                ScheduledWakeup.run_at_utc <= now,
+            ).order_by(ScheduledWakeup.run_at_utc.asc())
+        )
+        due = list(due_res.scalars().all())
+        wakeup = due[0] if due else None
+        if wakeup is not None and _attempt_from_note(wakeup.context_note) > MAX_RUN_ATTEMPTS:
+            wakeup.status = "cancelled"
+            await db.commit()
+            return
+
+        try:
+            result = await run_agent_cycle(
+                db, season, is_bootstrap=True, trigger_reason="autopilot_bootstrap"
+            )
+            run_ok = bool(result.get("ok"))
+            run_deferred = bool(result.get("deferred"))
+            run_error = str(result.get("error") or "bootstrap failed")
+        except Exception as exc:
+            run_ok, run_deferred, run_error = False, False, str(exc)
+            logger.exception("Bootstrap failed for season %s", season.id)
+
+        if run_ok or run_deferred:
+            if wakeup is not None:
+                wakeup.status = "executed"
+                await db.commit()
+            return
+
+        if wakeup is None:
+            wakeup = ScheduledWakeup(
+                user_id=season.user_id,
+                season_id=season.id,
+                run_at_utc=now,
+                priority="routine",
+                context_note="autopilot_bootstrap_retry",
+                status="deferred",
+            )
+            db.add(wakeup)
+            await db.flush()
+        await defer_wakeup_with_backoff(db, wakeup, now, run_error)
+        await db.commit()
 
     async def _tick_nightly(self) -> None:
         factory = get_session_factory()

@@ -28,6 +28,11 @@ export interface SeasonHud {
   }>;
 }
 
+/** Confirmation gate for destructive / live-money actions. */
+export function confirmAction(message: string): boolean {
+  return window.confirm(message);
+}
+
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, {
     credentials: "include",

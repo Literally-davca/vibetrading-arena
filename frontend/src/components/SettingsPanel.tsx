@@ -9,7 +9,7 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
-import { apiFetch, SeasonHud } from "../api/client";
+import { apiFetch, confirmAction, SeasonHud } from "../api/client";
 
 interface SettingsPanelProps {
   activeSeason: SeasonHud | null;
@@ -105,6 +105,16 @@ export function SettingsPanel({
 
   async function handleCreateSeason(e: React.FormEvent) {
     e.preventDefault();
+    if (
+      newMode !== "VIRTUAL_OVERRIDE" &&
+      newAutopilot &&
+      !confirmAction(
+        `Vytvořit LIVE sezónu "${newName}" (${newMode}) se zapnutým autopilotem? ` +
+          `Bot bude samostatně obchodovat se skutečnými penězi (rozpočet ${newBudget} Kč).`
+      )
+    ) {
+      return;
+    }
     setBusy(true);
     try {
       const created = await apiFetch<SeasonHud>("/api/seasons", {
@@ -173,6 +183,14 @@ export function SettingsPanel({
 
   async function handleSaveCredential(e: React.FormEvent) {
     e.preventDefault();
+    if (
+      credProvider === "t212_live" &&
+      !confirmAction(
+        "Uložit LIVE API klíč Trading 212? S tímto klíčem může bot obchodovat se skutečnými penězi."
+      )
+    ) {
+      return;
+    }
     setBusy(true);
     try {
       let payload: Record<string, string> = { api_key: credApiKey };
@@ -189,6 +207,26 @@ export function SettingsPanel({
       setCredChatId("");
       await loadSettingsData();
       setStatusMsg(`Šifrovaný klíč pro '${credProvider}' uložen.`);
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteCredential(provider: string) {
+    if (
+      !confirmAction(
+        `Smazat uložený klíč pro '${provider}'? Bot ho přestane používat, dokud nezadáš nový.`
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await apiFetch(`/api/settings/credentials/${provider}`, { method: "DELETE" });
+      await loadSettingsData();
+      setStatusMsg(`Klíč pro '${provider}' smazán.`);
     } catch (err: any) {
       setStatusMsg(err.message);
     } finally {
@@ -310,6 +348,17 @@ export function SettingsPanel({
                 }`}
               >
                 {prov}: {info.configured ? "OK" : "—"}
+                {info.configured && (
+                  <button
+                    type="button"
+                    onClick={() => handleDeleteCredential(prov)}
+                    disabled={busy}
+                    className="ml-1.5 text-slate-400 hover:text-rose-300"
+                    title={`Smazat klíč pro ${prov}`}
+                  >
+                    <Trash2 className="w-3 h-3 inline" />
+                  </button>
+                )}
               </span>
             ))}
           </div>
@@ -380,6 +429,8 @@ export function SettingsPanel({
                   const res = await apiFetch<any>("/api/t212/catalog/sync", { method: "POST" });
                   setStatusMsg(`Katalog synchronizován (${res.instruments} instrumentů).`);
                   await loadSettingsData();
+                } catch (err: any) {
+                  setStatusMsg(err.message);
                 } finally {
                   setBusy(false);
                 }
@@ -442,6 +493,9 @@ export function SettingsPanel({
                       )}
                       <button
                         onClick={async () => {
+                          if (!confirmAction(`Odebrat ${w.t212_ticker} z whitelistu této sezóny?`)) {
+                            return;
+                          }
                           await apiFetch(`/api/seasons/${activeSeason.season_id}/whitelist/${w.id}`, {
                             method: "DELETE",
                           });

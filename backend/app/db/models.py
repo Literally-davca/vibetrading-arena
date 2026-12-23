@@ -74,6 +74,7 @@ class User(Base):
     oidc_sub: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     display_name: Mapped[str] = mapped_column(String(255), default="")
+    is_admin: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     credentials: Mapped[list["EncryptedCredential"]] = relationship(back_populates="user", cascade="all, delete-orphan")
@@ -95,9 +96,15 @@ class EncryptedCredential(Base):
 
 class PromptVersion(Base):
     __tablename__ = "prompt_versions"
+    # Prompts are per-user; user_id NULL = system seed (e.g. "v1"), readable by
+    # everyone but never creatable/overwritable through the API.
+    __table_args__ = (UniqueConstraint("user_id", "version_tag", name="uq_prompt_user_tag"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
-    version_tag: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    user_id: Mapped[str | None] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    version_tag: Mapped[str] = mapped_column(String(64), index=True)
     system_prompt: Mapped[str] = mapped_column(Text)
     bootstrap_prompt: Mapped[str] = mapped_column(Text)
     devil_advocate_prompt: Mapped[str] = mapped_column(Text)

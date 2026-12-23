@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import uuid
+import hashlib
 from datetime import timedelta
 from decimal import Decimal
 from typing import Any
@@ -13,10 +13,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.db.models import (
-    ArenaSeason,
     MarketCache,
     Monitor,
     OrderAuditLog,
+    PendingOrder,
     ScheduledWakeup,
     WhitelistInstrument,
     utcnow,
@@ -29,6 +29,34 @@ router = APIRouter(prefix="/api/mcp", tags=["mcp"])
 
 _admission = AdmissionController()
 _guard = T212Guard()
+
+# Agent-settable monitor conditions. auto_sl/auto_tp are deterministic
+# guard monitors: the agent may neither create nor delete them.
+_AGENT_MONITOR_CONDITIONS = frozenset({"price_above", "price_below"})
+_AUTO_MONITOR_CONDITIONS = frozenset({"auto_sl", "auto_tp"})
+# Without an agent-supplied idempotency key, identical MCP sells inside
+# this window are treated as one request (retry-safe).
+_SELL_IDEMPOTENCY_WINDOW_SECONDS = 600
+
+
+def _sell_client_cycle_id(season_id: str, ticker: str, quantity: Decimal, args: dict[str, Any]) -> str:
+    """Deterministic client_cycle_id for an MCP sell.
+
+    Derived from season + ticker + quantity + the agent's idempotency
+    key (``idempotency_key`` / ``client_cycle_id`` argument) when one
+    is supplied; otherwise from the same parameters plus a coarse time
+    window, so an immediate retry of the same request maps to the
+    same pending order instead of selling twice.
+    """
+    key = str(args.get("idempotency_key") or args.get("client_cycle_id") or "").strip()
+    qty = format(quantity.normalize(), "f") if quantity else "0"
+    if key:
+        material = f"mcp-sell|{season_id}|{ticker}|{qty}|key:{key}"
+    else:
+        window = int(utcnow().timestamp()) // _SELL_IDEMPOTENCY_WINDOW_SECONDS
+        material = f"mcp-sell|{season_id}|{ticker}|{qty}|window:{window}"
+    return "mcp-sell-" + hashlib.sha256(material.encode()).hexdigest()[:40]
+
 
 
 def _mcp_serializer() -> URLSafeTimedSerializer:
@@ -123,8 +151,6 @@ async def call_mcp_tool(
 
     if req.tool == "delete_monitor":
         monitor_id = str(args.get("monitor_id", ""))
-        if dry_run:
-            return {"ok": True, "dry_run": True, "deleted": monitor_id}
         res = await db.execute(
             select(Monitor).where(
                 Monitor.id == monitor_id,
@@ -135,6 +161,16 @@ async def call_mcp_tool(
         mon = res.scalar_one_or_none()
         if mon is None:
             return {"ok": False, "error_code": "404", "detail": "Monitor not found"}
+        if mon.condition in _AUTO_MONITOR_CONDITIONS:
+            # Deterministic SL/TP protection is owned by the guard; the
+            # agent must not be able to strip it from an open position.
+            return {
+                "ok": False,
+                "error_code": "403",
+                "detail": f"Monitor {monitor_id} is a guard-owned {mon.condition} monitor and cannot be deleted by the agent",
+            }
+        if dry_run:
+            return {"ok": True, "dry_run": True, "deleted": monitor_id}
         mon.is_active = False
         await db.commit()
         return {"ok": True, "deleted": monitor_id}
@@ -142,13 +178,60 @@ async def call_mcp_tool(
     if req.tool == "upsert_price_monitor":
         yf_ticker = str(args.get("ticker", ""))
         condition = str(args.get("condition", "price_below"))
-        threshold = Decimal(str(args.get("threshold", "0")))
         poll_tier = str(args.get("poll_tier", "normal"))
-        cooldown = int(args.get("cooldown_minutes", 60))
-        expires_h = int(args.get("expires_in_hours", 48))
         reason = str(args.get("reason", ""))
+        try:
+            threshold = Decimal(str(args.get("threshold", "0")))
+            cooldown = int(args.get("cooldown_minutes", 60))
+            expires_h = int(args.get("expires_in_hours", 48))
+        except (ArithmeticError, TypeError, ValueError):
+            return {"ok": False, "error_code": "400", "detail": "threshold/cooldown_minutes/expires_in_hours must be numeric"}
 
-        adm = await _admission.check_monitor_admission(db, user_id, yf_ticker, poll_tier)
+        if condition not in _AGENT_MONITOR_CONDITIONS:
+            return {
+                "ok": False,
+                "error_code": "400",
+                "detail": f"condition must be one of {sorted(_AGENT_MONITOR_CONDITIONS)} (auto_sl/auto_tp are guard-owned)",
+            }
+        if threshold <= 0:
+            return {"ok": False, "error_code": "400", "detail": "threshold must be > 0"}
+        if poll_tier not in ("fast", "normal", "slow"):
+            return {"ok": False, "error_code": "400", "detail": "poll_tier must be fast|normal|slow"}
+
+        # Ticker must be on the season whitelist (matched by yf or t212 ticker).
+        wl_res = await db.execute(
+            select(WhitelistInstrument).where(WhitelistInstrument.season_id == season_id)
+        )
+        wl = next(
+            (w for w in wl_res.scalars().all() if yf_ticker in (w.yf_ticker, w.t212_ticker)),
+            None,
+        )
+        if wl is None:
+            return {
+                "ok": False,
+                "error_code": "403",
+                "detail": f"Ticker {yf_ticker} is NOT on the season whitelist",
+            }
+        yf_ticker = wl.yf_ticker
+
+        mon = Monitor(
+            user_id=user_id,
+            season_id=season_id,
+            t212_ticker=wl.t212_ticker,
+            yf_ticker=yf_ticker,
+            condition=condition,
+            threshold=threshold,
+            poll_tier=poll_tier,
+            cooldown_minutes=max(5, cooldown),
+            expires_at=utcnow() + timedelta(hours=max(1, min(expires_h, 720))),
+            reason=reason,
+        )
+        # Atomic check+insert (no TOCTOU); dry-run only checks.
+        adm = (
+            await _admission.check_monitor_admission(db, user_id, yf_ticker, poll_tier)
+            if dry_run
+            else await _admission.reserve_monitor(db, mon)
+        )
         if not adm.allowed:
             db.add(
                 OrderAuditLog(
@@ -171,45 +254,16 @@ async def call_mcp_tool(
         if dry_run:
             return {"ok": True, "dry_run": True, "monitor": args}
 
-        wl_res = await db.execute(
-            select(WhitelistInstrument).where(
-                WhitelistInstrument.season_id == season_id,
-                WhitelistInstrument.yf_ticker == yf_ticker,
-            )
-        )
-        wl = wl_res.scalar_one_or_none()
-        t212_ticker = wl.t212_ticker if wl else yf_ticker
-
-        mon = Monitor(
-            user_id=user_id,
-            season_id=season_id,
-            t212_ticker=t212_ticker,
-            yf_ticker=yf_ticker,
-            condition=condition,
-            threshold=threshold,
-            poll_tier=poll_tier,
-            cooldown_minutes=max(5, cooldown),
-            expires_at=utcnow() + timedelta(hours=max(1, min(expires_h, 720))),
-            reason=reason,
-        )
-        db.add(mon)
         await db.commit()
         return {"ok": True, "monitor_id": mon.id}
 
     if req.tool == "schedule_agent_wakeup":
-        adm = await _admission.check_wakeup_admission(db, user_id)
-        if not adm.allowed:
-            return {
-                "ok": False,
-                "error_code": adm.error_code,
-                "detail": adm.detail,
-                "current_slots": adm.current_slots,
-            }
-        if dry_run:
-            return {"ok": True, "dry_run": True, "wakeup": args}
         from datetime import datetime, timezone
 
-        run_at = datetime.fromisoformat(str(args["run_at_utc"]).replace("Z", "+00:00"))
+        try:
+            run_at = datetime.fromisoformat(str(args["run_at_utc"]).replace("Z", "+00:00"))
+        except (KeyError, TypeError, ValueError):
+            return {"ok": False, "error_code": "400", "detail": "run_at_utc must be an ISO-8601 datetime"}
         if run_at.tzinfo is None:
             run_at = run_at.replace(tzinfo=timezone.utc)
         wu = ScheduledWakeup(
@@ -220,7 +274,20 @@ async def call_mcp_tool(
             priority=str(args.get("priority", "routine")),
             context_note=str(args.get("context_note", "")),
         )
-        db.add(wu)
+        adm = (
+            await _admission.check_wakeup_admission(db, user_id)
+            if dry_run
+            else await _admission.reserve_wakeup(db, wu)
+        )
+        if not adm.allowed:
+            return {
+                "ok": False,
+                "error_code": adm.error_code,
+                "detail": adm.detail,
+                "current_slots": adm.current_slots,
+            }
+        if dry_run:
+            return {"ok": True, "dry_run": True, "wakeup": args}
         await db.commit()
         return {"ok": True, "wakeup_id": wu.id}
 
@@ -242,14 +309,33 @@ async def call_mcp_tool(
     if req.tool == "sell_shares":
         if dry_run:
             return {"ok": True, "dry_run": True, "simulated_sell": args}
+        ticker = str(args["ticker"])
+        quantity = Decimal(str(args["quantity"]))
+        client_cycle_id = _sell_client_cycle_id(season_id, ticker, quantity, args)
         res = await _guard.sell_shares(
             db=db,
             season_id=season_id,
-            t212_ticker=str(args["ticker"]),
-            quantity=Decimal(str(args["quantity"])),
-            client_cycle_id=f"{run_id}-sell-{args['ticker']}-{uuid.uuid4().hex[:6]}",
+            t212_ticker=ticker,
+            quantity=quantity,
+            client_cycle_id=client_cycle_id,
             reason=str(args.get("reason", "")),
         )
+        if res.status_code == "409_IDEMPOTENT":
+            # Retry of the same request: hand back the existing order
+            # instead of selling a second time.
+            existing = (
+                await db.execute(
+                    select(PendingOrder).where(PendingOrder.client_cycle_id == client_cycle_id)
+                )
+            ).scalar_one_or_none()
+            return {
+                "ok": res.ok,
+                "status_code": res.status_code,
+                "detail": res.detail,
+                "order_id": existing.id if existing is not None else res.order_id,
+                "order_status": existing.status if existing is not None else None,
+                "idempotent_replay": True,
+            }
         return {"ok": res.ok, "status_code": res.status_code, "detail": res.detail, "order_id": res.order_id}
 
     raise HTTPException(status_code=400, detail=f"Unknown MCP tool: {req.tool}")

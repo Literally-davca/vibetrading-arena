@@ -165,7 +165,7 @@ async def test_router_window_reset_at_bot_cap_and_defer(db_session, seeded_seaso
         season=season,
         system_prompt="SYS",
         context_prompt="CTX",
-        snapshots_by_yf={},
+        snapshots_by_yf={"AAPL": {"yf_ticker": "AAPL", "price": "200.00"}},
         mcp_token="tok",
         agy_usage_fn=mock_agy_usage,
     )

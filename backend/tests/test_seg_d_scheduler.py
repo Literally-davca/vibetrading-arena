@@ -178,7 +178,7 @@ async def test_quota_dry_run_call_is_logged_and_marked(db_session, seeded_season
         season=season,
         system_prompt="SYS",
         context_prompt="CTX",
-        snapshots_by_yf={},
+        snapshots_by_yf={"AAPL": {"yf_ticker": "AAPL", "price": "200.00"}},
         mcp_token="tok",
         dry_run=True,
         agy_usage_fn=mock_agy_usage,

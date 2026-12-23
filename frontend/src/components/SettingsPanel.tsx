@@ -10,6 +10,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { apiFetch, confirmAction, SeasonHud } from "../api/client";
+import { CustomSelect } from "./ui";
 
 interface SettingsPanelProps {
   activeSeason: SeasonHud | null;
@@ -267,7 +268,7 @@ export function SettingsPanel({
     <div className="space-y-6">
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* 1. New Season */}
-        <form onSubmit={handleCreateSeason} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+        <form onSubmit={handleCreateSeason} className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
           <h2 className="text-sm font-semibold">Nová sezóna arény</h2>
           <div className="space-y-3 text-xs">
             <label className="block">
@@ -304,15 +305,17 @@ export function SettingsPanel({
             </div>
             <label className="block">
               <span className="text-slate-400">Režim účtu</span>
-              <select
+              <CustomSelect
+                ariaLabel="Režim účtu"
+                className="mt-1 w-full"
                 value={newMode}
-                onChange={(e) => setNewMode(e.target.value)}
-                className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
-              >
-                <option value="VIRTUAL_OVERRIDE">VIRTUAL_OVERRIDE (Paper sandbox)</option>
-                <option value="VIRTUAL_BUDGET_ON_LIVE">VIRTUAL_BUDGET_ON_LIVE (1000 Kč na T212)</option>
-                <option value="REAL_SYNC">REAL_SYNC (Dedikovaný T212 účet)</option>
-              </select>
+                onChange={setNewMode}
+                options={[
+                  { value: "VIRTUAL_OVERRIDE", label: "VIRTUAL_OVERRIDE (Paper sandbox)" },
+                  { value: "VIRTUAL_BUDGET_ON_LIVE", label: "VIRTUAL_BUDGET_ON_LIVE (1000 Kč na T212)" },
+                  { value: "REAL_SYNC", label: "REAL_SYNC (Dedikovaný T212 účet)" },
+                ]}
+              />
             </label>
             <label className="flex items-center gap-2 pt-1">
               <input
@@ -334,7 +337,7 @@ export function SettingsPanel({
         </form>
 
         {/* 2. Encrypted Credentials */}
-        <form onSubmit={handleSaveCredential} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+        <form onSubmit={handleSaveCredential} className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold flex items-center gap-2">
               <KeyRound className="w-4 h-4 text-emerald-400" />
@@ -369,17 +372,19 @@ export function SettingsPanel({
           <div className="space-y-3 text-xs">
             <label className="block">
               <span className="text-slate-400">Provider</span>
-              <select
+              <CustomSelect
+                ariaLabel="Provider"
+                className="mt-1 w-full"
                 value={credProvider}
-                onChange={(e) => setCredProvider(e.target.value)}
-                className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
-              >
-                <option value="openrouter">OpenRouter Free API klíč</option>
-                <option value="t212_demo">Trading 212 Demo API klíč</option>
-                <option value="t212_live">Trading 212 Live API klíč</option>
-                <option value="discord">Discord Webhook URL</option>
-                <option value="telegram">Telegram Bot Token + Chat ID</option>
-              </select>
+                onChange={setCredProvider}
+                options={[
+                  { value: "openrouter", label: "OpenRouter Free API klíč" },
+                  { value: "t212_demo", label: "Trading 212 Demo API klíč" },
+                  { value: "t212_live", label: "Trading 212 Live API klíč" },
+                  { value: "discord", label: "Discord Webhook URL" },
+                  { value: "telegram", label: "Telegram Bot Token + Chat ID" },
+                ]}
+              />
             </label>
             <label className="block">
               <span className="text-slate-400">
@@ -435,7 +440,7 @@ export function SettingsPanel({
 
       {/* 3. Whitelist & T212 Catalog */}
       {activeSeason && (
-        <section className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+        <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-semibold">
               Hard Whitelist sezóny & T212 Katalog ({activeSeason.season_name})
@@ -568,7 +573,7 @@ export function SettingsPanel({
 
       {/* 4. Quotas & agy PTY Login */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <form onSubmit={handleSaveQuotas} className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+        <form onSubmit={handleSaveQuotas} className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
           <h2 className="text-sm font-semibold flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-sky-400" />
             4 prahy kvót Antigravity & OpenRouter Free
@@ -601,17 +606,23 @@ export function SettingsPanel({
           </div>
           <label className="block text-xs">
             <span className="text-slate-400">Režim při kritickém rozhodnutí po vyčerpání agy</span>
-            <select value={critMode} onChange={(e) => setCritMode(e.target.value)} className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2">
-              <option value="FALLBACK">FALLBACK na openrouter/free</option>
-              <option value="DEFER">DEFER do resetu 5h okna + notifikace</option>
-            </select>
+            <CustomSelect
+              ariaLabel="Režim při kritickém rozhodnutí"
+              className="mt-1 w-full"
+              value={critMode}
+              onChange={setCritMode}
+              options={[
+                { value: "FALLBACK", label: "FALLBACK na openrouter/free" },
+                { value: "DEFER", label: "DEFER do resetu 5h okna + notifikace" },
+              ]}
+            />
           </label>
           <button type="submit" disabled={busy} className="w-full py-2 rounded-lg bg-sky-500/20 border border-sky-500/40 text-sky-300 font-semibold text-xs">
             Uložit kvóty
           </button>
         </form>
 
-        <div className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+        <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold">Připojit Antigravity (`agy`)</h2>
             {quotasData?.agy_live?.available ? (
@@ -675,7 +686,7 @@ export function SettingsPanel({
       </div>
 
       {/* 5. Prompt Versions */}
-      <section className="bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+      <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
         <h2 className="text-sm font-semibold">Verzování systémových promptů (`prompt_versions`)</h2>
         <div className="flex flex-wrap gap-2 text-xs">
           {promptVersions.map((pv) => (

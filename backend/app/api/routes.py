@@ -18,6 +18,7 @@ from app.auth.oidc import get_current_user
 from app.db.crypto import encrypt_secret_dict
 from app.db.models import (
     AccountMode,
+    AgentRun,
     ArenaSeason,
     EncryptedCredential,
     MarketCache,
@@ -798,6 +799,7 @@ async def get_journal_and_audit(
                 "id": j.id,
                 "entry_type": j.entry_type,
                 "summary": j.summary,
+                "hud_snapshot": j.hud_snapshot,
                 "created_at": j.created_at.isoformat(),
             }
             for j in j_res.scalars().all()
@@ -856,6 +858,11 @@ async def get_evaluations(
                 "prompt_version": th.prompt_version_tag,
                 "confidence": str(th.confidence),
                 "grounding_status": th.grounding_status,
+                "grounding_notes": th.grounding_notes,
+                "bull_case": th.bull_case,
+                "bear_case": th.bear_case,
+                "devil_advocate_verdict": th.devil_advocate_verdict,
+                "invalidation_reason": th.invalidation_reason,
                 "outcome": ev.triple_barrier_outcome if ev else "OPEN",
                 "realized_return_pct": str(ev.realized_return_pct) if ev else None,
                 "alpha_vs_benchmark_pct": str(ev.alpha_vs_benchmark_pct) if ev else None,
@@ -864,6 +871,51 @@ async def get_evaluations(
                 "created_at": th.created_at.isoformat(),
             }
             for th, ev in rows
+        ]
+    }
+
+
+@router.get("/seasons/{season_id}/agent-runs")
+async def get_agent_runs(
+    season_id: str,
+    limit: int = Query(default=50, ge=1, le=200),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Read-only reasoning trace: inputs, prompt, raw attempts, verdict."""
+    season = await _get_user_season(db, user, season_id)
+    res = await db.execute(
+        select(AgentRun)
+        .where(AgentRun.season_id == season.id)
+        .order_by(desc(AgentRun.created_at))
+        .limit(limit)
+    )
+    return {
+        "items": [
+            {
+                "id": r.id,
+                "created_at": r.created_at.isoformat(),
+                "trigger_reason": r.trigger_reason,
+                "dry_run": r.dry_run,
+                "ok": r.ok,
+                "deferred": r.deferred,
+                "status": r.status,
+                "error": r.error,
+                "provider": r.provider,
+                "model_used": r.model_used,
+                "prompt_version": r.prompt_version_tag,
+                "summary": r.summary,
+                "input_snapshot": r.input_snapshot,
+                "system_prompt": r.system_prompt,
+                "prompt_preview": r.prompt_preview,
+                "raw_outputs": r.raw_outputs,
+                "grounding_status": r.grounding_status,
+                "grounding_notes": r.grounding_notes,
+                "decision": r.decision,
+                "devil_advocate": r.devil_advocate,
+                "execution": r.execution,
+            }
+            for r in res.scalars().all()
         ]
     }
 

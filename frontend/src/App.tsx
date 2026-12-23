@@ -1,26 +1,37 @@
 import React, { useEffect, useState } from "react";
 import {
   Activity,
+  AlertTriangle,
   BarChart3,
   Bell,
   BookOpen,
   Bot,
+  Brain,
+  CheckCircle2,
   Download,
+  Info,
   LogOut,
+  Monitor,
+  Moon,
   PauseCircle,
   PlayCircle,
   Radio,
   RefreshCw,
   Settings,
   ShieldAlert,
+  Sun,
   Terminal,
   Trash2,
+  X,
 } from "lucide-react";
 import { apiFetch, confirmAction, SeasonHud } from "./api/client";
+import { AgentThinking } from "./components/AgentThinking";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { CustomSelect } from "./components/ui";
 import { cs } from "./i18n/cs";
 
-type TabKey = "hud" | "monitors" | "journal" | "evaluations" | "settings";
+type TabKey = "hud" | "monitors" | "journal" | "thinking" | "evaluations" | "settings";
+type ThemePref = "system" | "light" | "dark";
 
 export default function App() {
   const [tab, setTab] = useState<TabKey>("hud");
@@ -43,7 +54,81 @@ export default function App() {
   const [filterModel, setFilterModel] = useState("");
   const [filterPrompt, setFilterPrompt] = useState("");
   const [busy, setBusy] = useState(false);
-  const [statusMsg, setStatusMsg] = useState<string>("");
+  const [dryRunAt, setDryRunAt] = useState<string | null>(null);
+  const [toasts, setToasts] = useState<Array<{ id: number; msg: string; error: boolean }>>([]);
+  const [themePref, setThemePref] = useState<ThemePref>(
+    () => (localStorage.getItem("vta-theme") as ThemePref) || "system"
+  );
+
+  // Toasts stay pinned bottom-right (never off-screen) and auto-dismiss.
+  function setStatusMsg(msg: string) {
+    if (!msg) return;
+    const id = Date.now() + Math.random();
+    const error = /chyba|error|failed|http \d|defer|hard_fail/i.test(msg);
+    setToasts((t) => [...t.slice(-3), { id, msg, error }]);
+    window.setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), error ? 10000 : 6000);
+  }
+
+  useEffect(() => {
+    localStorage.setItem("vta-theme", themePref);
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () =>
+      (document.documentElement.dataset.theme =
+        themePref === "system" ? (mq.matches ? "dark" : "light") : themePref);
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [themePref]);
+
+  const themeToggle = (
+    <button
+      onClick={() =>
+        setThemePref((t) => (t === "system" ? "light" : t === "light" ? "dark" : "system"))
+      }
+      className="inline-flex items-center gap-1.5 rounded-full border border-line-strong bg-surface px-3 py-1.5 text-xs font-medium text-ink-2 hover:bg-chip"
+      title="Motiv: systém / světlý / tmavý"
+      aria-label={`Motiv: ${themePref}. Přepnout motiv`}
+    >
+      {themePref === "system" ? (
+        <Monitor className="h-3.5 w-3.5" />
+      ) : themePref === "light" ? (
+        <Sun className="h-3.5 w-3.5" />
+      ) : (
+        <Moon className="h-3.5 w-3.5" />
+      )}
+      {themePref === "system" ? "Systém" : themePref === "light" ? "Světlý" : "Tmavý"}
+    </button>
+  );
+
+  const toastStack = (
+    <div className="pointer-events-none fixed bottom-4 right-4 z-50 flex w-[min(24rem,calc(100vw-2rem))] flex-col gap-2">
+      {toasts.map((t) => (
+        <div
+          key={t.id}
+          role={t.error ? "alert" : "status"}
+          className={`ow-toast pointer-events-auto flex items-start gap-2.5 rounded-xl border bg-surface px-4 py-3 text-xs leading-relaxed text-ink ${
+            t.error ? "border-rose-500/50" : "border-line"
+          }`}
+        >
+          {t.error ? (
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+          ) : /\.\.\.$|…$/.test(t.msg) ? (
+            <Info className="mt-0.5 h-4 w-4 shrink-0 text-accent" />
+          ) : (
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+          )}
+          <span className="min-w-0 flex-1 break-words">{t.msg}</span>
+          <button
+            onClick={() => setToasts((x) => x.filter((y) => y.id !== t.id))}
+            className="shrink-0 rounded-full p-0.5 text-muted hover:text-ink"
+            aria-label="Zavřít oznámení"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
 
   const activeSeason = seasons.find((s) => s.season_id === selectedId) || seasons[0] || null;
 
@@ -171,6 +256,7 @@ export default function App() {
         method: "POST",
       });
       setDryRunResult(res);
+      setDryRunAt(new Date().toISOString());
       setStatusMsg(res.ok ? "Dry-Run dokončen." : `Dry-Run: ${res.error || "DEFER"}`);
     } catch (err: any) {
       setStatusMsg(err.message);
@@ -254,8 +340,8 @@ export default function App() {
 
   if (authError && !user) {
     return (
-      <div className="min-h-screen bg-slate-950 flex items-center justify-center p-6">
-        <div className="max-w-md w-full bg-slate-900 border border-slate-800 rounded-xl p-8 text-center space-y-5">
+      <div className="flex min-h-svh items-center justify-center bg-canvas p-6 text-ink">
+        <div className="ow-card w-full max-w-md space-y-5 border border-line bg-surface p-8 text-center">
           <div className="mx-auto w-12 h-12 rounded-lg bg-emerald-500/15 border border-emerald-500/30 flex items-center justify-center">
             <Bot className="w-6 h-6 text-emerald-400" />
           </div>
@@ -269,7 +355,9 @@ export default function App() {
           >
             {cs.actions.loginAuthentik}
           </a>
+          <div className="flex justify-center">{themeToggle}</div>
         </div>
+        {toastStack}
       </div>
     );
   }
@@ -302,18 +390,19 @@ export default function App() {
 
           <div className="flex flex-wrap items-center gap-2">
             {seasons.length > 0 && (
-              <select
+              <CustomSelect
+                ariaLabel="Vybrat sezónu"
+                className="w-56 max-w-full"
                 value={activeSeason?.season_id || ""}
-                onChange={(e) => setSelectedId(e.target.value)}
-                className="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
-              >
-                {seasons.map((s) => (
-                  <option key={s.season_id} value={s.season_id}>
-                    #{s.season_number} {s.season_name} ({s.duration_days}d)
-                  </option>
-                ))}
-              </select>
+                onChange={setSelectedId}
+                options={seasons.map((s) => ({
+                  value: s.season_id,
+                  label: `#${s.season_number} ${s.season_name} (${s.duration_days}d)`,
+                }))}
+              />
             )}
+
+            {themeToggle}
 
             <button
               onClick={() => setShowNotifs(!showNotifs)}
@@ -410,6 +499,7 @@ export default function App() {
               ["hud", cs.nav.hud, Activity],
               ["monitors", cs.nav.monitors, Radio],
               ["journal", cs.nav.journal, BookOpen],
+              ["thinking", cs.nav.thinking, Brain],
               ["evaluations", cs.nav.evaluations, BarChart3],
               ["settings", cs.nav.settings, Settings],
             ] as const
@@ -432,15 +522,6 @@ export default function App() {
 
       {/* Main Content */}
       <main className="max-w-7xl w-full mx-auto px-4 py-6 flex-1 space-y-6">
-        {statusMsg && (
-          <div className="bg-slate-900 border border-slate-700 rounded-lg px-4 py-2.5 text-xs text-slate-300 flex items-center justify-between">
-            <span>{statusMsg}</span>
-            <button onClick={() => setStatusMsg("")} className="text-slate-500 hover:text-slate-300">
-              ✕
-            </button>
-          </div>
-        )}
-
         {showNotifs && (
           <div className="bg-slate-900 border border-slate-700 rounded-xl p-4 space-y-2">
             <div className="flex justify-between items-center text-xs font-semibold">
@@ -468,13 +549,13 @@ export default function App() {
         {tab === "hud" && (
           <>
             {!activeSeason ? (
-              <div className="bg-slate-900 border border-slate-800 rounded-xl p-8 text-center text-slate-400 text-sm">
+              <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-8 text-center text-slate-400 text-sm">
                 {cs.hud.noSeasons}
               </div>
             ) : (
               <div className="space-y-6">
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                  <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                  <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4">
                     <div className="text-xs text-slate-400">{cs.hud.dayOf}</div>
                     <div className="text-2xl font-bold font-mono-num mt-1">
                       {activeSeason.day_current} / {activeSeason.duration_days}
@@ -484,7 +565,7 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                  <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4">
                     <div className="text-xs text-slate-400">{cs.hud.equity}</div>
                     <div className="text-2xl font-bold font-mono-num mt-1">
                       {activeSeason.equity_czk} Kč
@@ -494,7 +575,7 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                  <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4">
                     <div className="text-xs text-slate-400">{cs.hud.pnl}</div>
                     <div
                       className={`text-2xl font-bold font-mono-num mt-1 ${
@@ -509,7 +590,7 @@ export default function App() {
                     </div>
                   </div>
 
-                  <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                  <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4">
                     <div className="text-xs text-slate-400">Kvóta agy (5h / týden)</div>
                     <div className="text-lg font-bold font-mono-num mt-1">
                       {quotasData?.agy_live?.available
@@ -523,7 +604,7 @@ export default function App() {
                 </div>
 
                 {/* Multi-currency Cash Pockets */}
-                <section className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4">
                   <h2 className="text-sm font-semibold mb-3">{cs.hud.cashPockets}</h2>
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                     {activeSeason.cash_pockets.map((p) => (
@@ -537,7 +618,7 @@ export default function App() {
                 </section>
 
                 {/* Open Positions */}
-                <section className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+                <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4">
                   <h2 className="text-sm font-semibold mb-3">{cs.hud.openPositions}</h2>
                   {activeSeason.positions.length === 0 ? (
                     <p className="text-xs text-slate-400">{cs.hud.noPositions}</p>
@@ -580,12 +661,21 @@ export default function App() {
                   <section className="bg-slate-900 border border-sky-500/30 rounded-xl p-4 space-y-2">
                     <div className="flex items-center justify-between">
                       <h2 className="text-sm font-semibold text-sky-300">Dry-Run Inspektor</h2>
-                      <button
-                        onClick={() => setDryRunResult(null)}
-                        className="text-xs text-slate-400 hover:text-slate-200"
-                      >
-                        Zavřít
-                      </button>
+                      <span className="flex items-center gap-2">
+                        <button
+                          onClick={() => setTab("thinking")}
+                          className="inline-flex items-center gap-1.5 rounded-full bg-accent-soft px-3 py-1.5 text-xs font-medium text-accent"
+                        >
+                          <Brain className="h-3.5 w-3.5" />
+                          Otevřít v Myšlení agenta
+                        </button>
+                        <button
+                          onClick={() => setDryRunResult(null)}
+                          className="text-xs text-slate-400 hover:text-slate-200"
+                        >
+                          Zavřít
+                        </button>
+                      </span>
                     </div>
                     <pre className="text-[11px] bg-slate-950 p-3 rounded-lg overflow-x-auto text-slate-300 max-h-80">
                       {JSON.stringify(dryRunResult, null, 2)}
@@ -600,7 +690,7 @@ export default function App() {
         {/* TAB 2: MONITORS & ADMISSION CONTROLLER */}
         {tab === "monitors" && monitorsData && (
           <div className="space-y-4">
-            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-3 gap-4">
+            <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 grid grid-cols-1 sm:grid-cols-3 gap-4">
               <div>
                 <div className="text-xs text-slate-400">Globální yfinance sloty (80 % strop)</div>
                 <div className="text-xl font-bold font-mono-num">
@@ -624,7 +714,7 @@ export default function App() {
             </div>
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto">
+              <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto">
                 <h2 className="text-sm font-semibold mb-3">Aktivní 0-tokenové hlídače</h2>
                 {(monitorsData.monitors || []).length === 0 ? (
                   <p className="text-xs text-slate-400">Žádné aktivní hlídače.</p>
@@ -664,7 +754,7 @@ export default function App() {
                 )}
               </div>
 
-              <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto">
+              <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto">
                 <h2 className="text-sm font-semibold mb-3">Nadcházející naplánovaná probuzení</h2>
                 {(monitorsData.wakeups || []).length === 0 ? (
                   <p className="text-xs text-slate-400">Žádná naplánovaná probuzení.</p>
@@ -697,8 +787,16 @@ export default function App() {
 
         {/* TAB 3: JOURNAL & AUDIT */}
         {tab === "journal" && journalData && (
+          <div className="space-y-4">
+            <button
+              onClick={() => setTab("thinking")}
+              className="inline-flex items-center gap-1.5 rounded-full bg-accent-soft px-3.5 py-2 text-xs font-medium text-accent"
+            >
+              <Brain className="h-3.5 w-3.5" />
+              Myšlení agenta: vstupy, prompt, raw výstupy a rozhodnutí
+            </button>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+            <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
               <h2 className="text-sm font-semibold">Survival Journal</h2>
               {journalData.journal.length === 0 ? (
                 <p className="text-xs text-slate-400">Zatím žádné záznamy v deníku.</p>
@@ -714,7 +812,7 @@ export default function App() {
               )}
             </div>
 
-            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+            <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
               <h2 className="text-sm font-semibold">Order & Guardrail Audit Log</h2>
               {journalData.audit_log.length === 0 ? (
                 <p className="text-xs text-slate-400">Zatím žádné záznamy v auditu.</p>
@@ -739,6 +837,19 @@ export default function App() {
               )}
             </div>
           </div>
+          </div>
+        )}
+
+        {/* TAB: AGENT THINKING (read-only) */}
+        {tab === "thinking" && (
+          <AgentThinking
+            activeSeason={activeSeason}
+            journalData={journalData}
+            evalData={evalData}
+            monitorsData={monitorsData}
+            dryRunResult={dryRunResult}
+            dryRunAt={dryRunAt}
+          />
         )}
 
         {/* TAB 4: EVALUATIONS & EXPORT */}
@@ -773,7 +884,7 @@ export default function App() {
               </a>
             </div>
 
-            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+            <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
               <h2 className="text-sm font-semibold">Historical Replay / Backtest promptu (0 Kč riziko)</h2>
               <div className="flex flex-wrap items-end gap-3 text-xs">
                 <label className="block">
@@ -829,21 +940,23 @@ export default function App() {
               )}
             </div>
 
-            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto space-y-3">
+            <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-sm font-semibold">
                   Vyhodnocení tezí (Triple Barrier, Brier Score, Alpha, MAE, Grounding)
                 </h2>
                 <div className="flex flex-wrap gap-2 text-xs">
-                  <select
+                  <CustomSelect
+                    ariaLabel="Filtr providera"
+                    className="w-44"
                     value={filterProvider}
-                    onChange={(e) => setFilterProvider(e.target.value)}
-                    className="bg-slate-950 border border-slate-700 rounded px-2 py-1"
-                  >
-                    <option value="">Všichni provideři</option>
-                    <option value="agy">agy</option>
-                    <option value="openrouter">openrouter</option>
-                  </select>
+                    onChange={setFilterProvider}
+                    options={[
+                      { value: "", label: "Všichni provideři" },
+                      { value: "agy", label: "agy" },
+                      { value: "openrouter", label: "openrouter" },
+                    ]}
+                  />
                   <input
                     value={filterModel}
                     onChange={(e) => setFilterModel(e.target.value)}
@@ -905,6 +1018,7 @@ export default function App() {
           />
         )}
       </main>
+      {toastStack}
     </div>
   );
 }

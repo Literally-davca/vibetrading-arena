@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
     AccountMode,
+    AgentRun,
     ArenaSeason,
     MarketCache,
     Monitor,
@@ -425,7 +426,38 @@ async def run_agent_cycle(
         )
         await db.commit()
 
+    # Persist the full reasoning trace (inputs, prompt, raw attempts,
+    # verdict) for the read-only "Myšlení agenta" view — also for dry-runs
+    # and hard-fails, which otherwise left no trace. No secrets/tokens here.
+    agent_run = AgentRun(
+        user_id=season.user_id,
+        season_id=season.id,
+        trigger_reason=trigger_reason,
+        dry_run=dry_run,
+        ok=result.ok,
+        deferred=result.deferred,
+        status=("deferred" if result.deferred else "hard_fail" if result.grounding_status == "hard_fail" else "ok" if result.ok else "error"),
+        error=result.error or "",
+        provider=result.provider,
+        model_used=result.model_used,
+        prompt_version_tag=pv.version_tag,
+        summary=(result.decision.journal_summary if result.decision else "") or result.error or trigger_reason,
+        input_snapshot={"hud": hud, "budgets": budgets, "market_snapshots": snapshots},
+        system_prompt=sys_prompt,
+        prompt_preview=context_prompt,
+        raw_outputs=result.raw_outputs,
+        grounding_status=result.grounding_status,
+        grounding_notes=result.grounding_notes or "",
+        decision=result.decision.model_dump() if result.decision else None,
+        devil_advocate=result.devil_advocate.model_dump() if result.devil_advocate else None,
+        execution=execution_result,
+    )
+    db.add(agent_run)
+    await db.commit()
+    await db.refresh(agent_run)
+
     return {
+        "agent_run_id": agent_run.id,
         "ok": result.ok,
         "dry_run": dry_run,
         "deferred": result.deferred,

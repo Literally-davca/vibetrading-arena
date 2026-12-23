@@ -5,6 +5,7 @@ export const cs = {
     hud: "Arena HUD",
     monitors: "Hlídače & Plánovač",
     journal: "Deník & Audit",
+    thinking: "Myšlení agenta",
     evaluations: "Chybovost & Evaluace",
     settings: "Nastavení & Propojení",
   },

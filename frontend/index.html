@@ -1,11 +1,27 @@
 <!doctype html>
-<html lang="cs" class="dark">
+<html lang="cs">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta
+      name="description"
+      content="VibeTrading Arena — autonomní AI trading terminál s náhledem myšlení agentů."
+    />
+    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f0f4f9" />
+    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#1b1c1e" />
     <title>VibeTrading Arena — Autonomní AI Trading Terminál</title>
+    <script>
+      // Resolve theme before first paint (system default, manual override saved).
+      (function () {
+        var pref = localStorage.getItem("vta-theme") || "system";
+        var dark =
+          pref === "dark" ||
+          (pref === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+      })();
+    </script>
   </head>
-  <body class="bg-slate-950 text-slate-100 antialiased selection:bg-emerald-500/30">
+  <body class="antialiased">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

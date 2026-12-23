@@ -9,7 +9,7 @@ from decimal import Decimal
 from typing import Any, Callable, Awaitable
 
 import httpx
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field, ValidationError, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -43,6 +43,11 @@ def get_season_run_lock(user_id: str, season_id: str) -> asyncio.Lock:
     return _SEASON_RUN_LOCKS[key]
 
 
+DECISION_JSON_CONTRACT = """VÝSTUPNÍ JSON — PŘESNÝ TVAR (žádné další klíče, žádné vnořené decision, žádný markdown):
+{"action":"HOLD","t212_ticker":"","yf_ticker":"","amount_czk":null,"sell_quantity":null,"entry_price":null,"stop_loss":null,"take_profit":null,"horizon_days":7,"confidence":0.5,"bull_case":["..."],"bear_case":["..."],"invalidation_reason":"...","journal_summary":"...","monitors_to_upsert":[],"wakeups_to_schedule":[]}
+action je vždy na nejvyšší úrovni. bull_case a bear_case jsou vždy pole stringů, nikdy jeden string. Buď stručný, ať JSON není useknutý. Když MARKET SNAPSHOTS chybí, vrať action HOLD."""
+
+
 class AgentDecisionSchema(BaseModel):
     action: str = Field(pattern="^(BUY|SELL|HOLD)$")
     t212_ticker: str = ""
@@ -60,6 +65,30 @@ class AgentDecisionSchema(BaseModel):
     journal_summary: str = ""
     monitors_to_upsert: list[dict[str, Any]] = Field(default_factory=list)
     wakeups_to_schedule: list[dict[str, Any]] = Field(default_factory=list)
+
+    @field_validator("action", mode="before")
+    @classmethod
+    def _upper_action(cls, v: Any) -> Any:
+        return v.strip().upper() if isinstance(v, str) else v
+
+    @field_validator("bull_case", "bear_case", mode="before")
+    @classmethod
+    def _coerce_case_list(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return [v] if v.strip() else []
+        return v
+
+    @field_validator("monitors_to_upsert", "wakeups_to_schedule", mode="before")
+    @classmethod
+    def _coerce_dict_list(cls, v: Any) -> Any:
+        return [v] if isinstance(v, dict) else v
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _coerce_confidence(cls, v: Any) -> Any:
+        if isinstance(v, (int, float)) and 1 < v <= 100:
+            return v / 100
+        return v
 
 
 class DevilAdvocateSchema(BaseModel):
@@ -82,6 +111,32 @@ class RouterRunResult:
     error: str = ""
 
 
+def _normalize_decision_payload(parsed: Any) -> Any:
+    """Tolerate shapes free models emit: nested decision, rationale, echoes."""
+    if not isinstance(parsed, dict):
+        return parsed
+    nested = parsed.get("decision")
+    if isinstance(nested, dict):
+        merged = {k: v for k, v in parsed.items() if k != "decision"}
+        # Nested decision wins for its own fields; top-level bull/bear etc.
+        # fill gaps (the shape in David's 2026-12-23 log).
+        merged.update({k: v for k, v in nested.items() if v not in (None, "", [], {})})
+        parsed = merged
+    if not parsed.get("journal_summary") and parsed.get("rationale"):
+        parsed["journal_summary"] = str(parsed["rationale"])
+    return parsed
+
+
+def _extract_json_object(raw: str) -> str:
+    cleaned = raw.strip()
+    if cleaned.startswith("```"):
+        cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0].strip() if "\n" in cleaned else cleaned.strip("`")
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if start > 0 and end > start:
+        return cleaned[start:end + 1]
+    return cleaned
+
+
 def validate_grounding(
     raw_json_str: str,
     snapshots_by_yf: dict[str, dict[str, Any]],
@@ -97,12 +152,12 @@ def validate_grounding(
     hard grounding failure. entry_price must match the snapshot within ±0.5%.
     """
     try:
-        cleaned = raw_json_str.strip()
-        if cleaned.startswith("```"):
-            cleaned = cleaned.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-        parsed = json.loads(cleaned)
-        decision = AgentDecisionSchema.model_validate(parsed)
-    except (json.JSONDecodeError, ValidationError) as exc:
+        parsed = json.loads(_extract_json_object(raw_json_str))
+        decision = AgentDecisionSchema.model_validate(_normalize_decision_payload(parsed))
+    except json.JSONDecodeError as exc:
+        hint = " (useknutý/neúplný JSON — zkrať odpověď)" if "Unterminated string" in str(exc) or "Expecting" in str(exc) else ""
+        return False, None, f"JSON schema validation failed{hint}: {exc}"
+    except ValidationError as exc:
         return False, None, f"JSON schema validation failed: {exc}"
 
     if decision.action in ("BUY", "SELL"):
@@ -259,6 +314,8 @@ class LLMRouter:
                 {"role": "user", "content": user_prompt},
             ],
             "response_format": {"type": "json_object"},
+            "temperature": 0.2,
+            "max_tokens": 2000,
         }
         try:
             async with httpx.AsyncClient(timeout=60.0) as client:
@@ -328,6 +385,26 @@ class LLMRouter:
         openrouter_fn: Callable[[str, str, str], Awaitable[tuple[bool, str, str]]] | None,
         run_kind: str = "live",
     ) -> RouterRunResult:
+        if not snapshots_by_yf:
+            # No authoritative prices -> nothing to ground a trade on. HOLD
+            # deterministically instead of burning provider quota and then
+            # hard-failing on the model's (correct) refusal to invent data.
+            return RouterRunResult(
+                ok=True,
+                provider="none",
+                model_used="no-market-data",
+                decision=AgentDecisionSchema(
+                    action="HOLD",
+                    confidence=0.95,
+                    bull_case=["Hotovost bez pozic nemá drawdown; čekání na data je opce zdarma."],
+                    bear_case=["Bez market snapshotů nelze ocenit žádný ticker ani potvrdit vstupní cenu."],
+                    invalidation_reason="Jakmile dorazí autoritativní MARKET SNAPSHOTS, přehodnotit alokaci.",
+                    journal_summary="Žádná tržní data k dispozici — držím hotovost (HOLD) bez volání modelu.",
+                ),
+                grounding_status=GroundingStatus.PASSED.value,
+                grounding_notes="MARKET SNAPSHOTS prázdné: deterministický HOLD, provider nebyl volán, kvóta se nepálí.",
+                raw_outputs=[],
+            )
         usage_fn = agy_usage_fn or get_agy_usage
         agy_exec = agy_run_fn or run_agy_headless
         or_exec = openrouter_fn or self._call_openrouter_free
@@ -389,7 +466,7 @@ class LLMRouter:
 
         raw_outputs: list[str] = []
         # Attempt 1
-        ok1, out1, model_used = await _invoke(system_prompt, context_prompt, "attempt")
+        ok1, out1, model_used = await _invoke(f"{system_prompt}\n\n{DECISION_JSON_CONTRACT}", context_prompt, "attempt")
         raw_outputs.append(out1)
         if not ok1:
             return RouterRunResult(ok=False, provider=provider, model_used=model_used, error=out1 or model_used, raw_outputs=raw_outputs)
@@ -402,9 +479,10 @@ class LLMRouter:
             retry_prompt = (
                 f"{context_prompt}\n\n[GROUNDING GATE ERROR — OPRAV SVŮJ JSON VÝSTUP]\n"
                 f"Předchozí výstup selhal na validaci: {notes}\n"
-                "Použij přesná čísla z MARKET SNAPSHOTS a vrať validní JSON."
+                "Použij přesná čísla z MARKET SNAPSHOTS a vrať validní JSON. "
+                "Zkrať odpověď, ať není useknutá.\n" + DECISION_JSON_CONTRACT
             )
-            ok2, out2, model_used2 = await _invoke(system_prompt, retry_prompt, "grounding_retry")
+            ok2, out2, model_used2 = await _invoke(f"{system_prompt}\n\n{DECISION_JSON_CONTRACT}", retry_prompt, "grounding_retry")
             raw_outputs.append(out2)
             if model_used2:
                 model_used = model_used2

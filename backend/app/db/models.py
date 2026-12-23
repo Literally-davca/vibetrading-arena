@@ -386,6 +386,40 @@ class SurvivalJournal(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
+class AgentRun(Base):
+    """Read-only record of one agent run: inputs, prompt, raw outputs, verdict.
+
+    Lets the owner see what data the agent reasoned over and how it reasoned,
+    including failed/hard-fail attempts. Never stores credentials or tokens.
+    """
+
+    __tablename__ = "agent_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    season_id: Mapped[str] = mapped_column(ForeignKey("arena_seasons.id", ondelete="CASCADE"), index=True)
+    trigger_reason: Mapped[str] = mapped_column(String(64), default="scheduled")
+    dry_run: Mapped[bool] = mapped_column(Boolean, default=False)
+    ok: Mapped[bool] = mapped_column(Boolean, default=False)
+    deferred: Mapped[bool] = mapped_column(Boolean, default=False)
+    status: Mapped[str] = mapped_column(String(32), default="ok")
+    error: Mapped[str] = mapped_column(Text, default="")
+    provider: Mapped[str] = mapped_column(String(32), default="")
+    model_used: Mapped[str] = mapped_column(String(128), default="")
+    prompt_version_tag: Mapped[str] = mapped_column(String(64), default="v1")
+    summary: Mapped[str] = mapped_column(Text, default="")
+    input_snapshot: Mapped[dict] = mapped_column(JSONVariant, default=dict)
+    system_prompt: Mapped[str] = mapped_column(Text, default="")
+    prompt_preview: Mapped[str] = mapped_column(Text, default="")
+    raw_outputs: Mapped[list] = mapped_column(JSONVariant, default=list)
+    grounding_status: Mapped[str] = mapped_column(String(32), default="")
+    grounding_notes: Mapped[str] = mapped_column(Text, default="")
+    decision: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
+    devil_advocate: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
+    execution: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
 class OrderAuditLog(Base):
     __tablename__ = "order_audit_log"
 

@@ -1,13 +1,261 @@
 @import "tailwindcss";
 
+/*
+ * OpenWorkspace-style design tokens (web-craft: one OKLCH hue for neutrals,
+ * alpha borders, layered dark surfaces, ease-out mini motion only).
+ * Light = OW/Google-Workspace-like white surfaces on a tinted canvas,
+ * dark = layered #131314-style surfaces (never pure black).
+ * Theme is resolved in index.html/App.tsx into <html data-theme="light|dark">;
+ * "system" preference follows prefers-color-scheme.
+ */
 :root {
+  --ow-hue: 255;
+  color-scheme: light;
+
+  --ow-bg: oklch(0.965 0.008 var(--ow-hue));
+  --ow-surface: oklch(0.995 0.002 var(--ow-hue));
+  --ow-inset: oklch(0.972 0.006 var(--ow-hue));
+  --ow-chip: oklch(0.935 0.01 var(--ow-hue));
+  --ow-chip-hover: oklch(0.9 0.012 var(--ow-hue));
+  --ow-border: oklch(0.89 0.008 var(--ow-hue));
+  --ow-border-strong: oklch(0.82 0.01 var(--ow-hue));
+  --ow-text: oklch(0.22 0.012 var(--ow-hue));
+  --ow-text-2: oklch(0.32 0.012 var(--ow-hue));
+  --ow-muted: oklch(0.44 0.012 var(--ow-hue));
+  --ow-faint: oklch(0.55 0.01 var(--ow-hue));
+  --ow-accent: oklch(0.47 0.16 var(--ow-hue));
+  --ow-accent-soft: oklch(0.93 0.035 var(--ow-hue));
+  --ow-on-accent: oklch(0.99 0.002 var(--ow-hue));
+  --ow-positive: oklch(0.46 0.13 155);
+  --ow-positive-strong: oklch(0.42 0.13 155);
+  --ow-danger: oklch(0.5 0.17 25);
+  --ow-warning: oklch(0.48 0.12 75);
+  --ow-info: oklch(0.48 0.13 240);
+  --ow-shadow: 0 1px 2px oklch(0.3 0.03 var(--ow-hue) / 0.08),
+    0 4px 16px oklch(0.3 0.03 var(--ow-hue) / 0.06);
+  --ow-pop-shadow: 0 4px 8px oklch(0.3 0.03 var(--ow-hue) / 0.1),
+    0 12px 32px oklch(0.3 0.03 var(--ow-hue) / 0.14);
+}
+
+:root[data-theme="dark"] {
   color-scheme: dark;
+
+  --ow-bg: oklch(0.155 0.008 var(--ow-hue));
+  --ow-surface: oklch(0.2 0.01 var(--ow-hue));
+  --ow-inset: oklch(0.17 0.008 var(--ow-hue));
+  --ow-chip: oklch(0.25 0.012 var(--ow-hue));
+  --ow-chip-hover: oklch(0.29 0.014 var(--ow-hue));
+  --ow-border: oklch(0.3 0.012 var(--ow-hue));
+  --ow-border-strong: oklch(0.38 0.014 var(--ow-hue));
+  --ow-text: oklch(0.93 0.006 var(--ow-hue));
+  --ow-text-2: oklch(0.84 0.008 var(--ow-hue));
+  --ow-muted: oklch(0.72 0.01 var(--ow-hue));
+  --ow-faint: oklch(0.62 0.01 var(--ow-hue));
+  --ow-accent: oklch(0.8 0.09 var(--ow-hue));
+  --ow-accent-soft: oklch(0.32 0.06 var(--ow-hue));
+  --ow-on-accent: oklch(0.2 0.04 var(--ow-hue));
+  --ow-positive: oklch(0.8 0.13 155);
+  --ow-positive-strong: oklch(0.72 0.14 155);
+  --ow-danger: oklch(0.78 0.13 25);
+  --ow-warning: oklch(0.83 0.11 85);
+  --ow-info: oklch(0.8 0.1 240);
+  --ow-shadow: inset 0 1px 0 oklch(1 0 0 / 0.05),
+    0 1px 2px oklch(0 0 0 / 0.3);
+  --ow-pop-shadow: inset 0 1px 0 oklch(1 0 0 / 0.07),
+    0 12px 32px oklch(0 0 0 / 0.45);
+}
+
+/*
+ * Existing markup uses the slate/emerald/sky/rose/amber Tailwind scales.
+ * Remap those scales onto the OW tokens so every screen flips with the
+ * theme without touching behaviour. New code should prefer the semantic
+ * names below (bg-surface, text-muted, border-line, text-accent, ...).
+ */
+@theme inline {
+  --color-canvas: var(--ow-bg);
+  --color-surface: var(--ow-surface);
+  --color-inset: var(--ow-inset);
+  --color-chip: var(--ow-chip);
+  --color-chip-hover: var(--ow-chip-hover);
+  --color-line: var(--ow-border);
+  --color-line-strong: var(--ow-border-strong);
+  --color-ink: var(--ow-text);
+  --color-ink-2: var(--ow-text-2);
+  --color-muted: var(--ow-muted);
+  --color-faint: var(--ow-faint);
+  --color-accent: var(--ow-accent);
+  --color-accent-soft: var(--ow-accent-soft);
+  --color-on-accent: var(--ow-on-accent);
+  --color-positive: var(--ow-positive);
+  --color-danger: var(--ow-danger);
+  --color-warning: var(--ow-warning);
+  --color-info: var(--ow-info);
+
+  --color-slate-100: var(--ow-text);
+  --color-slate-200: var(--ow-text-2);
+  --color-slate-300: var(--ow-text-2);
+  --color-slate-400: var(--ow-muted);
+  --color-slate-500: var(--ow-faint);
+  --color-slate-600: var(--ow-faint);
+  --color-slate-700: var(--ow-border-strong);
+  --color-slate-800: var(--ow-border);
+  --color-slate-900: var(--ow-surface);
+  --color-slate-950: var(--ow-bg);
+
+  --color-emerald-300: var(--ow-positive);
+  --color-emerald-400: var(--ow-positive);
+  --color-emerald-500: var(--ow-positive-strong);
+  --color-sky-300: var(--ow-info);
+  --color-sky-400: var(--ow-info);
+  --color-sky-500: var(--ow-info);
+  --color-rose-300: var(--ow-danger);
+  --color-rose-400: var(--ow-danger);
+  --color-rose-500: var(--ow-danger);
+  --color-amber-300: var(--ow-warning);
+  --color-amber-400: var(--ow-warning);
+  --color-amber-500: var(--ow-warning);
+}
+
+html {
+  overflow-x: clip;
 }
 
 body {
-  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-family: Roboto, "Google Sans", ui-sans-serif, system-ui, -apple-system,
+    "Segoe UI", sans-serif;
+  background: var(--ow-bg);
+  color: var(--ow-text);
+  min-height: 100svh;
+}
+
+::selection {
+  background: var(--ow-accent-soft);
+  color: var(--ow-text);
 }
 
 .font-mono-num {
   font-variant-numeric: tabular-nums;
+}
+
+code,
+pre {
+  font-variant-numeric: slashed-zero tabular-nums;
+}
+
+/* OW-style clean card: soft alpha border + tinted shadow, concentric radius. */
+.ow-card {
+  box-shadow: var(--ow-shadow);
+  border-radius: 1rem;
+}
+
+.ow-pop {
+  box-shadow: var(--ow-pop-shadow);
+  border-radius: 0.875rem;
+  transform-origin: top center;
+  animation: ow-pop-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes ow-pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+.ow-toast {
+  box-shadow: var(--ow-pop-shadow);
+  animation: ow-toast-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes ow-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.ow-fade-in {
+  animation: ow-fade-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes ow-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Mini motion only: ease-out, no bounce, GPU-friendly properties. */
+button,
+a,
+input,
+select,
+textarea,
+summary {
+  transition:
+    background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+button:not(:disabled):active {
+  transform: scale(0.97);
+}
+
+button {
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+:focus-visible {
+  outline: 2px solid var(--ow-accent);
+  outline-offset: 2px;
+}
+
+input,
+textarea,
+select {
+  color: var(--ow-text);
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--ow-faint);
+}
+
+input[type="checkbox"] {
+  accent-color: var(--ow-accent);
+  width: 1rem;
+  height: 1rem;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+  button:not(:disabled):active {
+    transform: none;
+  }
 }

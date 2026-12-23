@@ -34,14 +34,32 @@ export function confirmAction(message: string): boolean {
 }
 
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
-    credentials: "include",
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
-    ...init,
-  });
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      credentials: "include",
+      headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
+      ...init,
+    });
+  } catch {
+    throw new Error("Server není dostupný (síťová chyba). Zkus to prosím znovu.");
+  }
   if (!res.ok) {
+    // Surface FastAPI's {detail: "..."} readably instead of raw JSON.
     const text = await res.text();
-    throw new Error(`HTTP ${res.status}: ${text}`);
+    let detail = text;
+    try {
+      const parsed = JSON.parse(text);
+      detail =
+        typeof parsed?.detail === "string"
+          ? parsed.detail
+          : parsed?.detail
+            ? JSON.stringify(parsed.detail)
+            : parsed?.message || text;
+    } catch {
+      // plain-text error body, keep as is
+    }
+    throw new Error(detail ? `HTTP ${res.status}: ${detail}` : `HTTP ${res.status}`);
   }
   return res.json() as Promise<T>;
 }

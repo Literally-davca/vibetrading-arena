@@ -101,9 +101,12 @@ def _build_isolated_env(user_home: Path, extra_env: dict[str, str] | None = None
     env["HOME"] = str(user_home)
     env["TZ"] = "UTC"
     # Credentials must live as files inside the isolated per-user HOME
-    # (no OS keyring in the container), and the CLI must never self-update
-    # itself out from under the pinned image.
-    env["GEMINI_FORCE_FILE_STORAGE"] = "true"
+    # (no OS keyring / Secret Service in the container), and the CLI must
+    # never self-update itself out from under the pinned image. The real
+    # switch is AGY_CLI_FORCE_FILE_TOKEN_STORAGE (verified against the
+    # agy 1.6.3 binary); without it `agy login` tries the OS keyring and
+    # cannot persist the token in a headless container.
+    env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] = "1"
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "1"
     if extra_env:
         for key, value in extra_env.items():
@@ -230,11 +233,42 @@ async def run_agy_headless(
     return True, stdout.strip(), "agy-default"
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")
+_LOGIN_SESSION_TTL_SECONDS = 600
+
+
+def _clean_pty_output(raw: str, secret: str | None = None) -> str:
+    """Make raw PTY output safe/readable for the UI and logs.
+
+    Strips ANSI escapes and CRs and redacts the pasted authorization code
+    (the PTY echoes it back). The previous implementation returned
+    ``str(pexpect_exception)`` truncated to 500 chars, which buried the
+    actual agy error (and could echo the code) in a pexpect dump that the
+    frontend did not even render.
+    """
+    text = _ANSI_RE.sub("", raw or "").replace("\r", "")
+    if secret:
+        text = text.replace(secret.strip(), "<code>")
+    lines = [line.rstrip() for line in text.split("\n")]
+    cleaned = "\n".join(line for line in lines if line.strip())
+    return cleaned[-800:]
+
+
 class AgyPtyLoginManager:
-    """Manages interactive `agy login --no-browser` PTY sessions per user for web modal auth."""
+    """Manages interactive `agy login --no-browser` PTY sessions per user for web modal auth.
+
+    The HTTP endpoints always answer 200; success/failure is in the body's
+    ``status`` field. A login counts as connected only when the agy process
+    exits 0 AND `agy login --status` confirms a stored session — matching
+    substrings like "Logged in"/"Success" in PTY output (the old approach)
+    misreports both ways: agy prints e.g. "Logged in as <email>." on success
+    but on failure prints "Error: ..." and exits 1, which pexpect surfaces
+    as an EOF exception, not as matched text.
+    """
 
     def __init__(self) -> None:
-        self._sessions: dict[str, Any] = {}
+        # user_id -> (pexpect child, monotonic start time)
+        self._sessions: dict[str, tuple[Any, float]] = {}
 
     async def start_login(self, user_id: str) -> dict[str, Any]:
         if shutil.which("agy") is None:
@@ -257,57 +291,135 @@ class AgyPtyLoginManager:
 
         import pexpect  # type: ignore
 
-        def _spawn() -> tuple[Any, str]:
+        def _spawn() -> tuple[Any, str, bool]:
             child = pexpect.spawn(
                 "agy",
                 ["login", "--no-browser"],
                 env=env,
                 encoding="utf-8",
                 timeout=20,
+                dimensions=(40, 200),
             )
             output = ""
-            try:
-                child.expect(_URL_RE, timeout=15)
-                output = (child.before or "") + (child.after or "")
-            except Exception:
-                output = child.before or ""
-            return child, output
+            exited = False
+            # Read until the code prompt (URL is printed before it), EOF
+            # (agy died, e.g. keyring/config error) or timeout.
+            for _ in range(4):
+                try:
+                    idx = child.expect(
+                        [r"Paste the authorization code", pexpect.EOF, pexpect.TIMEOUT],
+                        timeout=15,
+                    )
+                except Exception:
+                    exited = True
+                    break
+                output += (child.before or "") + (
+                    child.after if isinstance(child.after, str) else ""
+                )
+                if idx == 0:
+                    break
+                if idx == 1:
+                    exited = True
+                    break
+                if _URL_RE.search(output):
+                    break
+            return child, output, exited
 
-        child, output = await asyncio.to_thread(_spawn)
-        self._sessions[user_id] = child
+        child, output, exited = await asyncio.to_thread(_spawn)
         match = _URL_RE.search(output)
+        if exited or not match:
+            detail = _clean_pty_output(output)
+            try:
+                child.close(force=True)
+            except Exception:
+                pass
+            logger.warning("agy login start failed for user %s: %s", user_id, detail)
+            return {
+                "status": "failed",
+                "oauth_url": None,
+                "message": "agy login se nepodařilo spustit.",
+                "detail": detail,
+            }
+        self._sessions[user_id] = (child, asyncio.get_running_loop().time())
         return {
-            "status": "awaiting_code" if match else "started",
-            "oauth_url": match.group(0) if match else None,
-            "raw_output": output[-500:],
+            "status": "awaiting_code",
+            "oauth_url": match.group(0),
+            "raw_output": _clean_pty_output(output),
         }
 
     async def submit_code(self, user_id: str, code: str) -> dict[str, Any]:
-        child = self._sessions.get(user_id)
-        if child is None:
+        entry = self._sessions.pop(user_id, None)
+        if entry is None:
             return {"status": "error", "message": "Žádná aktivní přihlašovací session pro agy."}
-
-        def _send() -> tuple[bool, str]:
+        child, started_at = entry
+        code = (code or "").strip()
+        if not code:
+            self.close_session(user_id)
             try:
-                child.sendline(code.strip())
-                child.expect([r"Logged in", r"Success", r"EOF"], timeout=25)
-                out = (child.before or "") + (str(child.after) if child.after else "")
-                return True, out
-            except Exception as exc:
-                return False, str(exc)
+                child.close(force=True)
+            except Exception:
+                pass
+            return {"status": "failed", "message": "Prázdný autorizační kód.", "detail": ""}
+        if asyncio.get_running_loop().time() - started_at > _LOGIN_SESSION_TTL_SECONDS:
+            try:
+                child.close(force=True)
+            except Exception:
+                pass
+            return {
+                "status": "failed",
+                "message": "Přihlašovací session vypršela, spusť login znovu.",
+                "detail": "",
+            }
+
+        import pexpect  # type: ignore
+
+        def _send() -> tuple[str, int | None, bool]:
+            """Send the code, read to EOF; return (output, exitstatus, timed_out)."""
+            output = ""
+            timed_out = False
+            try:
+                child.sendline(code)
+                idx = child.expect([pexpect.EOF, pexpect.TIMEOUT], timeout=60)
+                output = child.before or ""
+                timed_out = idx == 1
+            except Exception as exc:  # pexpect EOF/TIMEOUT as exceptions, spawn errors
+                output = (child.before or "") if getattr(child, "before", None) else str(exc)
             finally:
                 try:
                     child.close(force=True)
                 except Exception:
                     pass
+            return output, getattr(child, "exitstatus", None), timed_out
 
-        ok, out = await asyncio.to_thread(_send)
-        self._sessions.pop(user_id, None)
-        return {"status": "connected" if ok else "failed", "detail": out[-500:]}
+        output, exitstatus, timed_out = await asyncio.to_thread(_send)
+        detail = _clean_pty_output(output, secret=code)
+
+        # Definitive check: does agy itself see a stored session now?
+        status_code, _status_out, _status_err = await _run_agy_subprocess(
+            user_id, ["login", "--status"], timeout_seconds=20
+        )
+        if status_code == 0 and (exitstatus == 0 or timed_out):
+            return {"status": "connected", "message": "agy je připojené.", "detail": detail}
+
+        if timed_out:
+            message = "agy login neodpověděl včas (token exchange timeout)."
+        elif exitstatus not in (0, None):
+            message = f"agy login selhal (exit {exitstatus})."
+        else:
+            message = "agy login nedokončil uložení přihlášení."
+        logger.warning(
+            "agy login failed for user %s exit=%s status_check=%s: %s",
+            user_id,
+            exitstatus,
+            status_code,
+            detail,
+        )
+        return {"status": "failed", "message": message, "detail": detail}
 
     def close_session(self, user_id: str) -> None:
-        child = self._sessions.pop(user_id, None)
-        if child is not None:
+        entry = self._sessions.pop(user_id, None)
+        if entry is not None:
+            child = entry[0] if isinstance(entry, tuple) else entry
             try:
                 child.close(force=True)
             except Exception:

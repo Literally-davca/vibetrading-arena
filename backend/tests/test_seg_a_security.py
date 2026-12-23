@@ -80,7 +80,11 @@ def test_agy_env_allowlist_excludes_backend_secrets(monkeypatch, tmp_path):
     assert env["LANG"] == "cs_CZ.UTF-8"
     assert env["LC_TIME"] == "cs_CZ.UTF-8"
     assert env["SSL_CERT_FILE"] == "/etc/ssl/certs/ca-certificates.crt"
-    assert env["GEMINI_FORCE_FILE_STORAGE"] == "true"
+    # Real agy switch (verified in the 1.6.3 binary); the old
+    # GEMINI_FORCE_FILE_STORAGE name does not exist in agy, so login tried
+    # the OS keyring and could not persist the token in the container.
+    assert env["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "1"
+    assert "GEMINI_FORCE_FILE_STORAGE" not in env
     assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "1"
     assert env["VTA_MCP_TOKEN"] == "per-run-token"
     assert env["VTA_MCP_URL"] == "http://127.0.0.1:8000/api/mcp"

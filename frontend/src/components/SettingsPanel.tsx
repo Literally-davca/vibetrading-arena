@@ -619,6 +619,9 @@ export function SettingsPanel({
             <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-2 text-xs">
               <div className="font-mono text-slate-300">Stav: {agyLoginState.status}</div>
               {agyLoginState.message && <div className="text-amber-300">{agyLoginState.message}</div>}
+              {agyLoginState.detail && (
+                <pre className="whitespace-pre-wrap break-words text-slate-400 font-mono">{agyLoginState.detail}</pre>
+              )}
               {agyLoginState.oauth_url && (
                 <a href={agyLoginState.oauth_url} target="_blank" rel="noreferrer" className="block text-emerald-400 underline break-all">
                   {agyLoginState.oauth_url}

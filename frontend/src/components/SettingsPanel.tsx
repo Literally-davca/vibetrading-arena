@@ -45,6 +45,7 @@ export function SettingsPanel({
   const [credStatus, setCredStatus] = useState<Record<string, { configured: boolean; updated_at: string | null }>>({});
   const [credProvider, setCredProvider] = useState("openrouter");
   const [credApiKey, setCredApiKey] = useState("");
+  const [credSecret, setCredSecret] = useState("");
   const [credChatId, setCredChatId] = useState("");
 
   // Quotas form
@@ -194,7 +195,9 @@ export function SettingsPanel({
     setBusy(true);
     try {
       let payload: Record<string, string> = { api_key: credApiKey };
-      if (credProvider === "discord") {
+      if (credProvider === "t212_demo" || credProvider === "t212_live") {
+        payload = { api_key: credApiKey, api_secret: credSecret };
+      } else if (credProvider === "discord") {
         payload = { webhook_url: credApiKey };
       } else if (credProvider === "telegram") {
         payload = { bot_token: credApiKey, chat_id: credChatId };
@@ -204,6 +207,7 @@ export function SettingsPanel({
         body: JSON.stringify({ provider: credProvider, payload }),
       });
       setCredApiKey("");
+      setCredSecret("");
       setCredChatId("");
       await loadSettingsData();
       setStatusMsg(`Šifrovaný klíč pro '${credProvider}' uložen.`);
@@ -379,20 +383,34 @@ export function SettingsPanel({
             </label>
             <label className="block">
               <span className="text-slate-400">
-                {credProvider === "discord"
+                {credProvider === "t212_demo" || credProvider === "t212_live"
+                  ? "API Key ID"
+                  : credProvider === "discord"
                   ? "Webhook URL"
                   : credProvider === "telegram"
                   ? "Bot Token"
                   : "API klíč (uložen zašifrovaně v DB)"}
               </span>
               <input
-                type="password"
+                type={credProvider === "t212_demo" || credProvider === "t212_live" ? "text" : "password"}
                 value={credApiKey}
                 onChange={(e) => setCredApiKey(e.target.value)}
                 className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
                 required
               />
             </label>
+            {(credProvider === "t212_demo" || credProvider === "t212_live") && (
+              <label className="block">
+                <span className="text-slate-400">API Secret Key (HTTP Basic Auth)</span>
+                <input
+                  type="password"
+                  value={credSecret}
+                  onChange={(e) => setCredSecret(e.target.value)}
+                  className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
+                  required
+                />
+              </label>
+            )}
             {credProvider === "telegram" && (
               <label className="block">
                 <span className="text-slate-400">Telegram Chat ID</span>

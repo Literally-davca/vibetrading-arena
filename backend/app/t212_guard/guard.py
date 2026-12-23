@@ -188,7 +188,11 @@ class T212Guard:
         if cred is None:
             raise ValueError(f"Missing encrypted Trading 212 credential for {provider}")
         payload = decrypt_secret_dict(cred.encrypted_payload)
-        return Trading212Client(api_key=payload["api_key"], env=settings.t212_env)
+        return Trading212Client(
+            api_key=payload.get("api_key", ""),
+            api_secret=payload.get("api_secret"),
+            env=settings.t212_env,
+        )
 
     async def compute_total_equity_czk(self, db: AsyncSession, season: ArenaSeason) -> Decimal:
         """Mark-to-market total equity (all currency cash pockets + open positions) in CZK."""

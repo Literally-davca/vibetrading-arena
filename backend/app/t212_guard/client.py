@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import logging
 from decimal import Decimal
 from typing import Any
@@ -28,8 +29,9 @@ class T212ApiError(Exception):
 class Trading212Client:
     """Thin async HTTP client for Trading 212 API (demo or live) tracking x-ratelimit headers."""
 
-    def __init__(self, api_key: str, env: str = "demo"):
-        self.api_key = api_key
+    def __init__(self, api_key: str, env: str = "demo", api_secret: str | None = None):
+        self.api_key = api_key.strip()
+        self.api_secret = api_secret.strip() if api_secret else None
         self.base_url = (
             "https://live.trading212.com/api/v0"
             if env == "live"
@@ -38,7 +40,14 @@ class Trading212Client:
         self.last_ratelimit_headers: dict[str, str] = {}
 
     def _headers(self) -> dict[str, str]:
-        return {"Authorization": self.api_key, "Content-Type": "application/json"}
+        if self.api_secret:
+            raw = f"{self.api_key}:{self.api_secret}".encode("utf-8")
+            auth_header = "Basic " + base64.b64encode(raw).decode("ascii")
+        elif ":" in self.api_key and not self.api_key.lower().startswith("basic "):
+            auth_header = "Basic " + base64.b64encode(self.api_key.encode("utf-8")).decode("ascii")
+        else:
+            auth_header = self.api_key
+        return {"Authorization": auth_header, "Content-Type": "application/json"}
 
     def _capture_ratelimit(self, resp: httpx.Response) -> None:
         self.last_ratelimit_headers = {

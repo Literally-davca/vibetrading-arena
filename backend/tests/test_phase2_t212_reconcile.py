@@ -14,7 +14,16 @@ from app.db.models import (
     WhitelistInstrument,
 )
 from app.t212_guard.catalog import search_t212_catalog, suggest_yfinance_ticker
+from app.t212_guard.client import Trading212Client
 from app.t212_guard.reconciler import check_live_position_discrepancies, reconcile_pending_orders
+
+
+def test_t212_client_basic_auth_id_and_secret():
+    import base64
+
+    client = Trading212Client(api_key="my_key_id", api_secret="my_secret_val", env="demo")
+    expected = "Basic " + base64.b64encode(b"my_key_id:my_secret_val").decode("ascii")
+    assert client._headers()["Authorization"] == expected
 
 
 def test_t212_ticker_auto_mapper():

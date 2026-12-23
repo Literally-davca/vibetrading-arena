@@ -116,6 +116,32 @@ def _normalize_wakeup_request(value: Any) -> Any:
     }
 
 
+def _parse_model_number(value: Any) -> Any:
+    """Parse numbers free models emit as text: "70%", "500 Kč", "200,5",
+    "1 234.56", "14 dní". Unparseable values pass through unchanged so
+    validation still fails loudly instead of inventing a number."""
+    if value is None or isinstance(value, (int, float)):
+        return value
+    if not isinstance(value, str):
+        return value
+    text = value.strip()
+    if not text:
+        return None
+    for suffix in ("%", "Kč", "CZK", "USD", "$", "dní", "dny", "den", "days", "day"):
+        if text.lower().endswith(suffix.lower()):
+            text = text[: -len(suffix)].strip()
+            break
+    text = text.replace("\u00a0", "").replace(" ", "")
+    if "," in text and "." not in text:
+        text = text.replace(",", ".")
+    elif "," in text:
+        text = text.replace(",", "")
+    try:
+        return float(text)
+    except ValueError:
+        return value
+
+
 class AgentDecisionSchema(BaseModel):
     action: str = Field(pattern="^(BUY|SELL|HOLD)$")
     t212_ticker: str = ""
@@ -139,33 +165,89 @@ class AgentDecisionSchema(BaseModel):
     def _upper_action(cls, v: Any) -> Any:
         return v.strip().upper() if isinstance(v, str) else v
 
+    @field_validator("t212_ticker", "yf_ticker", mode="before")
+    @classmethod
+    def _clean_ticker(cls, v: Any) -> Any:
+        # Snapshots/whitelist are keyed by upper-case tickers; a model
+        # answering "amzn" means the same instrument, not a new one.
+        return "" if v is None else str(v).strip().upper()
+
+    @field_validator("invalidation_reason", "journal_summary", mode="before")
+    @classmethod
+    def _clean_text(cls, v: Any) -> Any:
+        return "" if v is None else str(v)
+
+    @field_validator(
+        "amount_czk", "sell_quantity", "entry_price", "stop_loss", "take_profit",
+        mode="before",
+    )
+    @classmethod
+    def _coerce_number(cls, v: Any) -> Any:
+        return _parse_model_number(v)
+
+    @field_validator("horizon_days", mode="before")
+    @classmethod
+    def _coerce_horizon(cls, v: Any) -> Any:
+        parsed = _parse_model_number(v)
+        if parsed is None:
+            return 7
+        if isinstance(parsed, (int, float)):
+            # A planning hint outside 1..90 is clamped, not a reason to
+            # burn a grounding retry and hard-fail the whole run.
+            return max(1, min(90, int(round(parsed))))
+        return parsed
+
     @field_validator("bull_case", "bear_case", mode="before")
     @classmethod
     def _coerce_case_list(cls, v: Any) -> Any:
+        if v is None:
+            return []
         if isinstance(v, str):
             return [v] if v.strip() else []
+        if isinstance(v, list):
+            coerced = []
+            for item in v:
+                if isinstance(item, dict):
+                    text = next(
+                        (str(item[k]) for k in ("point", "text", "argument", "reason", "description")
+                         if item.get(k)),
+                        "",
+                    )
+                    coerced.append(text or json.dumps(item, ensure_ascii=False))
+                elif item is not None:
+                    coerced.append(str(item))
+            return [item for item in coerced if item.strip()]
         return v
 
     @field_validator("monitors_to_upsert", mode="before")
     @classmethod
     def _coerce_dict_list(cls, v: Any) -> Any:
+        if v is None:
+            return []
         return [v] if isinstance(v, dict) else v
 
     @field_validator("wakeups_to_schedule", mode="before")
     @classmethod
     def _coerce_wakeup_list(cls, v: Any) -> Any:
+        if v is None:
+            return []
         if isinstance(v, dict):
             v = [v]
         if isinstance(v, list):
-            return [_normalize_wakeup_request(item) for item in v]
+            return [_normalize_wakeup_request(item) for item in v if item is not None]
         return v
 
     @field_validator("confidence", mode="before")
     @classmethod
     def _coerce_confidence(cls, v: Any) -> Any:
-        if isinstance(v, (int, float)) and 1 < v <= 100:
-            return v / 100
-        return v
+        parsed = _parse_model_number(v)
+        if parsed is None:
+            return 0.5
+        if isinstance(parsed, (int, float)):
+            if parsed > 1:
+                parsed = parsed / 100
+            return max(0.0, min(1.0, float(parsed)))
+        return parsed
 
 
 class DevilAdvocateSchema(BaseModel):

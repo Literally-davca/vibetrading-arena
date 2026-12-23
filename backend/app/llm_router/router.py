@@ -185,9 +185,31 @@ class RouterRunResult:
 
 
 def _normalize_decision_payload(parsed: Any) -> Any:
-    """Tolerate shapes free models emit: nested decision, rationale, echoes."""
+    """Tolerate shapes free models emit: nested decision, rationale, echoes.
+
+    Also unwraps an agy `--output-format json` envelope if one ever
+    reaches the gate (conversation_id/status/response/structured_output/
+    usage): the decision lives in structured_output, or serialized in
+    response. Validating the envelope itself fails with "action: Field
+    required" even though the model answered fine.
+    """
     if not isinstance(parsed, dict):
         return parsed
+    if "conversation_id" in parsed and (
+        "structured_output" in parsed or "response" in parsed or "usage" in parsed
+    ):
+        structured = parsed.get("structured_output")
+        if isinstance(structured, dict) and structured:
+            parsed = structured
+        elif isinstance(parsed.get("response"), dict):
+            parsed = parsed["response"]
+        elif isinstance(parsed.get("response"), str):
+            try:
+                inner = json.loads(_extract_json_object(parsed["response"]))
+            except (json.JSONDecodeError, ValueError):
+                inner = None
+            if isinstance(inner, dict):
+                parsed = inner
     nested = parsed.get("decision")
     if isinstance(nested, dict):
         merged = {k: v for k, v in parsed.items() if k != "decision"}

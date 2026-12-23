@@ -371,6 +371,50 @@ async def get_agy_usage(user_id: str, *, force: bool = False) -> AgyUsageSnapsho
     return snap
 
 
+def unwrap_agy_envelope(stdout: str) -> tuple[bool, str]:
+    """Extract the model payload from `agy --output-format json` stdout.
+
+    agy does NOT print the decision itself; it prints one envelope::
+
+        {"conversation_id": ..., "status": "SUCCESS",
+         "response": "<decision JSON as string>",
+         "structured_output": {<decision object>},   # with --json-schema
+         "usage": {..., "total_tokens": 23085}}
+
+    Returning the envelope verbatim made the Grounding Gate validate the
+    envelope as an AgentDecisionSchema and fail with "action: Field
+    required" on every agy run (David's 2026-12-23 log) — the decision
+    was inside, never looked at. Prefer structured_output, fall back to
+    the response string. Non-envelope stdout passes through unchanged.
+    """
+    text = (stdout or "").strip()
+    try:
+        data = json.loads(text)
+    except (json.JSONDecodeError, ValueError):
+        return True, text
+    if not isinstance(data, dict):
+        return True, text
+    is_envelope = "conversation_id" in data and (
+        "structured_output" in data or "response" in data or "usage" in data
+    )
+    if not is_envelope:
+        return True, text
+    status = str(data.get("status") or "").upper()
+    if status in ("ERROR", "FAILED", "FAILURE") or data.get("error"):
+        return False, str(data.get("error") or f"agy status {status}")
+    structured = data.get("structured_output")
+    if isinstance(structured, dict) and structured:
+        return True, json.dumps(structured, ensure_ascii=False)
+    if isinstance(structured, str) and structured.strip():
+        return True, structured.strip()
+    response = data.get("response")
+    if isinstance(response, str) and response.strip():
+        return True, response.strip()
+    if isinstance(response, dict) and response:
+        return True, json.dumps(response, ensure_ascii=False)
+    return False, "agy envelope had no structured_output/response payload"
+
+
 async def run_agy_headless(
     user_id: str,
     prompt: str,
@@ -397,7 +441,11 @@ async def run_agy_headless(
     )
     if code != 0:
         return False, "", stderr.strip() or f"agy exited with {code}"
-    return True, stdout.strip(), "agy-default"
+    ok, payload = unwrap_agy_envelope(stdout)
+    if not ok:
+        log_event(logger, "AGY_ENVELOPE_ERROR", "error", user_id=user_id, detail=payload)
+        return False, payload, "agy-default"
+    return True, payload, "agy-default"
 
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*\x07")

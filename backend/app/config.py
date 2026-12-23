@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -79,11 +81,18 @@ class Settings(BaseSettings):
                     "FATAL SECURITY ERROR: ENCRYPTION_KEY must be set in production."
                 )
 
+        # Accept either a 64-char hex string (32 bytes) or a 44-char url-safe base64 Fernet key
+        key_str = self.encryption_key.strip()
+        if re.fullmatch(r"[0-9a-fA-F]{64}", key_str):
+            self.encryption_key = base64.urlsafe_b64encode(bytes.fromhex(key_str)).decode("ascii")
+        else:
+            self.encryption_key = key_str
+
         try:
             Fernet(self.encryption_key.encode("ascii"))
         except Exception as exc:
             raise ValueError(
-                "FATAL SECURITY ERROR: ENCRYPTION_KEY is not a valid 32-byte url-safe base64 Fernet key."
+                "FATAL SECURITY ERROR: ENCRYPTION_KEY must be a valid 44-char url-safe base64 Fernet key or 64-char hex key."
             ) from exc
 
         return self

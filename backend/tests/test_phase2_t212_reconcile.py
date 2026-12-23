@@ -48,6 +48,14 @@ async def test_t212_catalog_starter_seed_and_search(db_session):
     assert results[0]["t212_ticker"] == "VWCEd_EQ"
     assert results[0]["suggested_yf_ticker"] == "VWCE.DE"
 
+    # Verify newly expanded built-in tickers (US, EU ETF, UK, CZ)
+    crwd = await search_t212_catalog(db_session, "CRWD")
+    assert any(r["t212_ticker"] == "CRWD_US_EQ" for r in crwd)
+    vuaa = await search_t212_catalog(db_session, "VUAA")
+    assert any(r["t212_ticker"] == "VUAAd_EQ" and r["suggested_yf_ticker"] == "VUAA.DE" for r in vuaa)
+    kb = await search_t212_catalog(db_session, "KOMB")
+    assert any(r["t212_ticker"] == "KB1_EQ" and r["suggested_yf_ticker"] == "KOMB.PR" for r in kb)
+
 
 class _FakeT212Client:
     def __init__(self, order_map: dict[str, dict], positions: list[dict] | None = None):

@@ -83,6 +83,74 @@ STARTER_CATALOG: list[dict[str, str]] = [
     {"t212_ticker": "HSBAl_EQ", "short_name": "HSBA", "name": "HSBC Holdings PLC", "currency": "GBP", "isin": "GB0005405286", "type": "STOCK"},
     {"t212_ticker": "ULVRl_EQ", "short_name": "ULVR", "name": "Unilever PLC", "currency": "GBP", "isin": "GB00B10RZP78", "type": "STOCK"},
     {"t212_ticker": "CEZ1_EQ", "short_name": "CEZ", "name": "CEZ a.s.", "currency": "CZK", "isin": "CZ0005112300", "type": "STOCK"},
+    # --- Additional US Tech, AI, Cloud, Cyber & Semis ---
+    {"t212_ticker": "PANW_US_EQ", "short_name": "PANW", "name": "Palo Alto Networks Inc.", "currency": "USD", "isin": "US6974351057", "type": "STOCK"},
+    {"t212_ticker": "CRWD_US_EQ", "short_name": "CRWD", "name": "CrowdStrike Holdings Inc.", "currency": "USD", "isin": "US22788C1053", "type": "STOCK"},
+    {"t212_ticker": "NOW_US_EQ", "short_name": "NOW", "name": "ServiceNow Inc.", "currency": "USD", "isin": "US81762P1021", "type": "STOCK"},
+    {"t212_ticker": "SNOW_US_EQ", "short_name": "SNOW", "name": "Snowflake Inc.", "currency": "USD", "isin": "US8334451098", "type": "STOCK"},
+    {"t212_ticker": "NET_US_EQ", "short_name": "NET", "name": "Cloudflare Inc.", "currency": "USD", "isin": "US18915M1071", "type": "STOCK"},
+    {"t212_ticker": "DDOG_US_EQ", "short_name": "DDOG", "name": "Datadog Inc.", "currency": "USD", "isin": "US23804L1035", "type": "STOCK"},
+    {"t212_ticker": "INTU_US_EQ", "short_name": "INTU", "name": "Intuit Inc.", "currency": "USD", "isin": "US4612021034", "type": "STOCK"},
+    {"t212_ticker": "IBM_US_EQ", "short_name": "IBM", "name": "International Business Machines Corp.", "currency": "USD", "isin": "US4592001014", "type": "STOCK"},
+    {"t212_ticker": "CSCO_US_EQ", "short_name": "CSCO", "name": "Cisco Systems Inc.", "currency": "USD", "isin": "US17275R1023", "type": "STOCK"},
+    {"t212_ticker": "SPOT_US_EQ", "short_name": "SPOT", "name": "Spotify Technology S.A.", "currency": "USD", "isin": "LU1778762911", "type": "STOCK"},
+    {"t212_ticker": "ARM_US_EQ", "short_name": "ARM", "name": "Arm Holdings plc", "currency": "USD", "isin": "US0420682058", "type": "STOCK"},
+    {"t212_ticker": "SMCI_US_EQ", "short_name": "SMCI", "name": "Super Micro Computer Inc.", "currency": "USD", "isin": "US86800U3023", "type": "STOCK"},
+    {"t212_ticker": "MRVL_US_EQ", "short_name": "MRVL", "name": "Marvell Technology Inc.", "currency": "USD", "isin": "US5738741041", "type": "STOCK"},
+    {"t212_ticker": "KLAC_US_EQ", "short_name": "KLAC", "name": "KLA Corporation", "currency": "USD", "isin": "US4824801009", "type": "STOCK"},
+    {"t212_ticker": "SNPS_US_EQ", "short_name": "SNPS", "name": "Synopsys Inc.", "currency": "USD", "isin": "US8716071076", "type": "STOCK"},
+    {"t212_ticker": "CDNS_US_EQ", "short_name": "CDNS", "name": "Cadence Design Systems Inc.", "currency": "USD", "isin": "US1273871087", "type": "STOCK"},
+    {"t212_ticker": "ANET_US_EQ", "short_name": "ANET", "name": "Arista Networks Inc.", "currency": "USD", "isin": "US0404132054", "type": "STOCK"},
+    {"t212_ticker": "APP_US_EQ", "short_name": "APP", "name": "AppLovin Corporation", "currency": "USD", "isin": "US03831W1080", "type": "STOCK"},
+    # --- Additional US Consumer, Finance, Health, Industrials & Energy ---
+    {"t212_ticker": "DIS_US_EQ", "short_name": "DIS", "name": "The Walt Disney Company", "currency": "USD", "isin": "US2546871060", "type": "STOCK"},
+    {"t212_ticker": "NKE_US_EQ", "short_name": "NKE", "name": "NIKE Inc.", "currency": "USD", "isin": "US6541061031", "type": "STOCK"},
+    {"t212_ticker": "MCD_US_EQ", "short_name": "MCD", "name": "McDonald's Corporation", "currency": "USD", "isin": "US5801351017", "type": "STOCK"},
+    {"t212_ticker": "SBUX_US_EQ", "short_name": "SBUX", "name": "Starbucks Corporation", "currency": "USD", "isin": "US8552441094", "type": "STOCK"},
+    {"t212_ticker": "KO_US_EQ", "short_name": "KO", "name": "The Coca-Cola Company", "currency": "USD", "isin": "US1912161007", "type": "STOCK"},
+    {"t212_ticker": "PEP_US_EQ", "short_name": "PEP", "name": "PepsiCo Inc.", "currency": "USD", "isin": "US7134481081", "type": "STOCK"},
+    {"t212_ticker": "WMT_US_EQ", "short_name": "WMT", "name": "Walmart Inc.", "currency": "USD", "isin": "US9311421039", "type": "STOCK"},
+    {"t212_ticker": "BAC_US_EQ", "short_name": "BAC", "name": "Bank of America Corporation", "currency": "USD", "isin": "US0605051046", "type": "STOCK"},
+    {"t212_ticker": "GS_US_EQ", "short_name": "GS", "name": "The Goldman Sachs Group Inc.", "currency": "USD", "isin": "US38141G1040", "type": "STOCK"},
+    {"t212_ticker": "BLK_US_EQ", "short_name": "BLK", "name": "BlackRock Inc.", "currency": "USD", "isin": "US09290D1019", "type": "STOCK"},
+    {"t212_ticker": "PYPL_US_EQ", "short_name": "PYPL", "name": "PayPal Holdings Inc.", "currency": "USD", "isin": "US70450Y1038", "type": "STOCK"},
+    {"t212_ticker": "SOFI_US_EQ", "short_name": "SOFI", "name": "SoFi Technologies Inc.", "currency": "USD", "isin": "US83406F1021", "type": "STOCK"},
+    {"t212_ticker": "HOOD_US_EQ", "short_name": "HOOD", "name": "Robinhood Markets Inc.", "currency": "USD", "isin": "US7707001027", "type": "STOCK"},
+    {"t212_ticker": "NVO_US_EQ", "short_name": "NVO", "name": "Novo Nordisk A/S (ADR)", "currency": "USD", "isin": "US6701002056", "type": "STOCK"},
+    {"t212_ticker": "JNJ_US_EQ", "short_name": "JNJ", "name": "Johnson & Johnson", "currency": "USD", "isin": "US4781601046", "type": "STOCK"},
+    {"t212_ticker": "ABBV_US_EQ", "short_name": "ABBV", "name": "AbbVie Inc.", "currency": "USD", "isin": "US00287Y1091", "type": "STOCK"},
+    {"t212_ticker": "MRK_US_EQ", "short_name": "MRK", "name": "Merck & Co. Inc.", "currency": "USD", "isin": "US58933Y1055", "type": "STOCK"},
+    {"t212_ticker": "ISRG_US_EQ", "short_name": "ISRG", "name": "Intuitive Surgical Inc.", "currency": "USD", "isin": "US46120E6023", "type": "STOCK"},
+    {"t212_ticker": "CAT_US_EQ", "short_name": "CAT", "name": "Caterpillar Inc.", "currency": "USD", "isin": "US1491231015", "type": "STOCK"},
+    {"t212_ticker": "GE_US_EQ", "short_name": "GE", "name": "GE Aerospace", "currency": "USD", "isin": "US3696043013", "type": "STOCK"},
+    {"t212_ticker": "LMT_US_EQ", "short_name": "LMT", "name": "Lockheed Martin Corporation", "currency": "USD", "isin": "US5398301094", "type": "STOCK"},
+    {"t212_ticker": "RTX_US_EQ", "short_name": "RTX", "name": "RTX Corporation", "currency": "USD", "isin": "US75513E1010", "type": "STOCK"},
+    {"t212_ticker": "CVX_US_EQ", "short_name": "CVX", "name": "Chevron Corporation", "currency": "USD", "isin": "US1667641005", "type": "STOCK"},
+    {"t212_ticker": "NEE_US_EQ", "short_name": "NEE", "name": "NextEra Energy Inc.", "currency": "USD", "isin": "US65339F1012", "type": "STOCK"},
+    # --- Additional US & UCITS ETFs ---
+    {"t212_ticker": "VTI_US_EQ", "short_name": "VTI", "name": "Vanguard Total Stock Market ETF", "currency": "USD", "isin": "US9229087690", "type": "ETF"},
+    {"t212_ticker": "SCHD_US_EQ", "short_name": "SCHD", "name": "Schwab U.S. Dividend Equity ETF", "currency": "USD", "isin": "US8085247976", "type": "ETF"},
+    {"t212_ticker": "IWM_US_EQ", "short_name": "IWM", "name": "iShares Russell 2000 ETF", "currency": "USD", "isin": "US4642876555", "type": "ETF"},
+    {"t212_ticker": "SMH_US_EQ", "short_name": "SMH", "name": "VanEck Semiconductor ETF", "currency": "USD", "isin": "US92189F6761", "type": "ETF"},
+    {"t212_ticker": "TLT_US_EQ", "short_name": "TLT", "name": "iShares 20+ Year Treasury Bond ETF", "currency": "USD", "isin": "US4642874329", "type": "ETF"},
+    {"t212_ticker": "SLV_US_EQ", "short_name": "SLV", "name": "iShares Silver Trust", "currency": "USD", "isin": "US46428Q1094", "type": "ETF"},
+    {"t212_ticker": "VUAAd_EQ", "short_name": "VUAA", "name": "Vanguard S&P 500 UCITS ETF (Acc EUR)", "currency": "EUR", "isin": "IE00BFMXXD54", "type": "ETF"},
+    {"t212_ticker": "EQQQd_EQ", "short_name": "EQQQ", "name": "Invesco EQQQ Nasdaq-100 UCITS ETF", "currency": "EUR", "isin": "IE0032077012", "type": "ETF"},
+    {"t212_ticker": "IUSQd_EQ", "short_name": "IUSQ", "name": "iShares MSCI ACWI UCITS ETF (Acc)", "currency": "EUR", "isin": "IE00B6R52259", "type": "ETF"},
+    {"t212_ticker": "VHYLd_EQ", "short_name": "VHYL", "name": "Vanguard FTSE All-World High Dividend Yield UCITS ETF", "currency": "EUR", "isin": "IE00B8GKDB10", "type": "ETF"},
+    {"t212_ticker": "ZPRVd_EQ", "short_name": "ZPRV", "name": "SPDR MSCI USA Small Cap Value Weighted UCITS ETF", "currency": "EUR", "isin": "IE00BSPLC413", "type": "ETF"},
+    # --- Additional EU, UK & CZ Blue Chips ---
+    {"t212_ticker": "MBGd_EQ", "short_name": "MBG", "name": "Mercedes-Benz Group AG", "currency": "EUR", "isin": "DE0007100000", "type": "STOCK"},
+    {"t212_ticker": "VOW3d_EQ", "short_name": "VOW3", "name": "Volkswagen AG (Pref)", "currency": "EUR", "isin": "DE0007664039", "type": "STOCK"},
+    {"t212_ticker": "MUV2d_EQ", "short_name": "MUV2", "name": "Munich Re (Muenchener Rueck)", "currency": "EUR", "isin": "DE0008430026", "type": "STOCK"},
+    {"t212_ticker": "DBKd_EQ", "short_name": "DBK", "name": "Deutsche Bank AG", "currency": "EUR", "isin": "DE0005140008", "type": "STOCK"},
+    {"t212_ticker": "BASd_EQ", "short_name": "BAS", "name": "BASF SE", "currency": "EUR", "isin": "DE000BASF111", "type": "STOCK"},
+    {"t212_ticker": "BPl_EQ", "short_name": "BP", "name": "BP p.l.c.", "currency": "GBP", "isin": "GB0007980591", "type": "STOCK"},
+    {"t212_ticker": "BARCl_EQ", "short_name": "BARC", "name": "Barclays PLC", "currency": "GBP", "isin": "GB0031348658", "type": "STOCK"},
+    {"t212_ticker": "RRl_EQ", "short_name": "RR", "name": "Rolls-Royce Holdings plc", "currency": "GBP", "isin": "GB00B63H8491", "type": "STOCK"},
+    {"t212_ticker": "GSKl_EQ", "short_name": "GSK", "name": "GSK plc", "currency": "GBP", "isin": "GB00BN7SWP63", "type": "STOCK"},
+    {"t212_ticker": "KB1_EQ", "short_name": "KOMB", "name": "Komercni banka a.s.", "currency": "CZK", "isin": "CZ0008019106", "type": "STOCK"},
+    {"t212_ticker": "MONET1_EQ", "short_name": "MONET", "name": "MONETA Money Bank a.s.", "currency": "CZK", "isin": "CZ0008040318", "type": "STOCK"},
 ]
 
 
@@ -98,8 +166,8 @@ def suggest_yfinance_ticker(t212_ticker: str, short_name: str = "", currency: st
     raw = t212_ticker.strip()
     base = short_name.strip().upper() if short_name else raw.split("_")[0].upper()
 
-    if raw == "CEZ1_EQ":
-        return "CEZ.PR"
+    if raw in ("CEZ1_EQ", "KB1_EQ", "MONET1_EQ") or currency.upper() == "CZK":
+        return f"{base}.PR"
     if raw.endswith("_US_EQ"):
         return base.replace(".", "-")
 

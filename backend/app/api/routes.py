@@ -172,6 +172,21 @@ class _T212CredentialPayload(BaseModel):
         return v or None
 
 
+class _AnthropicPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    api_key: str = Field(min_length=1, max_length=1024)
+    model: str = Field(default="claude-sonnet-4-5", min_length=1, max_length=128)
+
+    @field_validator("api_key", "model")
+    @classmethod
+    def _strip_non_empty(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("value must not be empty")
+        return v
+
+
 class _DiscordPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -216,6 +231,7 @@ class _TelegramPayload(BaseModel):
 CREDENTIAL_PAYLOAD_MODELS: dict[str, type[BaseModel]] = {
     "t212_demo": _T212CredentialPayload,
     "t212_live": _T212CredentialPayload,
+    "anthropic": _AnthropicPayload,
     "openrouter": _ApiKeyPayload,
     "discord": _DiscordPayload,
     "telegram": _TelegramPayload,
@@ -223,7 +239,7 @@ CREDENTIAL_PAYLOAD_MODELS: dict[str, type[BaseModel]] = {
 
 
 class CredentialUpsertRequest(BaseModel):
-    provider: Literal["t212_demo", "t212_live", "openrouter", "discord", "telegram"]
+    provider: Literal["t212_demo", "t212_live", "anthropic", "openrouter", "discord", "telegram"]
     payload: dict[str, Any]
 
     @model_validator(mode="after")
@@ -1106,7 +1122,7 @@ async def get_credentials_status(
         )
     )
     configured = {row[0]: row[1].isoformat() for row in res.all()}
-    providers = ["t212_demo", "t212_live", "openrouter", "discord", "telegram"]
+    providers = ["t212_demo", "t212_live", "anthropic", "openrouter", "discord", "telegram"]
     return {
         p: {"configured": p in configured, "updated_at": configured.get(p)}
         for p in providers

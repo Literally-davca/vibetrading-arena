@@ -349,6 +349,72 @@ class LLMRouter:
 
         return True, "ok"
 
+    async def check_anthropic_allowed(
+        self,
+        db: AsyncSession,
+        user_id: str,
+    ) -> tuple[bool, str, str | None, str]:
+        cred_res = await db.execute(
+            select(EncryptedCredential).where(
+                EncryptedCredential.user_id == user_id,
+                EncryptedCredential.provider == "anthropic",
+            )
+        )
+        cred = cred_res.scalar_one_or_none()
+        if cred is None:
+            return False, "Anthropic API key not configured", None, "claude-sonnet-4-5"
+
+        payload = decrypt_secret_dict(cred.encrypted_payload)
+        api_key = payload.get("api_key")
+        model = str(payload.get("model") or "claude-sonnet-4-5").strip() or "claude-sonnet-4-5"
+        if not api_key:
+            return False, "Empty Anthropic API key", None, model
+
+        return True, "ok", api_key, model
+
+    async def _call_anthropic(
+        self,
+        api_key: str,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> tuple[bool, str, str]:
+        """Call Anthropic Messages API and return (ok, text_content, concrete_model_id)."""
+        headers = {
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "max_tokens": 2048,
+            "system": system_prompt,
+            "messages": [{"role": "user", "content": user_prompt}],
+        }
+        try:
+            async with httpx.AsyncClient(timeout=90.0) as client:
+                resp = await client.post(
+                    "https://api.anthropic.com/v1/messages",
+                    headers=headers,
+                    json=payload,
+                )
+                if resp.status_code >= 400:
+                    return False, "", f"Anthropic HTTP {resp.status_code}: {resp.text[:200]}"
+                data = resp.json()
+                concrete_model = str(data.get("model") or model)
+                blocks = data.get("content") or []
+                text_parts = [
+                    str(b.get("text", ""))
+                    for b in blocks
+                    if isinstance(b, dict) and b.get("type") == "text"
+                ]
+                content = "\n".join(text_parts).strip()
+                if not content:
+                    return False, "", f"Anthropic returned empty content ({concrete_model})"
+                return True, content, concrete_model
+        except Exception as exc:
+            return False, "", f"Anthropic error: {exc}"
+
     async def check_openrouter_allowed(
         self,
         db: AsyncSession,
@@ -509,6 +575,7 @@ class LLMRouter:
         # Optional dependency injection hooks for clean unit testing
         agy_usage_fn: Callable[[str], Awaitable[AgyUsageSnapshot]] | None = None,
         agy_run_fn: Callable[..., Awaitable[tuple[bool, str, str]]] | None = None,
+        anthropic_fn: Callable[[str, str, str, str], Awaitable[tuple[bool, str, str]]] | None = None,
         openrouter_fn: Callable[[str, str, str], Awaitable[tuple[bool, str, str]]] | None = None,
     ) -> RouterRunResult:
         # dry-run/replay still call the real provider, so they are logged and
@@ -522,6 +589,7 @@ class LLMRouter:
                 agy_usage_fn, agy_run_fn, openrouter_fn, effective_run_kind,
                 event_sink=event_sink, run_id=run_id, focus=focus,
                 trigger_reason=trigger_reason, market_data_issue=market_data_issue,
+                anthropic_fn=anthropic_fn,
             )
         async with lock:
             return await self._run_pipeline(
@@ -530,6 +598,7 @@ class LLMRouter:
                 agy_usage_fn, agy_run_fn, openrouter_fn, effective_run_kind,
                 event_sink=event_sink, run_id=run_id, focus=focus,
                 trigger_reason=trigger_reason, market_data_issue=market_data_issue,
+                anthropic_fn=anthropic_fn,
             )
 
     async def _run_pipeline(
@@ -553,6 +622,7 @@ class LLMRouter:
         focus: str = "",
         trigger_reason: str = "",
         market_data_issue: dict[str, Any] | None = None,
+        anthropic_fn: Callable[[str, str, str, str], Awaitable[tuple[bool, str, str]]] | None = None,
     ) -> RouterRunResult:
         events = event_sink if event_sink is not None else []
         pipeline_started = time.monotonic()
@@ -635,6 +705,7 @@ class LLMRouter:
             )
         usage_fn = agy_usage_fn or get_agy_usage
         agy_exec = agy_run_fn or run_agy_headless
+        ant_exec = anthropic_fn or self._call_anthropic
         or_exec = openrouter_fn or self._call_openrouter_free
 
         try:
@@ -665,6 +736,8 @@ class LLMRouter:
         )
 
         provider = ""
+        anthropic_key: str | None = None
+        anthropic_model: str = "claude-sonnet-4-5"
         openrouter_key: str | None = None
 
         if agy_ok:
@@ -683,27 +756,39 @@ class LLMRouter:
                     focus=focus,
                 )
 
-            or_ok, or_reason, openrouter_key = await self.check_openrouter_allowed(db, season.user_id, priority)
+            ant_ok, ant_reason, anthropic_key, anthropic_model = await self.check_anthropic_allowed(db, season.user_id)
             record(
                 "PROVIDER_CHECK",
-                "ok" if or_ok else "warning",
-                provider="openrouter",
-                allowed=or_ok,
-                reason=or_reason,
+                "ok" if ant_ok else "warning",
+                provider="anthropic",
+                allowed=ant_ok,
+                reason=ant_reason,
+                model=anthropic_model if ant_ok else None,
             )
-            if or_ok:
-                provider = "openrouter"
+            if ant_ok:
+                provider = "anthropic"
             else:
-                return await self._defer_run(
-                    db,
-                    season,
-                    f"Both providers exhausted (agy: {agy_reason}; openrouter: {or_reason})",
-                    usage_before.window_5h_reset_at,
-                    dry_run,
-                    events=events,
-                    base_fields=base_fields,
-                    focus=focus,
+                or_ok, or_reason, openrouter_key = await self.check_openrouter_allowed(db, season.user_id, priority)
+                record(
+                    "PROVIDER_CHECK",
+                    "ok" if or_ok else "warning",
+                    provider="openrouter",
+                    allowed=or_ok,
+                    reason=or_reason,
                 )
+                if or_ok:
+                    provider = "openrouter"
+                else:
+                    return await self._defer_run(
+                        db,
+                        season,
+                        f"All providers exhausted (agy: {agy_reason}; anthropic: {ant_reason}; openrouter: {or_reason})",
+                        usage_before.window_5h_reset_at,
+                        dry_run,
+                        events=events,
+                        base_fields=base_fields,
+                        focus=focus,
+                    )
         record("PROVIDER_SELECTED", provider=provider)
 
         # Authoritative yf -> t212 mapping for the Grounding Gate
@@ -753,6 +838,9 @@ class LLMRouter:
                         mcp_token=mcp_token,
                         json_schema=AgentDecisionSchema.model_json_schema(),
                     )
+                elif provider == "anthropic":
+                    assert anthropic_key is not None
+                    ok, out, model = await ant_exec(anthropic_key, anthropic_model, sys_p, usr_p)
                 else:
                     assert openrouter_key is not None
                     if openrouter_fn is None:
@@ -1044,7 +1132,7 @@ class LLMRouter:
             db.add(
                 QuotaUsageLog(
                     user_id=user_id,
-                    provider="openrouter",
+                    provider=provider,
                     model_used=logged_model[:128],
                     priority=priority,
                 )

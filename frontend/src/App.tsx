@@ -964,6 +964,7 @@ export default function App() {
                     options={[
                       { value: "", label: "Všichni provideři" },
                       { value: "agy", label: "agy" },
+                      { value: "anthropic", label: "anthropic" },
                       { value: "openrouter", label: "openrouter" },
                     ]}
                   />

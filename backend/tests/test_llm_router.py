@@ -171,3 +171,55 @@ async def test_router_window_reset_at_bot_cap_and_defer(db_session, seeded_seaso
     )
     assert res.ok is False
     assert res.deferred is True
+
+
+@pytest.mark.asyncio
+async def test_router_anthropic_provider_fallback_and_credential_schema(db_session, seeded_season):
+    from app.api.routes import CredentialUpsertRequest
+
+    user, season = seeded_season
+    req = CredentialUpsertRequest(
+        provider="anthropic",
+        payload={"api_key": "sk-ant-test-key", "model": "claude-sonnet-4-5"},
+    )
+    assert req.payload == {"api_key": "sk-ant-test-key", "model": "claude-sonnet-4-5"}
+
+    db_session.add(
+        EncryptedCredential(
+            user_id=user.id,
+            provider="anthropic",
+            encrypted_payload=encrypt_secret_dict(req.payload),
+        )
+    )
+    await db_session.commit()
+
+    async def mock_agy_unavailable(_uid: str) -> AgyUsageSnapshot:
+        return AgyUsageSnapshot(available=False, reason="not connected")
+
+    async def mock_anthropic(api_key: str, model: str, sys_p: str, usr_p: str) -> tuple[bool, str, str]:
+        assert api_key == "sk-ant-test-key"
+        assert model == "claude-sonnet-4-5"
+        return True, json.dumps({
+            "action": "HOLD",
+            "confidence": 0.75,
+            "bull_case": ["Trend intact"],
+            "bear_case": ["Waiting for pullback"],
+            "invalidation_reason": "Break below SMA20",
+            "journal_summary": "Claude HOLD decision",
+        }), "claude-sonnet-4-5-20250929"
+
+    router = LLMRouter()
+    res = await router.execute_agent_decision(
+        db=db_session,
+        season=season,
+        system_prompt="SYS",
+        context_prompt="CTX",
+        snapshots_by_yf={"AAPL": {"yf_ticker": "AAPL", "price": "200.00"}},
+        mcp_token="tok",
+        agy_usage_fn=mock_agy_unavailable,
+        anthropic_fn=mock_anthropic,
+    )
+    assert res.ok is True
+    assert res.provider == "anthropic"
+    assert res.model_used == "claude-sonnet-4-5-20250929"
+    assert res.decision is not None and res.decision.action == "HOLD"

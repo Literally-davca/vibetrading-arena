@@ -47,6 +47,7 @@ export function SettingsPanel({
   const [credProvider, setCredProvider] = useState("openrouter");
   const [credApiKey, setCredApiKey] = useState("");
   const [credSecret, setCredSecret] = useState("");
+  const [credAnthropicModel, setCredAnthropicModel] = useState("claude-sonnet-4-5");
   const [credChatId, setCredChatId] = useState("");
 
   // Quotas form
@@ -198,6 +199,8 @@ export function SettingsPanel({
       let payload: Record<string, string> = { api_key: credApiKey };
       if (credProvider === "t212_demo" || credProvider === "t212_live") {
         payload = { api_key: credApiKey, api_secret: credSecret };
+      } else if (credProvider === "anthropic") {
+        payload = { api_key: credApiKey, model: credAnthropicModel };
       } else if (credProvider === "discord") {
         payload = { webhook_url: credApiKey };
       } else if (credProvider === "telegram") {
@@ -378,6 +381,7 @@ export function SettingsPanel({
                 value={credProvider}
                 onChange={setCredProvider}
                 options={[
+                  { value: "anthropic", label: "Anthropic (Claude API klíč)" },
                   { value: "openrouter", label: "OpenRouter Free API klíč" },
                   { value: "t212_demo", label: "Trading 212 Demo API klíč" },
                   { value: "t212_live", label: "Trading 212 Live API klíč" },
@@ -413,6 +417,22 @@ export function SettingsPanel({
                   onChange={(e) => setCredSecret(e.target.value)}
                   className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
                   required
+                />
+              </label>
+            )}
+            {credProvider === "anthropic" && (
+              <label className="block">
+                <span className="text-slate-400">Claude model</span>
+                <CustomSelect
+                  ariaLabel="Claude model"
+                  className="mt-1 w-full"
+                  value={credAnthropicModel}
+                  onChange={setCredAnthropicModel}
+                  options={[
+                    { value: "claude-sonnet-4-5", label: "claude-sonnet-4-5 (doporučený)" },
+                    { value: "claude-haiku-4-5", label: "claude-haiku-4-5 (rychlý / levný)" },
+                    { value: "claude-opus-4-5", label: "claude-opus-4-5 (nejvyšší kvalita)" },
+                  ]}
                 />
               </label>
             )}

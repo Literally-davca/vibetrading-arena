@@ -60,6 +60,30 @@ def suggest_yfinance_ticker(t212_ticker: str, short_name: str = "", currency: st
     return base
 
 
+def starter_whitelist_entries() -> list[dict[str, str]]:
+    """Default trading universe for a new season.
+
+    A season created with an empty whitelist can never trade: market
+    snapshots are built only from whitelist tickers, so every agent cycle
+    deterministically HOLDs with ``empty_market_snapshots``. Seeding the
+    starter set makes a new season work out of the box; the user can
+    remove/replace entries in Settings.
+    """
+    entries = []
+    for item in STARTER_CATALOG:
+        cur = "GBP" if item["currency"] in ("GBX", "GBP") else item["currency"]
+        entries.append(
+            {
+                "t212_ticker": item["t212_ticker"],
+                "yf_ticker": suggest_yfinance_ticker(item["t212_ticker"], item["short_name"], cur),
+                "display_name": item["name"],
+                "currency": cur,
+                "sector": item["type"],
+            }
+        )
+    return entries
+
+
 async def sync_t212_catalog(db: AsyncSession, client: Trading212Client | None = None, force: bool = False) -> int:
     """Sync T212 /equity/metadata/instruments into DB cache (max 1x per 24h unless forced)."""
     now = utcnow()

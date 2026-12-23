@@ -468,6 +468,7 @@ class LLMRouter:
         run_id: str = "",
         focus: str = "",
         trigger_reason: str = "",
+        market_data_issue: dict[str, Any] | None = None,
         # Optional dependency injection hooks for clean unit testing
         agy_usage_fn: Callable[[str], Awaitable[AgyUsageSnapshot]] | None = None,
         agy_run_fn: Callable[..., Awaitable[tuple[bool, str, str]]] | None = None,
@@ -483,7 +484,7 @@ class LLMRouter:
                 priority, prompt_version_tag, dry_run, devil_advocate_prompt,
                 agy_usage_fn, agy_run_fn, openrouter_fn, effective_run_kind,
                 event_sink=event_sink, run_id=run_id, focus=focus,
-                trigger_reason=trigger_reason,
+                trigger_reason=trigger_reason, market_data_issue=market_data_issue,
             )
         async with lock:
             return await self._run_pipeline(
@@ -491,7 +492,7 @@ class LLMRouter:
                 priority, prompt_version_tag, dry_run, devil_advocate_prompt,
                 agy_usage_fn, agy_run_fn, openrouter_fn, effective_run_kind,
                 event_sink=event_sink, run_id=run_id, focus=focus,
-                trigger_reason=trigger_reason,
+                trigger_reason=trigger_reason, market_data_issue=market_data_issue,
             )
 
     async def _run_pipeline(
@@ -514,6 +515,7 @@ class LLMRouter:
         run_id: str = "",
         focus: str = "",
         trigger_reason: str = "",
+        market_data_issue: dict[str, Any] | None = None,
     ) -> RouterRunResult:
         events = event_sink if event_sink is not None else []
         pipeline_started = time.monotonic()
@@ -544,10 +546,34 @@ class LLMRouter:
             # No authoritative prices -> nothing to ground a trade on. HOLD
             # deterministically instead of burning provider quota and then
             # hard-failing on the model's (correct) refusal to invent data.
+            # Name the actual cause: an empty whitelist and a failed price
+            # fetch need different fixes, and "no-market-data" alone sent
+            # the user hunting through logs.
+            issue = market_data_issue or {}
+            issue_reason = str(issue.get("reason") or "empty_market_snapshots")
+            issue_tickers = [str(t) for t in (issue.get("tickers") or [])]
+            if issue_reason == "empty_whitelist":
+                summary = (
+                    "Whitelist sezóny je prázdný, takže nejsou žádné tickery, pro které "
+                    "by šlo stáhnout ceny — držím hotovost (HOLD) bez volání modelu. "
+                    "Přidej instrumenty v Nastavení → Hard Whitelist (nebo startovní sadu)."
+                )
+                bear = "Bez whitelistu agent nemá povolený žádný instrument k obchodování."
+            elif issue_reason == "fetch_failed":
+                summary = (
+                    f"yfinance nevrátil cenu pro {', '.join(issue_tickers) or 'whitelist tickery'} "
+                    "— držím hotovost (HOLD) bez volání modelu. Zkontroluj yf tickery "
+                    "v Nastavení (Test ceny) a logy backendu."
+                )
+                bear = "Bez autoritativní ceny nelze ocenit ticker ani potvrdit vstupní cenu."
+            else:
+                summary = "Žádná tržní data k dispozici — držím hotovost (HOLD) bez volání modelu."
+                bear = "Bez market snapshotů nelze ocenit žádný ticker ani potvrdit vstupní cenu."
             record(
                 "MODEL_CALL_SKIPPED",
                 "warning",
-                reason="empty_market_snapshots",
+                reason=issue_reason,
+                tickers=issue_tickers,
                 action="HOLD",
                 provider="none",
                 model="no-market-data",
@@ -561,12 +587,12 @@ class LLMRouter:
                     action="HOLD",
                     confidence=0.95,
                     bull_case=["Hotovost bez pozic nemá drawdown; čekání na data je opce zdarma."],
-                    bear_case=["Bez market snapshotů nelze ocenit žádný ticker ani potvrdit vstupní cenu."],
+                    bear_case=[bear],
                     invalidation_reason="Jakmile dorazí autoritativní MARKET SNAPSHOTS, přehodnotit alokaci.",
-                    journal_summary="Žádná tržní data k dispozici — držím hotovost (HOLD) bez volání modelu.",
+                    journal_summary=summary,
                 ),
                 grounding_status=GroundingStatus.PASSED.value,
-                grounding_notes="MARKET SNAPSHOTS prázdné: deterministický HOLD, provider nebyl volán, kvóta se nepálí.",
+                grounding_notes=f"MARKET SNAPSHOTS prázdné ({issue_reason}): deterministický HOLD, provider nebyl volán, kvóta se nepálí.",
                 raw_outputs=[],
                 events=events,
             )

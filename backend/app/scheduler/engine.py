@@ -408,7 +408,48 @@ async def run_agent_cycle(
     wl_t212_by_yf = {w.yf_ticker: w.t212_ticker for w in wl_items}
     snapshots: list[dict[str, Any]] = []
     snapshots_by_yf: dict[str, dict[str, Any]] = {}
-    if yf_tickers:
+    market_data_issue: dict[str, Any] | None = None
+    if not yf_tickers:
+        # The usual cause of empty_market_snapshots: the season has no
+        # whitelist, so there is nothing to fetch prices for. Say so
+        # explicitly instead of a generic "no market data".
+        market_data_issue = {"reason": "empty_whitelist", "tickers": []}
+        record(
+            "MARKET_DATA_UNAVAILABLE",
+            "warning",
+            reason="empty_whitelist",
+            detail="Season whitelist is empty; add instruments in Settings (or the starter set).",
+        )
+    else:
+        cached = {
+            mc.yf_ticker
+            for mc in (
+                await db.execute(select(MarketCache).where(MarketCache.yf_ticker.in_(yf_tickers)))
+            ).scalars().all()
+        }
+        missing = [t for t in yf_tickers if t not in cached]
+        if missing:
+            # Don't depend on the scheduler's minute tick having run (fresh
+            # season, just-added instrument, restart): fetch on demand so
+            # this cycle can actually reason over prices.
+            record(
+                "MARKET_DATA_REFRESH",
+                "warning",
+                reason="cache_miss",
+                tickers=missing,
+                detail="Whitelist tickers missing from market cache; fetching now.",
+            )
+            try:
+                await fetch_and_cache_batch(db, missing, refresh_daily=True)
+            except Exception as exc:  # fetch_and_cache_batch normally swallows
+                record(
+                    "MARKET_DATA_REFRESH",
+                    "error",
+                    reason="fetch_failed",
+                    tickers=missing,
+                    error_type=type(exc).__name__,
+                    detail=str(exc),
+                )
         mc_res = await db.execute(select(MarketCache).where(MarketCache.yf_ticker.in_(yf_tickers)))
         for mc in mc_res.scalars().all():
             snap = {
@@ -425,6 +466,16 @@ async def run_agent_cycle(
             }
             snapshots.append(snap)
             snapshots_by_yf[mc.yf_ticker] = snap
+        still_missing = [t for t in yf_tickers if t not in snapshots_by_yf]
+        if still_missing:
+            market_data_issue = {"reason": "fetch_failed", "tickers": still_missing}
+            record(
+                "MARKET_DATA_UNAVAILABLE",
+                "warning" if snapshots_by_yf else "error",
+                reason="fetch_failed",
+                tickers=still_missing,
+                detail="yfinance returned no price for these whitelist tickers.",
+            )
 
     if season.rss_feeds:
         rss_items = await fetch_rss_headlines(season.rss_feeds)
@@ -471,6 +522,7 @@ async def run_agent_cycle(
         run_id=run_id,
         focus=focus,
         trigger_reason=trigger_reason,
+        market_data_issue=market_data_issue,
     )
 
     execution_result: dict[str, Any] | None = None

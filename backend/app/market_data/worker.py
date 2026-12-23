@@ -163,21 +163,48 @@ def _fetch_batch_sync(tickers: list[str], refresh_daily: bool = False) -> dict[s
         try:
             tk = yf_objs.tickers.get(sym)
             if tk is None:
+                logger.warning("yfinance returned no ticker object for %s", sym)
                 continue
-            info = getattr(tk, "info", {}) or {}
-            fast = getattr(tk, "fast_info", None)
+            # fast_info first: tk.info hits Yahoo's quoteSummary endpoint,
+            # which is crumb-gated and frequently 401/429s from server IPs.
+            # The old order (info first, one big try) meant an info failure
+            # discarded the ticker entirely even though fast_info/history
+            # would have yielded a price — the cache then held only FX
+            # pairs and every agent cycle saw empty MARKET SNAPSHOTS.
+            fast = None
+            try:
+                fast = getattr(tk, "fast_info", None)
+            except Exception as exc:
+                logger.warning("yfinance fast_info failed for %s: %s", sym, exc)
+            info: dict[str, Any] = {}
+            try:
+                info = getattr(tk, "info", {}) or {}
+            except Exception as exc:
+                logger.warning("yfinance info failed for %s (continuing): %s", sym, exc)
 
-            raw_price = info.get("regularMarketPrice")
-            if raw_price is None and fast is not None:
-                raw_price = getattr(fast, "last_price", None)
+            raw_price = getattr(fast, "last_price", None) if fast is not None else None
             if raw_price is None:
+                raw_price = info.get("regularMarketPrice") or info.get("currentPrice")
+            raw_prev = getattr(fast, "previous_close", None) if fast is not None else None
+            if raw_prev is None:
+                raw_prev = info.get("regularMarketPreviousClose") or info.get("previousClose")
+            if raw_price is None:
+                # Last resort: recent daily bars (also the source of the
+                # indicators below, so this endpoint is known-good).
+                try:
+                    hist = tk.history(period="5d", interval="1d", auto_adjust=False)
+                    closes = hist["Close"].dropna() if hist is not None and not hist.empty else None
+                    if closes is not None and len(closes) > 0:
+                        raw_price = float(closes.iloc[-1])
+                        if raw_prev is None and len(closes) > 1:
+                            raw_prev = float(closes.iloc[-2])
+                except Exception as exc:
+                    logger.warning("yfinance history fallback failed for %s: %s", sym, exc)
+            if raw_price is None:
+                logger.warning("yfinance returned no price for %s", sym)
                 continue
 
-            raw_prev = info.get("regularMarketPreviousClose") or info.get("previousClose")
-            if raw_prev is None and fast is not None:
-                raw_prev = getattr(fast, "previous_close", None)
-
-            raw_currency = info.get("currency") or (getattr(fast, "currency", None) if fast else None) or "USD"
+            raw_currency = (getattr(fast, "currency", None) if fast else None) or info.get("currency") or "USD"
             market_state = str(info.get("marketState") or "").upper()
             is_regular = market_state == "REGULAR"
 
@@ -270,6 +297,19 @@ async def fetch_and_cache_batch(
     all_symbols = sorted(set(tickers) | set(FX_PAIRS))
     try:
         data = await asyncio.to_thread(_fetch_batch_sync, all_symbols, refresh_daily)
+        # FX pairs alone do not count as success: they always resolve, so
+        # the old `if not data` check masked a batch where every real
+        # ticker failed and the agent kept seeing empty snapshots.
+        missing = [t for t in sorted(set(tickers)) if t not in data]
+        if missing:
+            logger.warning(
+                "yfinance batch missing %d/%d requested tickers: %s",
+                len(missing),
+                len(set(tickers)),
+                ",".join(missing),
+            )
+        if tickers and len(missing) == len(set(tickers)):
+            raise RuntimeError(f"yfinance returned no prices for requested tickers: {','.join(missing)}")
         if not data and all_symbols:
             raise RuntimeError("Empty response from yfinance batch")
         _market_worker_state["last_successful_batch_at"] = now

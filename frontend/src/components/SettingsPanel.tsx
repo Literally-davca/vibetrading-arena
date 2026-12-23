@@ -475,7 +475,37 @@ export function SettingsPanel({
           <div className="space-y-2">
             <div className="text-xs text-slate-400">Povolené tickery v této sezóně:</div>
             {whitelist.length === 0 ? (
-              <div className="text-xs text-slate-500">Whitelist je prázdný — vyber akcie z katalogu níže.</div>
+              <div className="space-y-2">
+                <div className="text-xs text-amber-300">
+                  Whitelist je prázdný — agent nemá žádné tickery, pro které by stáhl ceny,
+                  takže každá kontrola skončí HOLD (no-market-data). Vyber akcie z katalogu
+                  níže, nebo přidej startovní sadu.
+                </div>
+                <button
+                  disabled={busy}
+                  onClick={async () => {
+                    setBusy(true);
+                    try {
+                      const res = await apiFetch<any>(
+                        `/api/seasons/${activeSeason.season_id}/whitelist/starter`,
+                        { method: "POST" }
+                      );
+                      await loadSettingsData();
+                      setStatusMsg(
+                        `Startovní whitelist přidán (${res.added.length} instrumentů, ceny pro ${res.priced.length}).`
+                      );
+                    } catch (err: any) {
+                      setStatusMsg(err.message);
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25 text-xs"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  Přidat startovní whitelist (9 instrumentů)
+                </button>
+              </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                 {whitelist.map((w) => (

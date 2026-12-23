@@ -51,7 +51,12 @@ from app.market_data.worker import fetch_and_cache_batch
 from app.prompts.builder import ensure_default_prompt_version
 from app.rate_limiter.admission import AdmissionController
 from app.scheduler.engine import build_season_hud, run_agent_cycle
-from app.t212_guard.catalog import search_t212_catalog, sync_t212_catalog, sync_t212_exchanges
+from app.t212_guard.catalog import (
+    search_t212_catalog,
+    starter_whitelist_entries,
+    sync_t212_catalog,
+    sync_t212_exchanges,
+)
 from app.t212_guard.guard import T212Guard
 from app.t212_guard.reconciler import check_live_position_discrepancies, reconcile_pending_orders
 
@@ -354,6 +359,11 @@ async def create_season(
             reserved_amount=Decimal("0"),
         )
     )
+    # Seed a starter whitelist: snapshots (and therefore any trade) are
+    # built only from whitelist tickers, so an empty whitelist means the
+    # agent HOLDs forever with empty_market_snapshots. Editable in Settings.
+    for entry in starter_whitelist_entries():
+        db.add(WhitelistInstrument(season_id=season.id, **entry))
     await db.commit()
     await db.refresh(season)
     return await build_season_hud(db, season)
@@ -601,6 +611,39 @@ async def add_whitelist_instrument(
     db.add(inst)
     await db.commit()
     return {"id": inst.id, "t212_ticker": inst.t212_ticker, "yf_ticker": inst.yf_ticker}
+
+
+@router.post("/seasons/{season_id}/whitelist/starter")
+async def add_starter_whitelist(
+    season_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Add the starter instrument set (for seasons created before seeding).
+
+    Idempotent: instruments already on the whitelist are skipped.
+    """
+    season = await _get_user_season(db, user, season_id)
+    existing = {
+        w.t212_ticker
+        for w in (
+            await db.execute(
+                select(WhitelistInstrument).where(WhitelistInstrument.season_id == season.id)
+            )
+        ).scalars().all()
+    }
+    added = []
+    for entry in starter_whitelist_entries():
+        if entry["t212_ticker"] in existing:
+            continue
+        db.add(WhitelistInstrument(season_id=season.id, **entry))
+        added.append(entry["t212_ticker"])
+    await db.commit()
+    # Warm the cache now so the next agent cycle has snapshots immediately
+    # instead of waiting for the scheduler's minute tick.
+    tickers = [e["yf_ticker"] for e in starter_whitelist_entries()]
+    updated = await fetch_and_cache_batch(db, tickers, refresh_daily=True)
+    return {"added": added, "priced": sorted(updated)}
 
 
 @router.delete("/seasons/{season_id}/whitelist/{instrument_id}")

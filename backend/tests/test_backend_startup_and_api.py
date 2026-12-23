@@ -63,7 +63,12 @@ async def test_full_fastapi_endpoints_and_mcp_and_auth():
             assert season["duration_days"] == 21
             assert season["autopilot_enabled"] is True
 
-            # 4. Whitelist add + duplicate 409 check
+            # 4. New season is seeded with a starter whitelist (an empty one
+            # would leave every agent cycle with empty market snapshots);
+            # adding a duplicate is a 409, a new instrument succeeds.
+            r_wl = await client.get(f"/api/seasons/{sid}/whitelist")
+            assert r_wl.status_code == 200
+            assert any(w["t212_ticker"] == "AAPL_US_EQ" for w in r_wl.json())
             wl_payload = {
                 "t212_ticker": "AAPL_US_EQ",
                 "yf_ticker": "AAPL",
@@ -71,10 +76,13 @@ async def test_full_fastapi_endpoints_and_mcp_and_auth():
                 "currency": "USD",
                 "sector": "Technology",
             }
+            r_wl_dup = await client.post(f"/api/seasons/{sid}/whitelist", json=wl_payload)
+            assert r_wl_dup.status_code == 409
+            wl_payload["t212_ticker"] = "TSLA_US_EQ"
+            wl_payload["yf_ticker"] = "TSLA"
+            wl_payload["display_name"] = "Tesla Inc."
             r_wl1 = await client.post(f"/api/seasons/{sid}/whitelist", json=wl_payload)
             assert r_wl1.status_code == 200
-            r_wl2 = await client.post(f"/api/seasons/{sid}/whitelist", json=wl_payload)
-            assert r_wl2.status_code == 409
 
             # 5. Catalog search
             r_cat = await client.get("/api/t212/catalog?q=AAPL")

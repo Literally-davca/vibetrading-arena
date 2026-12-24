@@ -13,6 +13,7 @@ import {
   LogOut,
   Monitor,
   Moon,
+  Pencil,
   PauseCircle,
   PlayCircle,
   Radio,
@@ -27,14 +28,32 @@ import {
 import { apiFetch, confirmAction, SeasonHud } from "./api/client";
 import { AgentThinking } from "./components/AgentThinking";
 import { SettingsPanel } from "./components/SettingsPanel";
+import { ArenaSettingsExtras, InsightsPanel } from "./components/InsightsPanel";
 import { CustomSelect } from "./components/ui";
 import { cs } from "./i18n/cs";
 
-type TabKey = "hud" | "monitors" | "journal" | "thinking" | "evaluations" | "settings";
+type TabKey = "hud" | "agents" | "monitors" | "journal" | "thinking" | "evaluations" | "settings";
 type ThemePref = "system" | "light" | "dark";
 
+const fmtNum = (v: string | number | null | undefined, digits = 2) =>
+  v === null || v === undefined || v === ""
+    ? "—"
+    : Number(v).toLocaleString("cs-CZ", {
+        minimumFractionDigits: digits,
+        maximumFractionDigits: digits,
+      });
+
 export default function App() {
-  const [tab, setTab] = useState<TabKey>("hud");
+  const [tab, setTabState] = useState<TabKey>(() => {
+    const h = window.location.hash.replace("#", "") as TabKey;
+    return ["hud", "agents", "monitors", "journal", "thinking", "evaluations", "settings"].includes(h)
+      ? h
+      : "hud";
+  });
+  const setTab = (t: TabKey) => {
+    setTabState(t);
+    window.history.replaceState(null, "", `#${t}`);
+  };
   const [user, setUser] = useState<{ id: string; email: string; display_name: string } | null>(null);
   const [authError, setAuthError] = useState(false);
   const [seasons, setSeasons] = useState<SeasonHud[]>([]);
@@ -54,6 +73,11 @@ export default function App() {
   const [filterModel, setFilterModel] = useState("");
   const [filterPrompt, setFilterPrompt] = useState("");
   const [busy, setBusy] = useState(false);
+  const [editingWakeup, setEditingWakeup] = useState<any>(null);
+  const [wakeupFocus, setWakeupFocus] = useState("");
+  const [wakeupNote, setWakeupNote] = useState("");
+  const [wakeupPriority, setWakeupPriority] = useState("routine");
+  const [wakeupRunAt, setWakeupRunAt] = useState("");
   const [dryRunAt, setDryRunAt] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Array<{ id: number; msg: string; error: boolean }>>([]);
   const [themePref, setThemePref] = useState<ThemePref>(
@@ -338,6 +362,76 @@ export default function App() {
     }
   }
 
+  function startEditWakeup(wakeup: any) {
+    setEditingWakeup(wakeup);
+    setWakeupFocus(wakeup.focus || "");
+    setWakeupNote(wakeup.context_note || "");
+    setWakeupPriority(wakeup.priority || "routine");
+    const d = new Date(wakeup.run_at_utc);
+    const pad = (n: number) => String(n).padStart(2, "0");
+    setWakeupRunAt(
+      `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
+    );
+  }
+
+  async function handleSaveWakeup() {
+    if (!activeSeason || !editingWakeup) return;
+    const runAt = new Date(wakeupRunAt);
+    if (Number.isNaN(runAt.getTime()) || runAt.getTime() <= Date.now()) {
+      setStatusMsg("Čas kontroly musí být v budoucnosti.");
+      return;
+    }
+    setBusy(true);
+    try {
+      await apiFetch(
+        `/api/seasons/${activeSeason.season_id}/wakeups/${editingWakeup.id}`,
+        {
+          method: "PATCH",
+          body: JSON.stringify({
+            focus: wakeupFocus,
+            context_note: wakeupNote,
+            priority: wakeupPriority,
+            run_at_utc: runAt.toISOString(),
+          }),
+        }
+      );
+      setEditingWakeup(null);
+      setStatusMsg("Naplánovaná kontrola upravena.");
+      await loadSeasonDetails(activeSeason.season_id);
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleCancelWakeup(wakeup: any) {
+    if (!activeSeason) return;
+    if (
+      !confirmAction(
+        `Zrušit naplánovanou kontrolu ${wakeup.run_at_utc.slice(0, 16)} UTC${
+          wakeup.focus ? ` (${wakeup.focus})` : ""
+        }? Agent si případně naplánuje jinou.`
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await apiFetch(
+        `/api/seasons/${activeSeason.season_id}/wakeups/${wakeup.id}/cancel`,
+        { method: "POST" }
+      );
+      if (editingWakeup?.id === wakeup.id) setEditingWakeup(null);
+      setStatusMsg("Naplánovaná kontrola zrušena.");
+      await loadSeasonDetails(activeSeason.season_id);
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (authError && !user) {
     return (
       <div className="flex min-h-svh items-center justify-center bg-canvas p-6 text-ink">
@@ -497,8 +591,9 @@ export default function App() {
           {(
             [
               ["hud", cs.nav.hud, Activity],
-              ["monitors", cs.nav.monitors, Radio],
+              ["agents", cs.nav.agents, Bot],
               ["journal", cs.nav.journal, BookOpen],
+              ["monitors", cs.nav.monitors, Radio],
               ["thinking", cs.nav.thinking, Brain],
               ["evaluations", cs.nav.evaluations, BarChart3],
               ["settings", cs.nav.settings, Settings],
@@ -521,7 +616,7 @@ export default function App() {
       </header>
 
       {/* Main Content */}
-      <main className="max-w-7xl w-full mx-auto px-4 py-6 flex-1 space-y-6">
+      <main key={tab} className="max-w-7xl w-full mx-auto px-4 py-6 flex-1 space-y-6 ow-fade-in">
         {showNotifs && (
           <div className="bg-slate-900 border border-slate-700 rounded-xl p-4 space-y-2">
             <div className="flex justify-between items-center text-xs font-semibold">
@@ -568,10 +663,10 @@ export default function App() {
                   <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4">
                     <div className="text-xs text-slate-400">{cs.hud.equity}</div>
                     <div className="text-2xl font-bold font-mono-num mt-1">
-                      {activeSeason.equity_czk} Kč
+                      {fmtNum(activeSeason.equity_czk)} Kč
                     </div>
                     <div className="text-xs text-slate-500 mt-1">
-                      Start: {activeSeason.initial_budget_czk} Kč
+                      Start: {fmtNum(activeSeason.initial_budget_czk)} Kč
                     </div>
                   </div>
 
@@ -586,11 +681,11 @@ export default function App() {
                       {activeSeason.pnl_pct} %
                     </div>
                     <div className="text-xs text-slate-500 mt-1">
-                      {activeSeason.pnl_czk} Kč (cíl +{activeSeason.target_min_return_pct} %)
+                      {fmtNum(activeSeason.pnl_czk)} Kč (cíl +{fmtNum(activeSeason.target_min_return_pct)} %)
                     </div>
                     <div className="text-xs text-slate-500 mt-1">
                       Riziko: {activeSeason.risk_appetite_label} · zbývá z rozpočtu na ztrátu{" "}
-                      {activeSeason.loss_budget_remaining_czk} / {activeSeason.loss_budget_czk} Kč
+                      {fmtNum(activeSeason.loss_budget_remaining_czk)} / {fmtNum(activeSeason.loss_budget_czk)} Kč
                     </div>
                   </div>
 
@@ -614,8 +709,8 @@ export default function App() {
                     {activeSeason.cash_pockets.map((p) => (
                       <div key={p.currency} className="bg-slate-950 border border-slate-800 rounded-lg p-3">
                         <div className="text-xs text-slate-400 font-mono">{p.currency}</div>
-                        <div className="text-lg font-semibold font-mono-num">{p.amount}</div>
-                        <div className="text-[11px] text-slate-500">Rezervováno: {p.reserved_amount}</div>
+                        <div className="text-lg font-semibold font-mono-num">{fmtNum(p.amount)}</div>
+                        <div className="text-[11px] text-slate-500">Rezervováno: {fmtNum(p.reserved_amount)}</div>
                       </div>
                     ))}
                   </div>
@@ -643,15 +738,15 @@ export default function App() {
                           {activeSeason.positions.map((pos) => (
                             <tr key={pos.t212_ticker}>
                               <td className="py-2 pr-3 font-semibold text-slate-200">{pos.yf_ticker}</td>
-                              <td className="py-2 pr-3">{pos.quantity}</td>
+                              <td className="py-2 pr-3">{fmtNum(pos.quantity, 6)}</td>
                               <td className="py-2 pr-3">
-                                {pos.avg_entry_price} {pos.currency}
+                                {fmtNum(pos.avg_entry_price)} {pos.currency}
                               </td>
                               <td className="py-2 pr-3">
-                                {pos.current_price} {pos.currency}
+                                {fmtNum(pos.current_price)} {pos.currency}
                               </td>
-                              <td className="py-2 pr-3 text-rose-400">{pos.stop_loss || "-"}</td>
-                              <td className="py-2 text-emerald-400">{pos.take_profit || "-"}</td>
+                              <td className="py-2 pr-3 text-rose-400">{pos.stop_loss ? fmtNum(pos.stop_loss) : "-"}</td>
+                              <td className="py-2 text-emerald-400">{pos.take_profit ? fmtNum(pos.take_profit) : "-"}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -659,6 +754,13 @@ export default function App() {
                     </div>
                   )}
                 </section>
+
+                <InsightsPanel
+                  activeSeason={activeSeason}
+                  setStatusMsg={setStatusMsg}
+                  onRefreshCore={loadCore}
+                  section="overview"
+                />
 
                 {/* Dry-Run Inspector */}
                 {dryRunResult && (
@@ -691,6 +793,15 @@ export default function App() {
           </>
         )}
 
+        {tab === "agents" && activeSeason && (
+          <InsightsPanel
+            activeSeason={activeSeason}
+            setStatusMsg={setStatusMsg}
+            onRefreshCore={loadCore}
+            section="agents"
+          />
+        )}
+
         {/* TAB 2: MONITORS & ADMISSION CONTROLLER */}
         {tab === "monitors" && monitorsData && (
           <div className="space-y-4">
@@ -719,7 +830,7 @@ export default function App() {
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto">
-                <h2 className="text-sm font-semibold mb-3">Aktivní 0-tokenové hlídače</h2>
+                <h2 className="text-sm font-semibold mb-3">Aktivní hlídače (bez tokenů)</h2>
                 {(monitorsData.monitors || []).length === 0 ? (
                   <p className="text-xs text-slate-400">Žádné aktivní hlídače.</p>
                 ) : (
@@ -759,7 +870,7 @@ export default function App() {
               </div>
 
               <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 overflow-x-auto">
-                <h2 className="text-sm font-semibold mb-3">Nadcházející naplánovaná probuzení</h2>
+                <h2 className="text-sm font-semibold mb-3">Naplánované kontroly</h2>
                 {(monitorsData.wakeups || []).length === 0 ? (
                   <p className="text-xs text-slate-400">Žádná naplánovaná probuzení.</p>
                 ) : (
@@ -770,6 +881,7 @@ export default function App() {
                         <th className="py-2 pr-2">Priorita</th>
                         <th className="py-2 pr-2">Stav</th>
                         <th className="py-2">Zaměření / poznámka</th>
+                        <th className="py-2">Akce</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-800/60">
@@ -789,10 +901,93 @@ export default function App() {
                             {w.focus && <span className="block text-accent">{w.focus}</span>}
                             {w.context_note}
                           </td>
+                          <td className="py-2 whitespace-nowrap">
+                            {(w.editable ?? ["pending", "deferred"].includes(w.status)) ? (
+                              <>
+                                <button
+                                  onClick={() => startEditWakeup(w)}
+                                  disabled={busy}
+                                  className="p-1 text-slate-500 hover:text-accent"
+                                  title="Upravit zaměření, čas a prioritu kontroly"
+                                >
+                                  <Pencil className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  onClick={() => handleCancelWakeup(w)}
+                                  disabled={busy}
+                                  className="p-1 text-slate-500 hover:text-rose-400"
+                                  title="Zrušit naplánovanou kontrolu"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            ) : (
+                              <span className="text-slate-500">běží</span>
+                            )}
+                          </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
+                )}
+                {editingWakeup && (
+                  <div className="mt-3 space-y-2 border-t border-slate-800 pt-3">
+                    <div className="text-xs font-semibold">Upravit naplánovanou kontrolu</div>
+                    <label className="block text-xs text-slate-400">
+                      Zaměření kontroly (focus)
+                      <textarea
+                        value={wakeupFocus}
+                        onChange={(e) => setWakeupFocus(e.target.value)}
+                        maxLength={1000}
+                        rows={2}
+                        className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
+                        placeholder="Na co se má agent při kontrole primárně zaměřit"
+                      />
+                    </label>
+                    <label className="block text-xs text-slate-400">
+                      Poznámka
+                      <input
+                        value={wakeupNote}
+                        onChange={(e) => setWakeupNote(e.target.value)}
+                        maxLength={2000}
+                        className="mt-1 w-full rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
+                      />
+                    </label>
+                    <div className="flex flex-wrap items-end gap-2">
+                      <label className="text-xs text-slate-400">
+                        Čas kontroly (místní)
+                        <input
+                          type="datetime-local"
+                          value={wakeupRunAt}
+                          onChange={(e) => setWakeupRunAt(e.target.value)}
+                          className="mt-1 block rounded-lg border border-slate-800 bg-slate-950 px-2 py-1.5 text-xs text-slate-200"
+                        />
+                      </label>
+                      <CustomSelect
+                        value={wakeupPriority}
+                        onChange={setWakeupPriority}
+                        ariaLabel="Priorita kontroly"
+                        options={[
+                          { value: "routine", label: "Běžná priorita" },
+                          { value: "critical", label: "Kritická priorita" },
+                        ]}
+                      />
+                      <button
+                        onClick={handleSaveWakeup}
+                        disabled={busy}
+                        className="rounded-full bg-accent-soft px-3.5 py-2 text-xs font-medium text-accent disabled:opacity-50"
+                      >
+                        Uložit
+                      </button>
+                      <button
+                        onClick={() => setEditingWakeup(null)}
+                        disabled={busy}
+                        className="rounded-full px-3.5 py-2 text-xs text-slate-400 disabled:opacity-50"
+                      >
+                        Zavřít
+                      </button>
+                    </div>
+                  </div>
                 )}
               </div>
             </div>
@@ -800,8 +995,16 @@ export default function App() {
         )}
 
         {/* TAB 3: JOURNAL & AUDIT */}
-        {tab === "journal" && journalData && (
+        {tab === "journal" && activeSeason && (
           <div className="space-y-4">
+            <InsightsPanel
+              activeSeason={activeSeason}
+              setStatusMsg={setStatusMsg}
+              onRefreshCore={loadCore}
+              section="diary"
+            />
+            {journalData && (
+            <>
             <button
               onClick={() => setTab("thinking")}
               className="inline-flex items-center gap-1.5 rounded-full bg-accent-soft px-3.5 py-2 text-xs font-medium text-accent"
@@ -811,7 +1014,7 @@ export default function App() {
             </button>
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
             <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-              <h2 className="text-sm font-semibold">Survival Journal</h2>
+              <h2 className="text-sm font-semibold">Záznamy běhů</h2>
               {journalData.journal.length === 0 ? (
                 <p className="text-xs text-slate-400">Zatím žádné záznamy v deníku.</p>
               ) : (
@@ -827,7 +1030,7 @@ export default function App() {
             </div>
 
             <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-              <h2 className="text-sm font-semibold">Order & Guardrail Audit Log</h2>
+              <h2 className="text-sm font-semibold">Audit obchodů a guardrailů</h2>
               {journalData.audit_log.length === 0 ? (
                 <p className="text-xs text-slate-400">Zatím žádné záznamy v auditu.</p>
               ) : (
@@ -851,6 +1054,8 @@ export default function App() {
               )}
             </div>
           </div>
+            </>
+            )}
           </div>
         )}
 
@@ -899,7 +1104,7 @@ export default function App() {
             </div>
 
             <div className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-              <h2 className="text-sm font-semibold">Historical Replay / Backtest promptu (0 Kč riziko)</h2>
+              <h2 className="text-sm font-semibold">Historický replay promptu (bez rizika)</h2>
               <div className="flex flex-wrap items-end gap-3 text-xs">
                 <label className="block">
                   <span className="text-slate-400">yfinance ticker</span>
@@ -1020,6 +1225,12 @@ export default function App() {
 
         {/* TAB 5: SETTINGS & NEW SEASON */}
         {tab === "settings" && (
+          <div className="space-y-6">
+            <ArenaSettingsExtras
+              activeSeason={activeSeason}
+              setStatusMsg={setStatusMsg}
+              onRefreshCore={loadCore}
+            />
           <SettingsPanel
             activeSeason={activeSeason}
             quotasData={quotasData}
@@ -1031,6 +1242,7 @@ export default function App() {
             onRefreshCore={loadCore}
             setStatusMsg={setStatusMsg}
           />
+          </div>
         )}
       </main>
       {toastStack}

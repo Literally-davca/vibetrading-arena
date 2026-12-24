@@ -1,0 +1,597 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { BookOpen, Play, Plus, RefreshCw, Trophy } from "lucide-react";
+import { apiFetch, SeasonHud } from "../api/client";
+import { CustomSelect } from "./ui";
+
+const RANGES = [
+  ["all", "Celé období"],
+  ["day", "Den"],
+  ["week", "Týden"],
+  ["month", "Měsíc"],
+  ["quarter", "Kvartál"],
+] as const;
+
+function fmtDate(iso: string) {
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleString("cs-CZ");
+}
+
+/** Manual check now (focus optional) + equity/benchmark chart + diary. */
+export function InsightsPanel({
+  activeSeason,
+  setStatusMsg,
+  onRefreshCore,
+  section = "overview",
+}: {
+  activeSeason: SeasonHud;
+  setStatusMsg: (m: string) => void;
+  onRefreshCore: () => Promise<void>;
+  section?: "overview" | "agents" | "diary";
+}) {
+  const [focus, setFocus] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [range, setRange] = useState<string>("all");
+  const [history, setHistory] = useState<any>(null);
+  const [diary, setDiary] = useState<any>(null);
+  const [comparison, setComparison] = useState<any>(null);
+  const [cloneName, setCloneName] = useState("");
+  const [cloneProvider, setCloneProvider] = useState("auto");
+  const [cloneModel, setCloneModel] = useState("");
+  const [cloneRisk, setCloneRisk] = useState("auto");
+
+  async function loadHistory(r = range) {
+    try {
+      setHistory(
+        await apiFetch<any>(`/api/seasons/${activeSeason.season_id}/history?range=${r}`)
+      );
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    }
+  }
+  async function loadDiary() {
+    try {
+      setDiary(await apiFetch<any>(`/api/seasons/${activeSeason.season_id}/diary`));
+    } catch {
+      /* transient */
+    }
+  }
+  async function loadComparison() {
+    try {
+      setComparison(await apiFetch<any>("/api/agents/comparison"));
+    } catch {
+      /* transient */
+    }
+  }
+
+  useEffect(() => {
+    if (section === "overview") loadHistory(range);
+    if (section === "diary") loadDiary();
+    if (section === "agents") loadComparison();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSeason.season_id, range, section]);
+
+  async function handleRunNow() {
+    setBusy(true);
+    setStatusMsg("Spouštím kontrolu hned (interní kvóty se obcházejí)…");
+    try {
+      const res = await apiFetch<any>(`/api/seasons/${activeSeason.season_id}/run-now`, {
+        method: "POST",
+        body: JSON.stringify({ focus }),
+      });
+      setStatusMsg(
+        res.ok
+          ? `Kontrola hotová: ${res.decision?.action || "?"} ${res.decision?.yf_ticker || ""} (${res.provider}/${res.model_used})`
+          : `Kontrola selhala: ${res.error || res.grounding_status}`
+      );
+      await onRefreshCore();
+      await loadHistory();
+      await loadDiary();
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleNarrative() {
+    setBusy(true);
+    try {
+      const res = await apiFetch<any>(
+        `/api/seasons/${activeSeason.season_id}/diary/narrative`,
+        { method: "POST" }
+      );
+      setDiary(res);
+      if (!res.narrative) {
+        setStatusMsg(
+          `Modelový narativ není dostupný (${res.narrative_unavailable_reason || "bez modelu"}), ` +
+            "zobrazuje se deterministický deník."
+        );
+      }
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleClone(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const created = await apiFetch<SeasonHud>(
+        `/api/seasons/${activeSeason.season_id}/clone-agent`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            name: cloneName.trim() || null,
+            preferred_provider: cloneProvider,
+            preferred_model: cloneModel,
+            risk_appetite: cloneRisk,
+          }),
+        }
+      );
+      setStatusMsg(
+        `Konkurenční agent „${created.season_name}“ vytvořen (stejný rozpočet a whitelist).`
+      );
+      await onRefreshCore();
+      await loadComparison();
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const chart = useMemo(() => {
+    const pts = (history?.points || []).map((p: any) => ({
+      t: new Date(p.at).getTime(),
+      v: Number(p.equity_czk),
+    }));
+    const bench = (history?.benchmark?.points || []).map((p: any) => ({
+      t: new Date(p.at).getTime(),
+      v: Number(p.equity_czk),
+    }));
+    const all = [...pts, ...bench].filter((p) => Number.isFinite(p.t) && Number.isFinite(p.v));
+    if (all.length === 0) return null;
+    const t0 = Math.min(...all.map((p) => p.t));
+    const t1 = Math.max(...all.map((p) => p.t), t0 + 1);
+    const v0 = Math.min(...all.map((p) => p.v));
+    const v1 = Math.max(...all.map((p) => p.v), v0 + 1);
+    const W = 720;
+    const H = 220;
+    const x = (t: number) => 8 + ((t - t0) / (t1 - t0)) * (W - 16);
+    const y = (v: number) => H - 12 - ((v - v0) / (v1 - v0)) * (H - 24);
+    const line = (arr: { t: number; v: number }[]) =>
+      arr.map((p) => `${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join(" ");
+    return { pts, bench, line, x, y, W, H, v0, v1 };
+  }, [history]);
+
+  const markerColor = (a: string) =>
+    a === "BUY" ? "#34d399" : a === "SELL" ? "#fb7185" : "#94a3b8";
+
+  return (
+    <div className="space-y-6 ow-fade-in">
+      {section === "overview" && (
+      <>
+      <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+        <h2 className="text-sm font-semibold">Zkontrolovat hned</h2>
+        <div className="flex flex-wrap gap-2">
+          <input
+            value={focus}
+            onChange={(e) => setFocus(e.target.value)}
+            placeholder="Zaměření kontroly (volitelné)"
+            className="flex-1 min-w-56 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200"
+          />
+          <button
+            onClick={handleRunNow}
+            disabled={busy}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25"
+          >
+            <Play className="h-3.5 w-3.5" /> Spustit kontrolu
+          </button>
+        </div>
+        <p className="text-[11px] text-slate-500">
+          Ruční spuštění obchází interní kvótové rezervy a odklady; reálný limit
+          poskytovatele obejít nejde a jeho chyba se pojmenuje.
+        </p>
+      </section>
+
+      <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold">
+            Hodnota portfolia vs. benchmark{" "}
+            <span className="text-slate-400">
+              ({history?.benchmark?.yf_ticker || activeSeason.target_benchmark})
+            </span>
+          </h2>
+          <div className="flex gap-1">
+            {RANGES.map(([key, label]) => (
+              <button
+                key={key}
+                onClick={() => setRange(key)}
+                className={`rounded-full px-2.5 py-1 text-[11px] border ${
+                  range === key
+                    ? "border-emerald-400 text-emerald-300"
+                    : "border-slate-700 text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+        {chart ? (
+          <svg viewBox={`0 0 ${chart.W} ${chart.H}`} className="w-full" role="img"
+               aria-label="Graf hodnoty portfolia a benchmarku">
+            {chart.bench.length > 1 && (
+              <polyline points={chart.line(chart.bench)} fill="none" stroke="#38bdf8"
+                        strokeWidth="1.5" strokeDasharray="5 4" />
+            )}
+            {chart.pts.length > 1 && (
+              <polyline points={chart.line(chart.pts)} fill="none" stroke="#34d399" strokeWidth="2" />
+            )}
+            {(history?.markers || []).map((m: any, i: number) => {
+              const t = new Date(m.at).getTime();
+              const nearest = chart.pts.reduce(
+                (best: any, p: any) =>
+                  !best || Math.abs(p.t - t) < Math.abs(best.t - t) ? p : best,
+                null
+              );
+              if (!nearest) return null;
+              return (
+                <circle key={i} cx={chart.x(t)} cy={chart.y(nearest.v)} r="4"
+                        fill={markerColor(m.action)} stroke="#0f172a">
+                  <title>{`${m.action} ${m.yf_ticker} — ${fmtDate(m.at)}\n${m.reason}`}</title>
+                </circle>
+              );
+            })}
+          </svg>
+        ) : (
+          <p className="text-xs text-slate-400">Zatím žádná data pro graf.</p>
+        )}
+        <div className="flex flex-wrap gap-4 text-[11px] text-slate-400">
+          <span><span className="text-emerald-400">—</span> portfolio</span>
+          <span><span className="text-sky-400">- -</span> benchmark (prosté držení od začátku)</span>
+          <span>● BUY / SELL / HOLD (najetím se ukáže důvod)</span>
+          {history?.benchmark?.available ? (
+            <span>
+              Benchmark: {history.benchmark.return_pct} % → {history.benchmark.value_czk} Kč
+            </span>
+          ) : (
+            <span className="text-amber-300">
+              Benchmark nedostupný: {history?.benchmark?.reason || "bez dat"}
+            </span>
+          )}
+        </div>
+        {(history?.markers || []).length > 0 && (
+          <div className="max-h-40 overflow-y-auto space-y-1">
+            {[...history.markers].reverse().slice(0, 20).map((m: any, i: number) => (
+              <div key={i} className="text-[11px] text-slate-400">
+                <span style={{ color: markerColor(m.action) }} className="font-semibold">
+                  {m.action} {m.yf_ticker}
+                </span>{" "}
+                {fmtDate(m.at)} — {m.reason}
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      </>
+      )}
+      {section === "diary" && (
+      <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold inline-flex items-center gap-1.5">
+            <BookOpen className="h-4 w-4" /> Deník agenta {diary?.date || ""}
+          </h2>
+          <button
+            onClick={handleNarrative}
+            disabled={busy}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+          >
+            <RefreshCw className="h-3.5 w-3.5" /> Doplnit modelový narativ
+          </button>
+        </div>
+        {diary?.narrative && (
+          <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 text-xs leading-relaxed text-slate-200 whitespace-pre-wrap">
+            {diary.narrative}
+            <div className="mt-2 text-[11px] text-slate-500">
+              Narativ: {diary.narrative_meta?.provider}/{diary.narrative_meta?.model_used}
+            </div>
+          </div>
+        )}
+        <pre className="whitespace-pre-wrap text-xs leading-relaxed text-slate-400">
+          {diary?.deterministic || "Deník se načítá…"}
+        </pre>
+        {(activeSeason.post_mortem_lessons || []).length > 0 && (
+          <div className="text-xs text-slate-400 space-y-1">
+            <div className="font-semibold text-slate-300">Post-mortem poučení</div>
+            {[...(activeSeason.post_mortem_lessons || [])].reverse().slice(0, 5).map((l, i) => (
+              <div key={i}>• {l}</div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      )}
+      {section === "agents" && (
+      <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+        <h2 className="text-sm font-semibold inline-flex items-center gap-1.5">
+          <Trophy className="h-4 w-4" /> Agenti proti sobě (max {comparison?.max_agents ?? 3})
+        </h2>
+        {(comparison?.agents || []).length > 0 && (
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs text-left font-mono-num">
+              <thead className="text-slate-400 border-b border-slate-800">
+                <tr>
+                  <th className="py-2 pr-3">Agent</th>
+                  <th className="py-2 pr-3">Model</th>
+                  <th className="py-2 pr-3">Riziko</th>
+                  <th className="py-2 pr-3">Hodnota</th>
+                  <th className="py-2 pr-3">P&amp;L</th>
+                  <th className="py-2 pr-3">Obchodů</th>
+                  <th className="py-2">Win rate</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {comparison.agents.map((a: any) => (
+                  <tr key={a.season_id}>
+                    <td className="py-2 pr-3 font-semibold text-slate-200">{a.season_name}</td>
+                    <td className="py-2 pr-3">
+                      {a.preferred_provider}
+                      {a.preferred_model ? ` / ${a.preferred_model}` : ""}
+                    </td>
+                    <td className="py-2 pr-3">{a.risk_appetite_label}</td>
+                    <td className="py-2 pr-3">{a.equity_czk} Kč</td>
+                    <td className={`py-2 pr-3 ${Number(a.pnl_pct) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                      {a.pnl_pct} %
+                    </td>
+                    <td className="py-2 pr-3">{a.trades}</td>
+                    <td className="py-2">{a.win_rate_pct ? `${a.win_rate_pct} %` : "—"}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        <form onSubmit={handleClone} className="flex flex-wrap gap-2">
+          <input
+            value={cloneName}
+            onChange={(e) => setCloneName(e.target.value)}
+            placeholder="Název nového agenta (volitelné)"
+            className="min-w-48 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200"
+          />
+          <CustomSelect
+            ariaLabel="Poskytovatel modelu"
+            value={cloneProvider}
+            onChange={setCloneProvider}
+            options={[
+              { value: "auto", label: "Model: automaticky" },
+              { value: "agy", label: "agy" },
+              { value: "anthropic", label: "Anthropic" },
+              { value: "openrouter", label: "OpenRouter" },
+            ]}
+          />
+          <input
+            value={cloneModel}
+            onChange={(e) => setCloneModel(e.target.value)}
+            placeholder="Model (volitelné)"
+            className="w-44 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200"
+          />
+          <CustomSelect
+            ariaLabel="Rizikovost"
+            value={cloneRisk}
+            onChange={setCloneRisk}
+            options={[
+              { value: "auto", label: "Riziko: automaticky" },
+              { value: "conservative", label: "Konzervativní" },
+              { value: "balanced", label: "Vyvážená" },
+              { value: "aggressive", label: "Agresivní" },
+            ]}
+          />
+          <button
+            disabled={busy}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25"
+          >
+            <Plus className="h-3.5 w-3.5" /> Přidat agenta
+          </button>
+        </form>
+        <p className="text-[11px] text-slate-500">
+          Nový agent dostane stejný rozpočet, délku, rozpočet na ztrátu i whitelist;
+          liší se jen model a rizikovost.
+        </p>
+      </section>
+      )}
+    </div>
+  );
+}
+
+const CHANNEL_LABELS: Record<string, string> = {
+  in_app: "V aplikaci",
+  discord: "Discord",
+  telegram: "Telegram",
+  email: "E-mail",
+};
+const EVENT_LABELS: Record<string, string> = {
+  trade: "Nákup / prodej",
+  loss_budget: "Vyčerpání rozpočtu na ztrátu",
+  run_failed: "Selhání běhu",
+};
+const BENCHMARKS = ["VWCE.DE", "SXR8.DE", "EUNL.DE", "^GSPC", "^STOXX50E", "SPY", "QQQ"];
+
+/** Notification channels/events + benchmark + agent model settings. */
+export function ArenaSettingsExtras({
+  activeSeason,
+  setStatusMsg,
+  onRefreshCore,
+}: {
+  activeSeason: SeasonHud | null;
+  setStatusMsg: (m: string) => void;
+  onRefreshCore: () => Promise<void>;
+}) {
+  const [prefs, setPrefs] = useState<any>(null);
+  const [benchmark, setBenchmark] = useState("");
+  const [provider, setProvider] = useState("auto");
+  const [model, setModel] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    apiFetch<any>("/api/settings/notifications").then(setPrefs).catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (activeSeason) {
+      setBenchmark(activeSeason.target_benchmark || "VWCE.DE");
+      setProvider(activeSeason.preferred_provider || "auto");
+      setModel(activeSeason.preferred_model || "");
+    }
+  }, [activeSeason?.season_id]);
+
+  async function savePrefs(next: any) {
+    setPrefs(next);
+    try {
+      const saved = await apiFetch<any>("/api/settings/notifications", {
+        method: "PUT",
+        body: JSON.stringify({ channels: next.channels, events: next.events }),
+      });
+      setPrefs(saved);
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    }
+  }
+
+  async function handleTest() {
+    setBusy(true);
+    try {
+      const res = await apiFetch<any>("/api/settings/notifications/test", { method: "POST" });
+      setStatusMsg(
+        res.sent
+          ? `Test odeslán kanály: ${res.channels.join(", ")}`
+          : `Test neodeslán: ${res.reason}`
+      );
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleBenchmark() {
+    if (!activeSeason) return;
+    setBusy(true);
+    try {
+      await apiFetch(`/api/seasons/${activeSeason.season_id}/benchmark`, {
+        method: "PATCH",
+        body: JSON.stringify({ yf_ticker: benchmark }),
+      });
+      await onRefreshCore();
+      setStatusMsg(`Benchmark nastaven na ${benchmark}.`);
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAgentSettings() {
+    if (!activeSeason) return;
+    setBusy(true);
+    try {
+      await apiFetch(`/api/seasons/${activeSeason.season_id}/agent-settings`, {
+        method: "PATCH",
+        body: JSON.stringify({ preferred_provider: provider, preferred_model: model }),
+      });
+      await onRefreshCore();
+      setStatusMsg("Model agenta uložen.");
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const toggle = (group: "channels" | "events", key: string) => {
+    if (!prefs) return;
+    savePrefs({ ...prefs, [group]: { ...prefs[group], [key]: !prefs[group][key] } });
+  };
+
+  return (
+    <div className="space-y-6">
+      <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+        <h2 className="text-sm font-semibold">Upozornění — kanály a události</h2>
+        {prefs ? (
+          <>
+            <div className="flex flex-wrap gap-4 text-xs text-slate-300">
+              {Object.keys(CHANNEL_LABELS).map((k) => (
+                <label key={k} className="inline-flex items-center gap-1.5">
+                  <input type="checkbox" checked={!!prefs.channels[k]}
+                         onChange={() => toggle("channels", k)} />
+                  {CHANNEL_LABELS[k]}
+                </label>
+              ))}
+            </div>
+            <div className="flex flex-wrap gap-4 text-xs text-slate-300">
+              {Object.keys(EVENT_LABELS).map((k) => (
+                <label key={k} className="inline-flex items-center gap-1.5">
+                  <input type="checkbox" checked={!!prefs.events[k]}
+                         onChange={() => toggle("events", k)} />
+                  {EVENT_LABELS[k]}
+                </label>
+              ))}
+            </div>
+            {!prefs.email_available && (
+              <p className="text-[11px] text-amber-300">{prefs.email_unavailable_reason}</p>
+            )}
+            <button onClick={handleTest} disabled={busy}
+              className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800">
+              Odeslat testovací upozornění
+            </button>
+          </>
+        ) : (
+          <p className="text-xs text-slate-400">Načítám nastavení upozornění…</p>
+        )}
+      </section>
+
+      {activeSeason && (
+        <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
+          <h2 className="text-sm font-semibold">Benchmark a model agenta</h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <CustomSelect
+              ariaLabel="Benchmark ETF"
+              value={BENCHMARKS.includes(benchmark) ? benchmark : "VWCE.DE"}
+              onChange={setBenchmark}
+              options={BENCHMARKS.map((b) => ({ value: b, label: b }))}
+            />
+            <input value={benchmark} onChange={(e) => setBenchmark(e.target.value)}
+              placeholder="Vlastní yf ticker"
+              className="w-36 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200" />
+            <button onClick={handleBenchmark} disabled={busy}
+              className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs text-emerald-300">
+              Uložit benchmark
+            </button>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <CustomSelect
+              ariaLabel="Poskytovatel modelu"
+              value={provider}
+              onChange={setProvider}
+              options={[
+                { value: "auto", label: "Model: automaticky" },
+                { value: "agy", label: "agy" },
+                { value: "anthropic", label: "Anthropic" },
+                { value: "openrouter", label: "OpenRouter" },
+              ]}
+            />
+            <input value={model} onChange={(e) => setModel(e.target.value)}
+              placeholder="Konkrétní model (volitelné)"
+              className="w-56 rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200" />
+            <button onClick={handleAgentSettings} disabled={busy}
+              className="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs text-emerald-300">
+              Uložit model
+            </button>
+          </div>
+        </section>
+      )}
+    </div>
+  );
+}

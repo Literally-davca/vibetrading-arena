@@ -32,11 +32,15 @@ from app.db.models import (
     utcnow,
 )
 from app.db.session import get_engine, get_session_factory
-from app.evaluator.nightly import generate_post_mortem_lessons, run_nightly_evaluation_and_retention
+from app.evaluator.nightly import (
+    generate_post_mortem_lessons,
+    record_closed_trade_post_mortem,
+    run_nightly_evaluation_and_retention,
+)
 from app.llm_router.router import LLMRouter, RouterRunResult
 from app.market_data.worker import collect_active_global_tickers, fetch_and_cache_batch, fetch_rss_headlines
 from app.mcp_server.server import issue_scoped_mcp_token
-from app.notifications.dispatcher import send_notification
+from app.notifications.dispatcher import notify_event, send_notification
 from app.observability import log_event, record_event, text_fingerprint
 from app.prompts.builder import build_hygienic_context, ensure_default_prompt_version
 from app.rate_limiter.admission import AdmissionController
@@ -355,6 +359,10 @@ async def build_season_hud(db: AsyncSession, season: ArenaSeason) -> dict[str, A
         "pnl_czk": str(pnl_czk),
         "pnl_pct": str(pnl_pct),
         "target_benchmark": season.target_benchmark,
+        "benchmark_ticker": season.target_benchmark,
+        "preferred_provider": getattr(season, "preferred_provider", "auto") or "auto",
+        "preferred_model": getattr(season, "preferred_model", "") or "",
+        "post_mortem_lessons": list(season.post_mortem_lessons or []),
         "target_min_return_pct": str(season.target_min_return_pct),
         "max_drawdown_pct": str(season.max_drawdown_pct),
         "risk_appetite": risk_profile.appetite,
@@ -370,6 +378,65 @@ async def build_season_hud(db: AsyncSession, season: ArenaSeason) -> dict[str, A
     }
 
 
+
+async def _after_execution_hooks(db, season, dec, execution_result, record) -> None:
+    """Post-mortem on position close + trade/loss-budget notifications.
+
+    Never breaks the cycle: failures are logged by type only.
+    """
+    try:
+        if execution_result and execution_result.get("status_code") == "LOSS_BUDGET_EXHAUSTED":
+            await notify_event(
+                db, season.user_id, "loss_budget",
+                f"Rozpočet na ztrátu vyčerpán — {season.name}",
+                str(execution_result.get("detail") or "Nové nákupy jsou blokované."),
+                level="warning",
+            )
+            record("LOSS_BUDGET_EXHAUSTED_NOTIFIED", "warning", detail=execution_result.get("detail"))
+        if execution_result and execution_result.get("ok") and dec.action in ("BUY", "SELL"):
+            lesson = None
+            if dec.action == "SELL":
+                pos = (
+                    await db.execute(
+                        select(VirtualPosition).where(
+                            VirtualPosition.season_id == season.id,
+                            VirtualPosition.t212_ticker == dec.t212_ticker,
+                        )
+                    )
+                ).scalar_one_or_none()
+                if pos is None or Decimal(pos.quantity or 0) <= 0:
+                    audit = (
+                        await db.execute(
+                            select(OrderAuditLog)
+                            .where(
+                                OrderAuditLog.season_id == season.id,
+                                OrderAuditLog.action == "SELL",
+                                OrderAuditLog.t212_ticker == dec.t212_ticker,
+                            )
+                            .order_by(OrderAuditLog.created_at.desc())
+                        )
+                    ).scalars().first()
+                    lesson = await record_closed_trade_post_mortem(
+                        db, season,
+                        t212_ticker=dec.t212_ticker,
+                        yf_ticker=dec.yf_ticker,
+                        sell_price=audit.fill_price if audit else None,
+                        reason=dec.journal_summary or "agent SELL",
+                    )
+                    if lesson:
+                        record("POST_MORTEM_RECORDED", detail=lesson)
+            await notify_event(
+                db, season.user_id, "trade",
+                f"{dec.action} {dec.yf_ticker or dec.t212_ticker} — {season.name}",
+                (dec.journal_summary or execution_result.get("detail") or "")
+                + (f" {lesson}" if lesson else ""),
+            )
+        await db.commit()
+    except Exception as exc:
+        logger.warning("after-execution hooks failed (%s)", type(exc).__name__)
+        await db.rollback()
+
+
 async def run_agent_cycle(
     db: AsyncSession,
     season: ArenaSeason,
@@ -380,6 +447,8 @@ async def run_agent_cycle(
     focus: str = "",
     scheduling: dict[str, Any] | None = None,
     run_id: str | None = None,
+    manual: bool = False,
+    quota_override: bool = False,
 ) -> dict[str, Any]:
     """Execute one complete AI cycle (HUD -> Context -> LLMRouter -> optional execution -> journal)."""
     cycle_started_at = utcnow()
@@ -405,7 +474,17 @@ async def run_agent_cycle(
         "AGENT_CYCLE_STARTED",
         "overdue" if scheduling and scheduling.get("catch_up") else "ok",
         scheduling=scheduling,
+        manual=manual,
+        quota_override=quota_override,
     )
+    if manual:
+        record(
+            "MANUAL_RUN_STARTED",
+            "warning" if quota_override else "ok",
+            detail="Manual check started by the user"
+            + ("; internal quota limits bypassed by explicit user choice." if quota_override else "."),
+            focus=focus or None,
+        )
     pv = await ensure_default_prompt_version(db)
     if season.prompt_version_id:
         pv_res = await db.execute(select(PromptVersion).where(PromptVersion.id == season.prompt_version_id))
@@ -542,6 +621,7 @@ async def run_agent_cycle(
         trigger_reason=trigger_reason,
         market_data_issue=market_data_issue,
         risk_profile=profile_for(hud.get("risk_appetite")),
+        quota_override=quota_override,
     )
 
     execution_result: dict[str, Any] | None = None
@@ -815,6 +895,7 @@ async def run_agent_cycle(
             )
         )
         await db.commit()
+        await _after_execution_hooks(db, season, dec, execution_result, record)
 
     finished_at = utcnow()
     duration_ms = round((time.monotonic() - cycle_started) * 1000)
@@ -829,6 +910,19 @@ async def run_agent_cycle(
         detail=result.error or None,
         duration_ms=duration_ms,
     )
+
+    if not dry_run and (not result.ok or result.grounding_status == "hard_fail"):
+        try:
+            await notify_event(
+                db, season.user_id, "run_failed",
+                f"Běh agenta selhal — {season.name}",
+                result.error or f"Grounding: {result.grounding_status}",
+                level="warning",
+            )
+            await db.commit()
+        except Exception as exc:
+            logger.warning("run_failed notification failed (%s)", type(exc).__name__)
+            await db.rollback()
 
     # Persist the full reasoning trace (inputs, prompt, raw attempts,
     # verdict) for the read-only "Myšlení agenta" view — also for dry-runs
@@ -986,6 +1080,22 @@ async def evaluate_zero_token_monitors(db: AsyncSession) -> list[dict[str, Any]]
                         mon.is_active = False
                         _set_auto_sell_failures(mon, 0)
                         events.append({"event": mon.condition, "ticker": mon.t212_ticker, "ok": True})
+                        try:
+                            lesson = await record_closed_trade_post_mortem(
+                                db, season,
+                                t212_ticker=mon.t212_ticker,
+                                yf_ticker=mon.yf_ticker,
+                                sell_price=res.fill_price or price,
+                                reason=f"auto {mon.condition} @ {price}",
+                            )
+                            await notify_event(
+                                db, season.user_id, "trade",
+                                f"{mon.condition.upper()} prodej — {season.name}",
+                                f"Prodáno {mon.yf_ticker} ({mon.condition} @ {price})."
+                                + (f" {lesson}" if lesson else ""),
+                            )
+                        except Exception as exc:
+                            logger.warning("auto-sell post-mortem/notify failed (%s)", type(exc).__name__)
                     else:
                         # Keep the monitor armed and retry with exponential
                         # cooldown (last_triggered_at + cooldown gate above).
@@ -1158,10 +1268,12 @@ async def rollover_to_next_season(
         max_trades_per_day=prev_season.max_trades_per_day,
         loss_budget_czk=prev_season.loss_budget_czk,
         risk_appetite=prev_season.risk_appetite,
+        preferred_provider=getattr(prev_season, 'preferred_provider', 'auto') or 'auto',
+        preferred_model=getattr(prev_season, 'preferred_model', '') or '',
         keep_native_currency_on_sell=prev_season.keep_native_currency_on_sell,
         status=SeasonStatus.ACTIVE.value,
         prompt_version_id=prev_season.prompt_version_id,
-        post_mortem_lessons=lessons[:8],
+        post_mortem_lessons=lessons[-12:],
         bootstrap_completed=False,
         rss_feeds=prev_season.rss_feeds,
     )

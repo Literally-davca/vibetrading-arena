@@ -13,6 +13,10 @@ export interface SeasonHud {
   pnl_czk: string;
   pnl_pct: string;
   target_benchmark: string;
+  benchmark_ticker?: string;
+  preferred_provider?: string;
+  preferred_model?: string;
+  post_mortem_lessons?: string[];
   target_min_return_pct: string;
   max_drawdown_pct: string;
   risk_appetite: string;

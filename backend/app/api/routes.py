@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import timedelta, timezone
+from datetime import date as _date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -9,7 +9,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 from sqlalchemy import delete as sa_delete
-from sqlalchemy import desc, or_, select
+from sqlalchemy import update as sa_update
+from sqlalchemy import desc, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -47,7 +48,16 @@ from app.evaluator.nightly import (
     generate_post_mortem_lessons,
 )
 from app.evaluator.replay import run_historical_replay
+from app.insights import BENCHMARK_CHOICES, build_diary, build_history, normalize_range
+from app.llm_router.router import LLMRouter
 from app.market_data.worker import fetch_and_cache_batch
+from app.notifications.dispatcher import (
+    get_notification_preferences,
+    normalize_preferences,
+    notify_event,
+    preferences_dict,
+)
+from app.observability import log_event
 from app.prompts.builder import ensure_default_prompt_version
 from app.rate_limiter.admission import AdmissionController
 from app.risk_policy import is_known_risk_appetite, normalize_risk_appetite
@@ -65,6 +75,8 @@ import logging
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["arena"])
+
+MAX_AGENTS_PER_USER = 3
 
 
 def _validate_http_url(value: str, *, field: str) -> str:
@@ -103,6 +115,8 @@ class CreateSeasonRequest(BaseModel):
     # Loss budget for the whole season; None = default 20 % of the budget.
     loss_budget_czk: Decimal | None = Field(default=None, ge=0, le=Decimal("1000000000"))
     risk_appetite: Literal["auto", "conservative", "balanced", "aggressive"] = "auto"
+    preferred_provider: Literal["auto", "agy", "anthropic", "openrouter"] = "auto"
+    preferred_model: str = Field(default="", max_length=128)
     keep_native_currency_on_sell: bool = True
     rss_feeds: list[str] = Field(default_factory=list, max_length=20)
 
@@ -337,26 +351,27 @@ async def create_season(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    # At most one live (active/paused) season per user — parallel seasons
-    # would each get the full budget and multiply the money at risk.
-    # NOTE: rollover to the next season lives in the scheduler
-    # (rollover_to_next_season); it completes the old season first, so it
-    # does not trip this limit. Its cash/positions/unlocked-shares carry-over
-    # is intentionally not changed here.
-    existing = (
-        await db.execute(
-            select(ArenaSeason.id).where(
-                ArenaSeason.user_id == user.id,
-                ArenaSeason.status.in_(
-                    [SeasonStatus.ACTIVE.value, SeasonStatus.PAUSED.value]
-                ),
+    # Up to MAX_AGENTS_PER_USER live agents (active/paused seasons) per
+    # user, so agents can compete with the same budget/whitelist but a
+    # different model/risk. Rollover completes the old season first, so it
+    # does not trip this limit; cash/positions move, never copy.
+    live_count = int(
+        (
+            await db.execute(
+                select(func.count(ArenaSeason.id)).where(
+                    ArenaSeason.user_id == user.id,
+                    ArenaSeason.status.in_(
+                        [SeasonStatus.ACTIVE.value, SeasonStatus.PAUSED.value]
+                    ),
+                )
             )
-        )
-    ).first()
-    if existing is not None:
+        ).scalar()
+        or 0
+    )
+    if live_count >= MAX_AGENTS_PER_USER:
         raise HTTPException(
             status_code=409,
-            detail="User already has an active or paused season; finish it before creating another",
+            detail=f"Maximum {MAX_AGENTS_PER_USER} active agents per user; finish one before creating another",
         )
     pv = await ensure_default_prompt_version(db)
     now = utcnow()
@@ -382,6 +397,8 @@ async def create_season(
         max_trades_per_day=req.max_trades_per_day,
         loss_budget_czk=req.loss_budget_czk,
         risk_appetite=req.risk_appetite,
+        preferred_provider=req.preferred_provider,
+        preferred_model=req.preferred_model.strip(),
         keep_native_currency_on_sell=req.keep_native_currency_on_sell,
         prompt_version_id=pv.id,
         rss_feeds=req.rss_feeds,
@@ -613,6 +630,250 @@ async def delete_monitor(
     await db.delete(mon)
     await db.commit()
     return {"status": "deleted", "id": monitor_id}
+
+
+# A wakeup the user may still change: waiting its turn (pending) or waiting
+# out a quota deferral (deferred). Running/executed/superseded/cancelled
+# checks are history and must not be rewritten under the scheduler.
+EDITABLE_WAKEUP_STATUSES = ("pending", "deferred")
+
+
+class WakeupUpdateRequest(BaseModel):
+    """Partial edit of a scheduled check; omitted fields stay unchanged.
+
+    ``focus: ""`` clears the focus (distinguished from omitted via
+    ``model_fields_set``). ``run_at_utc`` must be in the future; a naive
+    timestamp is read as UTC, matching how wakeups are stored.
+    """
+
+    focus: str | None = Field(default=None, max_length=1000)
+    context_note: str | None = Field(default=None, max_length=2000)
+    priority: Literal["routine", "critical"] | None = None
+    run_at_utc: datetime | None = None
+
+    @field_validator("focus", "context_note", mode="before")
+    @classmethod
+    def _strip_text(cls, v: Any) -> Any:
+        return v.strip() if isinstance(v, str) else v
+
+    @field_validator("priority", mode="before")
+    @classmethod
+    def _normalize_priority(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            lowered = v.strip().lower()
+            aliases = {
+                "routine": "routine",
+                "běžná": "routine",
+                "bezna": "routine",
+                "normal": "routine",
+                "critical": "critical",
+                "kritická": "critical",
+                "kriticka": "critical",
+                "urgent": "critical",
+            }
+            return aliases.get(lowered, v)
+        return v
+
+    @model_validator(mode="after")
+    def _check_not_empty_and_future(self) -> "WakeupUpdateRequest":
+        if not self.model_fields_set:
+            raise ValueError("Provide focus, context_note, priority and/or run_at_utc")
+        if "run_at_utc" in self.model_fields_set:
+            if self.run_at_utc is None:
+                raise ValueError("run_at_utc cannot be null")
+            run_at = self.run_at_utc
+            if run_at.tzinfo is None:
+                run_at = run_at.replace(tzinfo=timezone.utc)
+            self.run_at_utc = run_at.astimezone(timezone.utc)
+            if self.run_at_utc <= utcnow():
+                raise ValueError("run_at_utc must be in the future")
+        return self
+
+
+def _wakeup_dict(w: ScheduledWakeup) -> dict[str, Any]:
+    run_at = w.run_at_utc if w.run_at_utc.tzinfo else w.run_at_utc.replace(tzinfo=timezone.utc)
+    return {
+        "id": w.id,
+        "run_at_utc": run_at.isoformat(),
+        "priority": w.priority,
+        "status": w.status,
+        "focus": w.focus,
+        "context_note": w.context_note,
+        "overdue_seconds": max(0, int((utcnow() - run_at).total_seconds())),
+        "last_attempt_at": w.last_attempt_at.isoformat() if w.last_attempt_at else None,
+        "editable": w.status in EDITABLE_WAKEUP_STATUSES,
+    }
+
+
+async def _get_owned_wakeup(
+    db: AsyncSession, user: User, season: ArenaSeason, wakeup_id: str
+) -> ScheduledWakeup:
+    wakeup = (
+        await db.execute(
+            select(ScheduledWakeup).where(
+                ScheduledWakeup.id == wakeup_id,
+                ScheduledWakeup.season_id == season.id,
+                ScheduledWakeup.user_id == user.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if wakeup is None:
+        # Same answer for another user's/season's wakeup as for a missing
+        # one: existence across accounts is not disclosed.
+        raise HTTPException(status_code=404, detail="Scheduled check not found")
+    return wakeup
+
+
+def _audit_wakeup_change(
+    db: AsyncSession, user: User, season: ArenaSeason, *, status_code: str, detail: str
+) -> None:
+    db.add(
+        OrderAuditLog(
+            user_id=user.id,
+            season_id=season.id,
+            action="WAKEUP",
+            status_code=status_code,
+            detail=detail[:2000],
+        )
+    )
+
+
+@router.patch("/seasons/{season_id}/wakeups/{wakeup_id}")
+async def update_wakeup(
+    season_id: str,
+    wakeup_id: str,
+    req: WakeupUpdateRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    season = await _get_user_season(db, user, season_id)
+    wakeup = await _get_owned_wakeup(db, user, season, wakeup_id)
+    if wakeup.status not in EDITABLE_WAKEUP_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Scheduled check is {wakeup.status} and can no longer be edited; "
+                "only a pending check can be changed"
+            ),
+        )
+    changes: dict[str, Any] = {}
+    described: list[str] = []
+    if "focus" in req.model_fields_set and (req.focus or "") != wakeup.focus:
+        changes["focus"] = req.focus or ""
+        described.append(f"focus: {wakeup.focus!r} -> {changes['focus']!r}")
+    if "context_note" in req.model_fields_set and (req.context_note or "") != wakeup.context_note:
+        changes["context_note"] = req.context_note or ""
+        described.append("context_note updated")
+    if "priority" in req.model_fields_set and req.priority != wakeup.priority:
+        changes["priority"] = req.priority
+        described.append(f"priority: {wakeup.priority} -> {req.priority}")
+    if "run_at_utc" in req.model_fields_set and req.run_at_utc is not None:
+        current = (
+            wakeup.run_at_utc
+            if wakeup.run_at_utc.tzinfo
+            else wakeup.run_at_utc.replace(tzinfo=timezone.utc)
+        )
+        if req.run_at_utc != current:
+            changes["run_at_utc"] = req.run_at_utc
+            described.append(
+                f"run_at_utc: {current.isoformat()} -> {req.run_at_utc.isoformat()}"
+            )
+    if not changes:
+        return {"status": "unchanged", "wakeup": _wakeup_dict(wakeup)}
+    # Conditional update: if the scheduler claimed the wakeup (running)
+    # between the read above and here, rowcount is 0 and nothing changes.
+    result = await db.execute(
+        sa_update(ScheduledWakeup)
+        .where(
+            ScheduledWakeup.id == wakeup.id,
+            ScheduledWakeup.status.in_(EDITABLE_WAKEUP_STATUSES),
+        )
+        .values(**changes)
+    )
+    if result.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Scheduled check just started or finished and can no longer be edited",
+        )
+    _audit_wakeup_change(
+        db,
+        user,
+        season,
+        status_code="WAKEUP_UPDATED",
+        detail=f"User edited scheduled check {wakeup.id}: " + "; ".join(described),
+    )
+    await db.commit()
+    await db.refresh(wakeup)
+    log_event(
+        logger,
+        "WAKEUP_UPDATED",
+        season_id=season.id,
+        wakeup_id=wakeup.id,
+        changed_fields=sorted(changes),
+        focus=wakeup.focus or None,
+        run_at_utc=wakeup.run_at_utc.isoformat(),
+        priority=wakeup.priority,
+    )
+    return {"status": "updated", "wakeup": _wakeup_dict(wakeup)}
+
+
+@router.post("/seasons/{season_id}/wakeups/{wakeup_id}/cancel")
+async def cancel_wakeup(
+    season_id: str,
+    wakeup_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    season = await _get_user_season(db, user, season_id)
+    wakeup = await _get_owned_wakeup(db, user, season, wakeup_id)
+    if wakeup.status == "cancelled":
+        # Idempotent: cancelling twice is the same outcome, not an error.
+        return {"status": "cancelled", "wakeup": _wakeup_dict(wakeup)}
+    if wakeup.status not in EDITABLE_WAKEUP_STATUSES:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Scheduled check is {wakeup.status} and can no longer be cancelled; "
+                "only a pending check can be cancelled"
+            ),
+        )
+    result = await db.execute(
+        sa_update(ScheduledWakeup)
+        .where(
+            ScheduledWakeup.id == wakeup.id,
+            ScheduledWakeup.status.in_(EDITABLE_WAKEUP_STATUSES),
+        )
+        .values(status="cancelled")
+    )
+    if result.rowcount != 1:
+        await db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail="Scheduled check just started or finished and can no longer be cancelled",
+        )
+    _audit_wakeup_change(
+        db,
+        user,
+        season,
+        status_code="WAKEUP_CANCELLED",
+        detail=(
+            f"User cancelled scheduled check {wakeup.id} "
+            f"(was {wakeup.status}, run_at_utc={wakeup.run_at_utc.isoformat()}, "
+            f"focus={wakeup.focus!r})"
+        ),
+    )
+    await db.commit()
+    await db.refresh(wakeup)
+    log_event(
+        logger,
+        "WAKEUP_CANCELLED",
+        season_id=season.id,
+        wakeup_id=wakeup.id,
+        focus=wakeup.focus or None,
+        run_at_utc=wakeup.run_at_utc.isoformat(),
+    )
+    return {"status": "cancelled", "wakeup": _wakeup_dict(wakeup)}
 
 
 @router.post("/seasons/{season_id}/dry-run")
@@ -893,31 +1154,7 @@ async def get_monitors_and_budgets(
             }
             for m in mon_res.scalars().all()
         ],
-        "wakeups": [
-            {
-                "id": w.id,
-                "run_at_utc": w.run_at_utc.isoformat(),
-                "priority": w.priority,
-                "status": w.status,
-                "focus": w.focus,
-                "context_note": w.context_note,
-                "overdue_seconds": max(
-                    0,
-                    int(
-                        (
-                            utcnow()
-                            - (
-                                w.run_at_utc
-                                if w.run_at_utc.tzinfo
-                                else w.run_at_utc.replace(tzinfo=timezone.utc)
-                            )
-                        ).total_seconds()
-                    ),
-                ),
-                "last_attempt_at": w.last_attempt_at.isoformat() if w.last_attempt_at else None,
-            }
-            for w in wu_res.scalars().all()
-        ],
+        "wakeups": [_wakeup_dict(w) for w in wu_res.scalars().all()],
     }
 
 
@@ -1350,3 +1587,395 @@ async def list_notifications(user: User = Depends(get_current_user), db: AsyncSe
         }
         for n in res.scalars().all()
     ]
+
+
+# --- Manual run, history/benchmark, multi-agent, notifications, diary -----
+
+
+class RunNowRequest(BaseModel):
+    focus: str = Field(default="", max_length=2000)
+
+
+@router.post("/seasons/{season_id}/run-now")
+async def run_check_now(
+    season_id: str,
+    req: RunNowRequest | None = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Run a check immediately, focus optional.
+
+    Manual runs bypass internal quota floors/caps/defers by the user's
+    explicit choice (logged as MANUAL_QUOTA_OVERRIDE); a real provider
+    limit still fails by name.
+    """
+    season = await _get_user_season(db, user, season_id)
+    if season.status in (SeasonStatus.COMPLETED.value, SeasonStatus.KILL_SWITCHED.value):
+        raise HTTPException(status_code=409, detail=f"Cannot run a {season.status} season")
+    return await run_agent_cycle(
+        db=db,
+        season=season,
+        trigger_reason="manual_run_now",
+        focus=(req.focus.strip() if req else ""),
+        manual=True,
+        quota_override=True,
+    )
+
+
+@router.get("/seasons/{season_id}/history")
+async def get_history(
+    season_id: str,
+    range: str = Query(default="all"),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    season = await _get_user_season(db, user, season_id)
+    hud = await build_season_hud(db, season)
+    return await build_history(
+        db, season, range_key=normalize_range(range),
+        current_equity_czk=Decimal(hud["equity_czk"]),
+    )
+
+
+class BenchmarkRequest(BaseModel):
+    yf_ticker: str = Field(min_length=1, max_length=32)
+
+    @field_validator("yf_ticker")
+    @classmethod
+    def _clean(cls, v: str) -> str:
+        v = v.strip().upper()
+        if not v or any(ch.isspace() for ch in v):
+            raise ValueError("yf_ticker must not be empty or contain whitespace")
+        return v
+
+
+@router.patch("/seasons/{season_id}/benchmark")
+async def update_benchmark(
+    season_id: str,
+    req: BenchmarkRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    season = await _get_user_season(db, user, season_id)
+    season.target_benchmark = req.yf_ticker
+    await db.commit()
+    return {
+        "season_id": season.id,
+        "benchmark_ticker": season.target_benchmark,
+        "choices": BENCHMARK_CHOICES,
+    }
+
+
+class AgentSettingsRequest(BaseModel):
+    preferred_provider: Literal["auto", "agy", "anthropic", "openrouter"] | None = None
+    preferred_model: str | None = Field(default=None, max_length=128)
+    risk_appetite: Literal["auto", "conservative", "balanced", "aggressive"] | None = None
+
+    @field_validator("risk_appetite", mode="before")
+    @classmethod
+    def _normalize_risk(cls, v: Any) -> Any:
+        return normalize_risk_appetite(v) if is_known_risk_appetite(v) else v
+
+
+@router.patch("/seasons/{season_id}/agent-settings")
+async def update_agent_settings(
+    season_id: str,
+    req: AgentSettingsRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    season = await _get_user_season(db, user, season_id)
+    if req.preferred_provider is not None:
+        season.preferred_provider = req.preferred_provider
+    if req.preferred_model is not None:
+        season.preferred_model = req.preferred_model.strip()
+    if req.risk_appetite is not None:
+        season.risk_appetite = req.risk_appetite
+    await db.commit()
+    return await build_season_hud(db, season)
+
+
+class CloneAgentRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=2, max_length=128)
+    preferred_provider: Literal["auto", "agy", "anthropic", "openrouter"] = "auto"
+    preferred_model: str = Field(default="", max_length=128)
+    risk_appetite: Literal["auto", "conservative", "balanced", "aggressive"] = "auto"
+
+    @field_validator("risk_appetite", mode="before")
+    @classmethod
+    def _normalize_risk(cls, v: Any) -> Any:
+        return normalize_risk_appetite(v) if is_known_risk_appetite(v) else v
+
+
+@router.post("/seasons/{season_id}/clone-agent")
+async def clone_agent(
+    season_id: str,
+    req: CloneAgentRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Competing agent: same budget, duration, loss budget and whitelist as
+    the source season; only name/model/risk differ. Max 3 live per user."""
+    source = await _get_user_season(db, user, season_id)
+    live_count = int(
+        (
+            await db.execute(
+                select(func.count(ArenaSeason.id)).where(
+                    ArenaSeason.user_id == user.id,
+                    ArenaSeason.status.in_(
+                        [SeasonStatus.ACTIVE.value, SeasonStatus.PAUSED.value]
+                    ),
+                )
+            )
+        ).scalar()
+        or 0
+    )
+    if live_count >= MAX_AGENTS_PER_USER:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Maximum {MAX_AGENTS_PER_USER} active agents per user",
+        )
+    now = utcnow()
+    # Distinct name: rollover idempotence keys on (user, name, number), so
+    # competing agents must not share a name.
+    base_name = (req.name or f"{source.name} — agent {live_count + 1}").strip()
+    existing_names = {
+        n
+        for (n,) in (
+            await db.execute(
+                select(ArenaSeason.name).where(ArenaSeason.user_id == user.id)
+            )
+        ).all()
+    }
+    name = base_name
+    suffix = 2
+    while name in existing_names:
+        name = f"{base_name} ({suffix})"
+        suffix += 1
+    clone = ArenaSeason(
+        user_id=user.id,
+        name=name[:128],
+        season_number=1,
+        mode=source.mode,
+        autopilot_enabled=source.autopilot_enabled,
+        autopilot_reset_cash_on_paper=source.autopilot_reset_cash_on_paper,
+        duration_days=source.duration_days,
+        started_at=now,
+        ends_at=now + timedelta(days=source.duration_days),
+        initial_budget_czk=source.initial_budget_czk,
+        target_benchmark=source.target_benchmark,
+        target_min_return_pct=source.target_min_return_pct,
+        max_drawdown_pct=source.max_drawdown_pct,
+        max_position_pct=source.max_position_pct,
+        max_sector_pct=source.max_sector_pct,
+        max_currency_pct=source.max_currency_pct,
+        max_risk_per_trade_pct=source.max_risk_per_trade_pct,
+        min_trade_czk=source.min_trade_czk,
+        max_trades_per_day=source.max_trades_per_day,
+        loss_budget_czk=source.loss_budget_czk,
+        risk_appetite=req.risk_appetite,
+        preferred_provider=req.preferred_provider,
+        preferred_model=req.preferred_model.strip(),
+        keep_native_currency_on_sell=source.keep_native_currency_on_sell,
+        prompt_version_id=source.prompt_version_id,
+        post_mortem_lessons=list(source.post_mortem_lessons or []),
+        rss_feeds=list(source.rss_feeds or []),
+    )
+    db.add(clone)
+    await db.flush()
+    db.add(
+        VirtualCashBalance(
+            season_id=clone.id,
+            currency="CZK",
+            amount=source.initial_budget_czk,
+            reserved_amount=Decimal("0"),
+        )
+    )
+    wl = (
+        await db.execute(
+            select(WhitelistInstrument).where(WhitelistInstrument.season_id == source.id)
+        )
+    ).scalars().all()
+    for w in wl:
+        db.add(
+            WhitelistInstrument(
+                season_id=clone.id,
+                t212_ticker=w.t212_ticker,
+                yf_ticker=w.yf_ticker,
+                display_name=w.display_name,
+                currency=w.currency,
+                sector=w.sector,
+                quantity_precision=w.quantity_precision,
+                # Unlocked user shares belong to the source agent only;
+                # copying them would let two agents sell the same shares.
+                unlocked_user_shares=Decimal("0"),
+            )
+        )
+    await db.commit()
+    await db.refresh(clone)
+    return await build_season_hud(db, clone)
+
+
+@router.get("/agents/comparison")
+async def agents_comparison(
+    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
+):
+    seasons = (
+        await db.execute(
+            select(ArenaSeason)
+            .where(
+                ArenaSeason.user_id == user.id,
+                ArenaSeason.status.in_(
+                    [SeasonStatus.ACTIVE.value, SeasonStatus.PAUSED.value]
+                ),
+            )
+            .order_by(ArenaSeason.created_at.asc())
+        )
+    ).scalars().all()
+    agents = []
+    for season in seasons:
+        hud = await build_season_hud(db, season)
+        trades = int(
+            (
+                await db.execute(
+                    select(func.count(OrderAuditLog.id)).where(
+                        OrderAuditLog.season_id == season.id,
+                        OrderAuditLog.action.in_(["BUY", "SELL", "AUTO_SL", "AUTO_TP"]),
+                        OrderAuditLog.status_code == "200",
+                    )
+                )
+            ).scalar()
+            or 0
+        )
+        evals = (
+            await db.execute(
+                select(ThesisEvaluation)
+                .join(TradeThesis, TradeThesis.id == ThesisEvaluation.thesis_id)
+                .where(TradeThesis.season_id == season.id)
+            )
+        ).scalars().all()
+        closed = [e for e in evals if e.triple_barrier_outcome in ("TP", "SL", "TIME_EXPIRED")]
+        wins = [e for e in closed if Decimal(e.realized_return_pct) > 0]
+        agents.append(
+            {
+                **hud,
+                "trades": trades,
+                "closed_theses": len(closed),
+                "win_rate_pct": (
+                    str((Decimal(len(wins)) / Decimal(len(closed)) * 100).quantize(Decimal("0.1")))
+                    if closed
+                    else None
+                ),
+            }
+        )
+    agents.sort(key=lambda a: Decimal(a["pnl_pct"]), reverse=True)
+    return {"max_agents": MAX_AGENTS_PER_USER, "agents": agents}
+
+
+class NotificationSettingsRequest(BaseModel):
+    channels: dict[str, bool] | list[str] | None = None
+    events: dict[str, bool] | list[str] | None = None
+
+
+@router.get("/settings/notifications")
+async def get_notification_settings(
+    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
+):
+    pref = await get_notification_preferences(db, user.id)
+    await db.commit()
+    return preferences_dict(pref)
+
+
+@router.put("/settings/notifications")
+async def update_notification_settings(
+    req: NotificationSettingsRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    pref = await get_notification_preferences(db, user.id)
+    channels, events = normalize_preferences(
+        req.channels if req.channels is not None else pref.channels,
+        req.events if req.events is not None else pref.events,
+    )
+    pref.channels = channels
+    pref.events = events
+    await db.commit()
+    return preferences_dict(pref)
+
+
+@router.post("/settings/notifications/test")
+async def test_notification(
+    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
+):
+    result = await notify_event(
+        db, user.id, "trade", "Test upozornění — VibeTrading Arena",
+        "Pokud tohle vidíš, kanál funguje.",
+    )
+    await db.commit()
+    return result
+
+
+@router.get("/seasons/{season_id}/diary")
+async def get_diary(
+    season_id: str,
+    day: str | None = Query(default=None),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    season = await _get_user_season(db, user, season_id)
+    parsed = None
+    if day:
+        try:
+            parsed = _date.fromisoformat(day)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="day must be YYYY-MM-DD")
+    return await build_diary(db, season, parsed)
+
+
+@router.post("/seasons/{season_id}/diary/narrative")
+async def generate_diary_narrative(
+    season_id: str,
+    day: str | None = Query(default=None),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Hybrid diary: deterministic summary always; model narrative on demand.
+
+    Without an available model/quota the deterministic version is returned
+    with the named reason instead of an error.
+    """
+    season = await _get_user_season(db, user, season_id)
+    parsed = None
+    if day:
+        try:
+            parsed = _date.fromisoformat(day)
+        except ValueError:
+            raise HTTPException(status_code=422, detail="day must be YYYY-MM-DD")
+    diary = await build_diary(db, season, parsed)
+    router_llm = LLMRouter()
+    ok, narrative, provider, model_or_error = await router_llm.generate_text(
+        db,
+        season,
+        "Jsi agent obchodní arény. Napiš stručný deníkový zápis česky, "
+        "jen z dodaných faktů, nic si nevymýšlej. Vrať JSON "
+        '{"narrative": "..."} nebo prostý text.',
+        diary["deterministic"],
+    )
+    if not ok:
+        return {**diary, "narrative_unavailable_reason": model_or_error}
+    db.add(
+        SurvivalJournal(
+            season_id=season.id,
+            entry_type="diary",
+            summary=narrative[:500],
+            hud_snapshot={
+                "date": diary["date"],
+                "deterministic": diary["deterministic"],
+                "narrative": narrative,
+                "narrative_provider": provider,
+                "narrative_model": model_or_error,
+            },
+        )
+    )
+    await db.commit()
+    return await build_diary(db, season, parsed)

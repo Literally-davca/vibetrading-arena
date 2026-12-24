@@ -90,12 +90,14 @@ async def test_prompts_are_per_user_and_system_seed_is_shared(db_session: AsyncS
     assert all(r.user_id is None for r in rows if r.version_tag == "v1")
 
 
-# --- 11: one active/paused season per user ----------------------------------
+# --- 11: up to 3 active/paused agents per user (multi-agent) ----------------
 
-async def test_second_active_season_is_409(seeded_season, db_session: AsyncSession):
-    user, _season = seeded_season  # fixture season is active
+async def test_up_to_three_active_agents_then_409(seeded_season, db_session: AsyncSession):
+    user, _season = seeded_season  # fixture season is active (agent 1)
+    await create_season(CreateSeasonRequest(name="Second arena"), user=user, db=db_session)
+    await create_season(CreateSeasonRequest(name="Third arena"), user=user, db=db_session)
     with pytest.raises(HTTPException) as exc:
-        await create_season(CreateSeasonRequest(name="Second arena"), user=user, db=db_session)
+        await create_season(CreateSeasonRequest(name="Fourth arena"), user=user, db=db_session)
     assert exc.value.status_code == 409
 
 

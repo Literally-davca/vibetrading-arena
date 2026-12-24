@@ -11,7 +11,7 @@ from typing import Any
 
 import pandas as pd
 import yfinance as yf
-from sqlalchemy import delete, select
+from sqlalchemy import delete, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -24,6 +24,7 @@ from app.db.models import (
     SurvivalJournal,
     ThesisEvaluation,
     TradeThesis,
+    VirtualPosition,
     utcnow,
 )
 
@@ -293,6 +294,9 @@ async def generate_post_mortem_lessons(db: AsyncSession, season: ArenaSeason) ->
     )
     rows = list(res.all())
     if not rows:
+        existing = [str(x) for x in (season.post_mortem_lessons or []) if str(x).strip()]
+        if existing:
+            return existing[-12:]
         return ["Z minulé sezóny nejsou uzavřené teze — drž se konzervativního řízení rizika a šetři FX poplatky."]
 
     sl_hits = [r for r in rows if r[1].triple_barrier_outcome == "SL"]
@@ -310,6 +314,13 @@ async def generate_post_mortem_lessons(db: AsyncSession, season: ArenaSeason) ->
             f"Pozor na nadměrnou sebedůvěru: {len(high_conf_losses)} ztrátových tezí mělo confidence >= 0.75 ({', '.join(tickers)})."
         )
 
+    # Keep per-closed-trade lessons recorded during the season; the season
+    # summary complements them instead of wiping what the agent learned.
+    existing = [str(x) for x in (season.post_mortem_lessons or []) if str(x).strip()]
+    merged: list[str] = []
+    for lesson in lessons + existing:
+        if lesson not in merged:
+            merged.append(lesson)
     db.add(
         SurvivalJournal(
             season_id=season.id,
@@ -319,7 +330,7 @@ async def generate_post_mortem_lessons(db: AsyncSession, season: ArenaSeason) ->
         )
     )
     await db.flush()
-    return lessons[:8]
+    return merged[:12]
 
 
 _PURE_NUMBER_RE = re.compile(r"^-?\d+(\.\d+)?$")
@@ -420,3 +431,94 @@ async def export_season_report_markdown(db: AsyncSession, season: ArenaSeason) -
             f"{ev.triple_barrier_outcome if ev else 'OPEN'} | {ev.realized_return_pct if ev else '-'} |"
         )
     return "\n".join(lines) + "\n"
+
+
+async def record_closed_trade_post_mortem(
+    db: AsyncSession,
+    season: ArenaSeason,
+    *,
+    t212_ticker: str,
+    yf_ticker: str = "",
+    sell_price: Decimal | None = None,
+    reason: str = "",
+) -> str | None:
+    """Evaluate a just-closed position against its BUY thesis and store the
+    lesson in the season post-mortem, where the next runs read it (prompt
+    builder takes the latest lessons). Returns the lesson or None when
+    there is no entry price to judge against."""
+    thesis = (
+        await db.execute(
+            select(TradeThesis)
+            .where(
+                TradeThesis.season_id == season.id,
+                TradeThesis.t212_ticker == t212_ticker,
+                TradeThesis.action == "BUY",
+                TradeThesis.executed.is_(True),
+            )
+            .order_by(desc(TradeThesis.created_at))
+        )
+    ).scalars().first()
+    position = (
+        await db.execute(
+            select(VirtualPosition).where(
+                VirtualPosition.season_id == season.id,
+                VirtualPosition.t212_ticker == t212_ticker,
+            )
+        )
+    ).scalar_one_or_none()
+
+    entry = None
+    if position is not None and Decimal(position.avg_entry_price or 0) > 0:
+        entry = Decimal(position.avg_entry_price)
+    elif thesis is not None and Decimal(thesis.entry_price or 0) > 0:
+        entry = Decimal(thesis.entry_price)
+    if entry is None or sell_price is None or Decimal(sell_price) <= 0:
+        return None
+    exit_price = Decimal(sell_price)
+    ret_pct = ((exit_price / entry - 1) * 100).quantize(Decimal("0.01"))
+    ticker = yf_ticker or (thesis.yf_ticker if thesis else t212_ticker)
+    worked = ret_pct > 0
+    confidence = Decimal(thesis.confidence) if thesis else None
+    held_days = None
+    if thesis is not None and thesis.created_at is not None:
+        created = thesis.created_at
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        held_days = max(0, (utcnow() - created).days)
+
+    verdict = "teze vyšla" if worked else "teze nevyšla"
+    parts = [
+        f"Post-mortem {ticker}: {verdict}, výnos {ret_pct} % "
+        f"(vstup {entry}, výstup {exit_price}"
+        + (f", drženo {held_days} dní" if held_days is not None else "")
+        + ")."
+    ]
+    if reason:
+        parts.append(f"Důvod uzavření: {reason[:160]}")
+    if thesis is not None and thesis.bull_case:
+        parts.append(f"Původní bull case: {str(thesis.bull_case[0])[:160]}")
+    if not worked and confidence is not None and confidence >= Decimal("0.75"):
+        parts.append(
+            f"Confidence byla {confidence} — příště u podobného setupu sniž jistotu "
+            "nebo zpřísni vstupní podmínky."
+        )
+    elif worked and thesis is not None and thesis.horizon_days and held_days is not None             and held_days > thesis.horizon_days:
+        parts.append("Zisk přišel až po horizontu teze — hlídej časový stop.")
+    elif not worked:
+        parts.append("Před dalším nákupem téhož titulu vyžaduj čerstvý katalyzátor, ne jen pokles ceny.")
+    lesson = " ".join(parts)
+
+    lessons = [str(x) for x in (season.post_mortem_lessons or []) if str(x).strip()]
+    if lesson not in lessons:
+        lessons.append(lesson)
+    season.post_mortem_lessons = lessons[-12:]
+    db.add(
+        SurvivalJournal(
+            season_id=season.id,
+            entry_type="post_mortem",
+            summary=lesson,
+            hud_snapshot={"t212_ticker": t212_ticker, "return_pct": str(ret_pct)},
+        )
+    )
+    await db.flush()
+    return lesson

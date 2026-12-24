@@ -90,6 +90,15 @@ class Settings(BaseSettings):
     split_breaker_gap_pct: float = 25.0
     log_retention_days: int = 90
 
+    # Optional SMTP for e-mail notifications. Without SMTP_HOST the e-mail
+    # channel is reported as unavailable instead of silently doing nothing.
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = ""
+    smtp_use_tls: bool = True
+
     # Internal MCP loopback URL
     internal_mcp_url: str = "http://127.0.0.1:8000/api/mcp"
 

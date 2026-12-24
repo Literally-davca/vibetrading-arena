@@ -151,6 +151,13 @@ class ArenaSeason(Base):
     risk_appetite: Mapped[str] = mapped_column(
         String(32), default="auto", server_default="auto"
     )
+    # Multi-agent: which provider/model this agent prefers. "auto" keeps the
+    # quota-driven order; a named provider is tried first, others stay as
+    # named fallback. preferred_model applies to openrouter/anthropic.
+    preferred_provider: Mapped[str] = mapped_column(
+        String(32), default="auto", server_default="auto"
+    )
+    preferred_model: Mapped[str] = mapped_column(String(128), default="", server_default="")
     keep_native_currency_on_sell: Mapped[bool] = mapped_column(Boolean, default=True)
 
     status: Mapped[str] = mapped_column(String(32), default=SeasonStatus.ACTIVE.value, index=True)
@@ -473,6 +480,24 @@ class Notification(Base):
     message: Mapped[str] = mapped_column(Text)
     is_read: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class NotificationPreference(Base):
+    """Per-user notification channels + events (in-app / Discord / e-mail)."""
+
+    __tablename__ = "notification_preferences"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    # {"in_app": true, "discord": true, "telegram": false, "email": false}
+    channels: Mapped[dict] = mapped_column(JSONVariant, default=dict)
+    # {"trade": true, "loss_budget": true, "run_failed": true}
+    events: Mapped[dict] = mapped_column(JSONVariant, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
 
 
 Index("ix_order_audit_season_created", OrderAuditLog.season_id, OrderAuditLog.created_at)

@@ -490,6 +490,31 @@ def validate_grounding(
     return True, decision, "ok"
 
 
+
+def _extract_narrative(raw: str) -> str:
+    """Diary narrative: accept {"narrative": "..."} (incl. agy envelope) or
+    plain prose. Shape tolerance only; empty stays empty."""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    try:
+        payload = json.loads(_extract_json_object(text))
+    except Exception:
+        return text
+    if isinstance(payload, dict):
+        for key in ("narrative", "text", "summary"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        structured = payload.get("structured_output")
+        if isinstance(structured, dict):
+            return _extract_narrative(json.dumps(structured))
+        response = payload.get("response")
+        if isinstance(response, str) and response.strip():
+            return _extract_narrative(response)
+    return text
+
+
 class LLMRouter:
     """Enforces 4 Antigravity quota thresholds, falls back to openrouter/free, runs hybrid Bear & Grounding Gate."""
 
@@ -507,9 +532,15 @@ class LLMRouter:
         db: AsyncSession,
         user_id: str,
         usage: AgyUsageSnapshot,
+        override: bool = False,
     ) -> tuple[bool, str]:
         if not usage.available:
             return False, f"agy unavailable: {usage.reason}"
+        if override:
+            # Manual run: internal reserve floors / bot caps are bypassed.
+            # The provider's real limit cannot be bypassed; if agy itself
+            # refuses, that error is surfaced by name.
+            return True, "manual override: internal agy reserve floors and bot caps bypassed"
 
         policy = await self.get_or_create_policy(db, user_id)
 
@@ -618,6 +649,7 @@ class LLMRouter:
         db: AsyncSession,
         user_id: str,
         priority: str = "routine",
+        override: bool = False,
     ) -> tuple[bool, str, str | None]:
         policy = await self.get_or_create_policy(db, user_id)
         cred_res = await db.execute(
@@ -648,8 +680,10 @@ class LLMRouter:
             if priority == "critical"
             else max(0, policy.openrouter_daily_limit - policy.openrouter_urgent_reserve)
         )
-        if used_today >= effective_limit:
+        if used_today >= effective_limit and not override:
             return False, f"OpenRouter daily limit reached ({used_today}/{effective_limit}, priority={priority})", None
+        if override and used_today >= effective_limit:
+            return True, "manual override: internal OpenRouter daily limit bypassed", api_key
 
         return True, "ok", api_key
 
@@ -660,6 +694,7 @@ class LLMRouter:
         user_prompt: str,
         log_context: dict[str, Any] | None = None,
         _retry_empty: bool = True,
+        model: str = "openrouter/free",
     ) -> tuple[bool, str, str]:
         """Call openrouter/free auto-router and return the CONCRETE model ID returned by OpenRouter."""
         headers = {
@@ -669,7 +704,7 @@ class LLMRouter:
             "X-Title": "VibeTrading Arena",
         }
         payload = {
-            "model": "openrouter/free",
+            "model": model or "openrouter/free",
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -771,6 +806,7 @@ class LLMRouter:
         trigger_reason: str = "",
         market_data_issue: dict[str, Any] | None = None,
         risk_profile: RiskProfile | None = None,
+        quota_override: bool = False,
         # Optional dependency injection hooks for clean unit testing
         agy_usage_fn: Callable[[str], Awaitable[AgyUsageSnapshot]] | None = None,
         agy_run_fn: Callable[..., Awaitable[tuple[bool, str, str]]] | None = None,
@@ -788,7 +824,7 @@ class LLMRouter:
                 agy_usage_fn, agy_run_fn, openrouter_fn, effective_run_kind,
                 event_sink=event_sink, run_id=run_id, focus=focus,
                 trigger_reason=trigger_reason, market_data_issue=market_data_issue,
-                anthropic_fn=anthropic_fn, risk_profile=risk_profile,
+                anthropic_fn=anthropic_fn, risk_profile=risk_profile, quota_override=quota_override,
             )
         async with lock:
             return await self._run_pipeline(
@@ -797,7 +833,7 @@ class LLMRouter:
                 agy_usage_fn, agy_run_fn, openrouter_fn, effective_run_kind,
                 event_sink=event_sink, run_id=run_id, focus=focus,
                 trigger_reason=trigger_reason, market_data_issue=market_data_issue,
-                anthropic_fn=anthropic_fn, risk_profile=risk_profile,
+                anthropic_fn=anthropic_fn, risk_profile=risk_profile, quota_override=quota_override,
             )
 
     async def _run_pipeline(
@@ -823,6 +859,7 @@ class LLMRouter:
         market_data_issue: dict[str, Any] | None = None,
         anthropic_fn: Callable[[str, str, str, str], Awaitable[tuple[bool, str, str]]] | None = None,
         risk_profile: RiskProfile | None = None,
+        quota_override: bool = False,
     ) -> RouterRunResult:
         events = event_sink if event_sink is not None else []
         pipeline_started = time.monotonic()
@@ -918,7 +955,19 @@ class LLMRouter:
                 detail=str(exc),
             )
             usage_before = AgyUsageSnapshot(available=False, reason=f"usage check failed: {exc}")
-        agy_ok, agy_reason = await self.check_agy_allowed(db, season.user_id, usage_before)
+        preferred_provider = (getattr(season, "preferred_provider", "auto") or "auto").lower()
+        preferred_model = (getattr(season, "preferred_model", "") or "").strip()
+        if quota_override:
+            record(
+                "MANUAL_QUOTA_OVERRIDE",
+                "warning",
+                detail="Manual run bypasses internal quota floors/caps/defers; "
+                "the provider's real limit still applies and its error is named.",
+                preferred_provider=preferred_provider,
+            )
+        agy_ok, agy_reason = await self.check_agy_allowed(
+            db, season.user_id, usage_before, override=quota_override
+        )
         record(
             "PROVIDER_CHECK",
             "ok" if agy_ok else "warning",
@@ -934,62 +983,59 @@ class LLMRouter:
                 else None
             ),
         )
-
-        provider = ""
-        anthropic_key: str | None = None
-        anthropic_model: str = "claude-sonnet-4-5"
-        openrouter_key: str | None = None
-
-        if agy_ok:
-            provider = "agy"
-        else:
+        ant_ok, ant_reason, anthropic_key, anthropic_model = (
+            await self.check_anthropic_allowed(db, season.user_id)
+        )
+        if preferred_provider == "anthropic" and preferred_model:
+            anthropic_model = preferred_model
+        record(
+            "PROVIDER_CHECK",
+            "ok" if ant_ok else "warning",
+            provider="anthropic",
+            allowed=ant_ok,
+            reason=ant_reason,
+            model=anthropic_model if ant_ok else None,
+        )
+        or_ok, or_reason, openrouter_key = await self.check_openrouter_allowed(
+            db, season.user_id, priority, override=quota_override
+        )
+        record(
+            "PROVIDER_CHECK",
+            "ok" if or_ok else "warning",
+            provider="openrouter",
+            allowed=or_ok,
+            reason=or_reason,
+        )
+        allowed = {"agy": agy_ok, "anthropic": ant_ok, "openrouter": or_ok}
+        order = ["agy", "anthropic", "openrouter"]
+        if preferred_provider in order:
+            order = [preferred_provider] + [p for p in order if p != preferred_provider]
+        provider = next((p for p in order if allowed[p]), "")
+        if not provider:
             policy = await self.get_or_create_policy(db, season.user_id)
-            if priority == "critical" and policy.critical_fallback_mode == "DEFER":
+            if (
+                priority == "critical"
+                and policy.critical_fallback_mode == "DEFER"
+                and not quota_override
+            ):
                 return await self._defer_run(
-                    db,
-                    season,
-                    f"Critical DEFER: {agy_reason}",
-                    usage_before.window_5h_reset_at,
-                    dry_run,
-                    events=events,
-                    base_fields=base_fields,
-                    focus=focus,
+                    db, season, f"Critical DEFER: {agy_reason}",
+                    usage_before.window_5h_reset_at, dry_run,
+                    events=events, base_fields=base_fields, focus=focus,
                 )
-
-            ant_ok, ant_reason, anthropic_key, anthropic_model = await self.check_anthropic_allowed(db, season.user_id)
-            record(
-                "PROVIDER_CHECK",
-                "ok" if ant_ok else "warning",
-                provider="anthropic",
-                allowed=ant_ok,
-                reason=ant_reason,
-                model=anthropic_model if ant_ok else None,
+            return await self._defer_run(
+                db, season,
+                f"All providers exhausted (agy: {agy_reason}; anthropic: {ant_reason}; openrouter: {or_reason})",
+                usage_before.window_5h_reset_at, dry_run,
+                events=events, base_fields=base_fields, focus=focus,
             )
-            if ant_ok:
-                provider = "anthropic"
-            else:
-                or_ok, or_reason, openrouter_key = await self.check_openrouter_allowed(db, season.user_id, priority)
-                record(
-                    "PROVIDER_CHECK",
-                    "ok" if or_ok else "warning",
-                    provider="openrouter",
-                    allowed=or_ok,
-                    reason=or_reason,
-                )
-                if or_ok:
-                    provider = "openrouter"
-                else:
-                    return await self._defer_run(
-                        db,
-                        season,
-                        f"All providers exhausted (agy: {agy_reason}; anthropic: {ant_reason}; openrouter: {or_reason})",
-                        usage_before.window_5h_reset_at,
-                        dry_run,
-                        events=events,
-                        base_fields=base_fields,
-                        focus=focus,
-                    )
-        record("PROVIDER_SELECTED", provider=provider)
+        record(
+            "PROVIDER_SELECTED",
+            provider=provider,
+            preferred_provider=preferred_provider,
+            preferred_model=preferred_model or None,
+            quota_override=quota_override,
+        )
 
         # Authoritative yf -> t212 mapping for the Grounding Gate
         wl_res = await db.execute(
@@ -1063,6 +1109,9 @@ class LLMRouter:
                                 "call_kind": call_kind,
                                 "run_kind": run_kind,
                             },
+                            model=preferred_model
+                            if preferred_provider == "openrouter" and preferred_model
+                            else "openrouter/free",
                         )
                     else:
                         ok, out, model = await or_exec(openrouter_key, sys_p, usr_p)
@@ -1374,6 +1423,89 @@ class LLMRouter:
             raw_outputs=raw_outputs,
             events=events,
         )
+
+    async def generate_text(
+        self,
+        db: AsyncSession,
+        season: ArenaSeason,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        call_kind: str = "diary_narrative",
+    ) -> tuple[bool, str, str, str]:
+        """One plain-text model call (diary narrative) with its own contract.
+
+        Returns (ok, text, provider, model_or_error). Provider selection
+        honours the season preference and internal quotas; when nothing is
+        available the caller falls back to the deterministic text and names
+        this reason. The call is quota-logged like every other model call.
+        """
+        preferred = (getattr(season, "preferred_provider", "auto") or "auto").lower()
+        preferred_model = (getattr(season, "preferred_model", "") or "").strip()
+        order = ["agy", "anthropic", "openrouter"]
+        if preferred in order:
+            order = [preferred] + [p for p in order if p != preferred]
+        reasons: list[str] = []
+        usage = await get_agy_usage(season.user_id)
+        for provider in order:
+            ok = False
+            out = ""
+            model = ""
+            if provider == "agy":
+                allowed, reason = await self.check_agy_allowed(db, season.user_id, usage)
+                if not allowed:
+                    reasons.append(f"agy: {reason}")
+                    continue
+                schema = {
+                    "type": "object",
+                    "properties": {"narrative": {"type": "string"}},
+                    "required": ["narrative"],
+                }
+                ok, out, model = await run_agy_headless(
+                    user_id=season.user_id,
+                    prompt=f"{system_prompt}\n\n{user_prompt}",
+                    mcp_token="",
+                    json_schema=schema,
+                )
+                if ok:
+                    out = _extract_narrative(out)
+            elif provider == "anthropic":
+                allowed, reason, key, model_name = await self.check_anthropic_allowed(
+                    db, season.user_id
+                )
+                if not allowed or key is None:
+                    reasons.append(f"anthropic: {reason}")
+                    continue
+                if preferred == "anthropic" and preferred_model:
+                    model_name = preferred_model
+                ok, out, model = await self._call_anthropic(key, model_name, system_prompt, user_prompt)
+                if ok:
+                    out = _extract_narrative(out)
+            else:
+                allowed, reason, key = await self.check_openrouter_allowed(db, season.user_id)
+                if not allowed or key is None:
+                    reasons.append(f"openrouter: {reason}")
+                    continue
+                ok, out, model = await self._call_openrouter_free(
+                    key,
+                    system_prompt,
+                    user_prompt,
+                    model=preferred_model if preferred == "openrouter" and preferred_model else "openrouter/free",
+                )
+                if ok:
+                    out = _extract_narrative(out)
+            try:
+                await self._log_quota_call(
+                    db, season.user_id, provider, model, "routine",
+                    usage, get_agy_usage, call_kind, "live",
+                )
+            except Exception:
+                await db.rollback()
+            if ok and out.strip():
+                return True, out.strip(), provider, model
+            reasons.append(f"{provider}: {out or model or 'empty response'}")
+        return False, "", "", "; ".join(reasons) or "no provider available"
+
 
     async def _log_quota_call(
         self,

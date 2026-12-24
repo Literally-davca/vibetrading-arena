@@ -886,7 +886,7 @@ export function SettingsPanel({
 
       {/* 5. Prompt Versions */}
       <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
-        <h2 className="text-sm font-semibold">Verzování systémových promptů (`prompt_versions`)</h2>
+        <h2 className="text-sm font-semibold">Verze systémových promptů</h2>
         <div className="flex flex-wrap gap-2 text-xs">
           {promptVersions.map((pv) => (
             <span key={pv.id} className="px-2.5 py-1 rounded bg-slate-950 border border-slate-700 font-mono text-emerald-300">

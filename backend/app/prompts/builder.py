@@ -97,7 +97,7 @@ async def build_hygienic_context(
     )
     weekly = weekly_res.scalar_one_or_none()
 
-    lessons = (season.post_mortem_lessons or [])[:8]
+    lessons = (season.post_mortem_lessons or [])[-8:]
 
     # Separate untrusted news from numeric snapshots so delimiters strictly wrap news only
     clean_snapshots = []

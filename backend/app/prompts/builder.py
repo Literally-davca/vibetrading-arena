@@ -10,6 +10,7 @@ from decimal import Decimal
 
 from app.db.models import ArenaSeason, PromptVersion, SurvivalJournal
 from app.risk_policy import LossBudgetState, risk_context_cs
+from app.strategy import strategy_prompt_cs
 
 DEFAULT_SYSTEM_PROMPT_V1 = """Jsi autonomní analytik a portfolio manažer v aplikaci VibeTrading Arena.
 Pravidlo vrstev: Veškerou matematiku (indikátory, FX, risk limity) počítá Python. Ty řešíš syntézu dat, tvorbu tezí, oponenturu a správu 0-tokenových hlídačů přes MCP.
@@ -152,6 +153,16 @@ async def build_hygienic_context(
             remaining_czk=Decimal(str(hud.get("loss_budget_remaining_czk") or "0")),
         )
     parts.extend([risk_context_cs(season, budget_state, hud.get("risk_derivation")), ""])
+    parts.extend([
+        strategy_prompt_cs(getattr(season, "strategy", "balanced")),
+        (
+            "Snapshoty obsahují doporučení, ne pravidla: recommended_position_czk je "
+            "doporučená velikost pozice podle volatility (klidnější titul = větší) a "
+            "liquidity_warning varuje před nízkým objemem. Rozhodnutí je tvoje a "
+            "tvrdé limity hlídá guard; když doporučení porušíš, stručně zdůvodni proč."
+        ),
+        "",
+    ])
     parts.extend(
         [
         "=== ARENA HUD ===",

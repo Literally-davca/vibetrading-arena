@@ -15,7 +15,7 @@ import {
   TrendingDown,
   TrendingUp,
 } from "lucide-react";
-import { apiFetch, SeasonHud } from "../api/client";
+import { apiFetch, MarketSnapshot, SeasonHud } from "../api/client";
 import { Badge, EmptyState, JsonBlock, Section } from "./ui";
 
 /*
@@ -205,6 +205,96 @@ function CaseList({ items, empty }: { items?: unknown[]; empty: string }) {
         <li key={i}>{typeof it === "string" ? it : JSON.stringify(it)}</li>
       ))}
     </ul>
+  );
+}
+
+const fmtSnapNum = (v: unknown, digits = 2) =>
+  v === null || v === undefined || v === "" || Number.isNaN(Number(v))
+    ? "—"
+    : Number(v).toLocaleString("cs-CZ", {
+        minimumFractionDigits: digits,
+        maximumFractionDigits: digits,
+      });
+
+/**
+ * Market snapshots as readable cards. Liquidity / position-size hints are
+ * recommendations for the agent, not hard rules — labelled as such.
+ * Falls back to raw JSON for shapes we do not recognise.
+ */
+function MarketSnapshots({ value }: { value: unknown }) {
+  const [showRaw, setShowRaw] = useState(false);
+  const rows = (Array.isArray(value) ? value : []) as MarketSnapshot[];
+  const recognised = rows.length > 0 && rows.every((r) => r && typeof r === "object");
+  if (!recognised) return <JsonBlock value={value} maxHeight="max-h-96" />;
+  return (
+    <div className="space-y-2">
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+        {rows.map((r, i) => {
+          const ticker = r.yf_ticker || r.ticker || `#${i + 1}`;
+          const price = r.price ?? r.current_price ?? r.close;
+          return (
+            <div key={`${ticker}-${i}`} className="rounded-xl border border-line bg-inset p-3">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <span className="text-xs font-semibold text-ink">{String(ticker)}</span>
+                <span className="font-mono-num text-xs font-bold text-ink">
+                  {fmtSnapNum(price)}
+                  {r.change_pct != null && (
+                    <span
+                      className={`ml-1.5 ${Number(r.change_pct) >= 0 ? "text-emerald-400" : "text-rose-400"}`}
+                    >
+                      {Number(r.change_pct) >= 0 ? "+" : ""}
+                      {fmtSnapNum(r.change_pct)} %
+                    </span>
+                  )}
+                </span>
+              </div>
+              <dl className="mt-1.5 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11px] text-muted">
+                {r.rsi_14 != null && (
+                  <div className="flex justify-between gap-2">
+                    <dt>RSI</dt>
+                    <dd className="font-mono-num text-ink-2">{fmtSnapNum(r.rsi_14, 1)}</dd>
+                  </div>
+                )}
+                {r.volatility_pct != null && (
+                  <div className="flex justify-between gap-2">
+                    <dt>Volatilita</dt>
+                    <dd className="font-mono-num text-ink-2">{fmtSnapNum(r.volatility_pct)} %</dd>
+                  </div>
+                )}
+                {r.volume != null && (
+                  <div className="flex justify-between gap-2">
+                    <dt>Objem</dt>
+                    <dd className="font-mono-num text-ink-2">{fmtSnapNum(r.volume, 0)}</dd>
+                  </div>
+                )}
+                {r.avg_volume != null && (
+                  <div className="flex justify-between gap-2">
+                    <dt>Prům. objem</dt>
+                    <dd className="font-mono-num text-ink-2">{fmtSnapNum(r.avg_volume, 0)}</dd>
+                  </div>
+                )}
+              </dl>
+              {(r.recommended_position_czk != null || r.liquidity_warning) && (
+                <p className="mt-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[11px] text-amber-300">
+                  Doporučení (není pravidlo):
+                  {r.recommended_position_czk != null &&
+                    ` velikost pozice ${fmtSnapNum(r.recommended_position_czk, 0)} Kč`}
+                  {r.liquidity_warning && ` · ${r.liquidity_warning}`}
+                </p>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      <button
+        type="button"
+        onClick={() => setShowRaw((v) => !v)}
+        className="text-[11px] font-medium text-muted hover:text-accent"
+      >
+        {showRaw ? "Skrýt surová data" : "Zobrazit surová data"}
+      </button>
+      {showRaw && <JsonBlock value={value} maxHeight="max-h-96" />}
+    </div>
   );
 }
 
@@ -411,7 +501,7 @@ function RunDetail({
             {run.marketSnapshots != null && (
               <div>
                 <h4 className="mb-1.5 text-xs font-semibold text-ink">Ceny akcií</h4>
-                <JsonBlock value={run.marketSnapshots} maxHeight="max-h-96" />
+                <MarketSnapshots value={run.marketSnapshots} />
               </div>
             )}
             {run.messages != null && (

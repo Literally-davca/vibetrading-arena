@@ -25,6 +25,7 @@ from app.db.models import (
     QuotaUsageLog,
     ScheduledWakeup,
     TradeThesis,
+    UserModelRouting,
     WhitelistInstrument,
     utcnow,
 )
@@ -34,6 +35,203 @@ from app.risk_policy import RiskProfile, derive_risk_profile, profile_for
 from app.prompts.builder import DEFAULT_DEVIL_ADVOCATE_PROMPT_V1
 
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Providers and per-action model routing
+#
+# Every model call belongs to one action. The user may assign a primary
+# provider/model (plus a fallback) per action and one global fallback; the
+# call chain is: action primary -> action fallback -> global fallback ->
+# the historical order (season preferred_provider first, then
+# agy/anthropic/openrouter/nvidia/groq/zai). Provider "auto" means "no
+# explicit choice" and is skipped in the explicit stages. When a call
+# fails (ok=False) the next candidate in the chain is tried and a
+# PROVIDER_FALLBACK event names the reason.
+# ---------------------------------------------------------------------------
+
+#: Historical/default provider order (preferred_provider moves to front).
+DEFAULT_PROVIDER_ORDER = ["agy", "anthropic", "openrouter", "nvidia", "groq", "zai"]
+
+#: Providers the user can pick in an assignment ("auto" = no explicit pick).
+ROUTING_PROVIDERS = ["auto", *DEFAULT_PROVIDER_ORDER]
+
+#: OpenAI-compatible chat/completions providers (Bearer api_key).
+#: endpoint/default_model/key_url verified 2026-12-25.
+OPENAI_COMPATIBLE_PROVIDERS: dict[str, dict[str, str]] = {
+    "nvidia": {
+        "label": "NVIDIA",
+        "endpoint": "https://integrate.api.nvidia.com/v1/chat/completions",
+        "default_model": "z-ai/glm-5.3-flash",
+        "key_url": "https://build.nvidia.com",
+    },
+    "groq": {
+        "label": "Groq",
+        "endpoint": "https://api.groq.com/openai/v1/chat/completions",
+        "default_model": "openai/gpt-oss-120b",
+        "key_url": "https://console.groq.com/keys",
+    },
+    "zai": {
+        "label": "z.ai",
+        "endpoint": "https://api.z.ai/api/paas/v4/chat/completions",
+        "default_model": "glm-4.7-flash",
+        "key_url": "https://z.ai/manage-apikey/apikey-list",
+    },
+}
+
+#: Provider metadata for the settings UI. ``key_url`` is where the user
+#: creates the API key ("" = no API key, e.g. the agy login).
+PROVIDER_METADATA: dict[str, dict[str, str]] = {
+    "agy": {"label": "Antigravity (agy)", "default_model": "", "key_url": ""},
+    "anthropic": {
+        "label": "Anthropic",
+        "default_model": "claude-sonnet-4-5",
+        "key_url": "",
+    },
+    "openrouter": {
+        "label": "OpenRouter",
+        "default_model": "openrouter/free",
+        "key_url": "",
+    },
+    **{
+        provider: {
+            "label": meta["label"],
+            "default_model": meta["default_model"],
+            "key_url": meta["key_url"],
+        }
+        for provider, meta in OPENAI_COMPATIBLE_PROVIDERS.items()
+    },
+}
+
+#: Actions a model can be assigned to, with plain-Czech guidance for the UI.
+MODEL_ACTIONS: list[dict[str, Any]] = [
+    {
+        "id": "decision",
+        "label_cs": "Rozhodnutí agenta",
+        "recommendation_cs": (
+            "Hlavní rozhodování o obchodech — sem patří silný model. "
+            "Doporučeno agy, Anthropic nebo NVIDIA."
+        ),
+        "recommended_providers": ["agy", "anthropic", "nvidia"],
+    },
+    {
+        "id": "devil_advocate",
+        "label_cs": "Ďáblův advokát (kritika nákupu)",
+        "recommendation_cs": (
+            "Kritizuje navržený nákup. Ideálně jiný model než u rozhodnutí, "
+            "ať kritika není od stejného modelu, který obchod navrhl."
+        ),
+        "recommended_providers": ["agy", "anthropic", "nvidia", "groq"],
+    },
+    {
+        "id": "diary_narrative",
+        "label_cs": "Deníkový zápis",
+        "recommendation_cs": (
+            "Jen převypráví hotová fakta do deníku — stačí levný a rychlý "
+            "model, třeba Groq, z.ai nebo OpenRouter."
+        ),
+        "recommended_providers": ["groq", "zai", "openrouter"],
+    },
+    {
+        "id": "post_mortem",
+        "label_cs": "Poučení po sezóně (post-mortem)",
+        "recommendation_cs": (
+            "Shrnutí poučení na konci — stačí levný model, třeba Groq, "
+            "z.ai nebo OpenRouter."
+        ),
+        "recommended_providers": ["groq", "zai", "openrouter"],
+    },
+]
+
+MODEL_ACTION_IDS = [action["id"] for action in MODEL_ACTIONS]
+
+
+def normalize_model_choice(raw: Any) -> dict[str, str]:
+    """One {"provider", "model"} choice; unknown/garbage becomes auto.
+
+    Stored routing JSON is user data from the DB — never trust its shape.
+    An unknown provider must not silently route somewhere unexpected, so
+    it degrades to "auto" (the historical order), never to a guess.
+    """
+    if not isinstance(raw, dict):
+        return {"provider": "auto", "model": ""}
+    provider = str(raw.get("provider") or "auto").strip().lower()
+    if provider not in ROUTING_PROVIDERS:
+        provider = "auto"
+    model = str(raw.get("model") or "").strip()[:128]
+    return {"provider": provider, "model": model}
+
+
+def normalize_assignments(raw: Any) -> dict[str, dict[str, dict[str, str]]]:
+    """All four actions, each {"primary": choice, "fallback": choice}."""
+    raw = raw if isinstance(raw, dict) else {}
+    assignments: dict[str, dict[str, dict[str, str]]] = {}
+    for action_id in MODEL_ACTION_IDS:
+        entry = raw.get(action_id)
+        entry = entry if isinstance(entry, dict) else {}
+        assignments[action_id] = {
+            "primary": normalize_model_choice(entry.get("primary")),
+            "fallback": normalize_model_choice(entry.get("fallback")),
+        }
+    return assignments
+
+
+def resolve_routing_chain(
+    action: str,
+    assignments: Any,
+    global_fallback: Any,
+    preferred_provider: str = "auto",
+    preferred_model: str = "",
+) -> list[dict[str, str]]:
+    """Ordered candidates for one action: [{provider, model, source}].
+
+    Chain: action primary -> action fallback -> global fallback ->
+    historical order (preferred_provider first). "auto" choices are
+    skipped in the explicit stages (the historical order at the end is
+    what auto means). Duplicates collapse by (provider, model), so the
+    same provider with a different model stays as its own candidate.
+    ``preferred_model`` fills an empty model for the preferred provider
+    (agy ignores model names — it always runs its own default).
+    """
+    normalized = normalize_assignments(assignments)
+    entry = normalized.get(action) or {
+        "primary": {"provider": "auto", "model": ""},
+        "fallback": {"provider": "auto", "model": ""},
+    }
+    preferred = (preferred_provider or "auto").strip().lower()
+    if preferred not in DEFAULT_PROVIDER_ORDER:
+        preferred = "auto"
+    preferred_model = (preferred_model or "").strip()[:128]
+
+    staged: list[tuple[dict[str, str], str]] = [
+        (entry["primary"], "assignment_primary"),
+        (entry["fallback"], "assignment_fallback"),
+        (normalize_model_choice(global_fallback), "global_fallback"),
+    ]
+    default_order = list(DEFAULT_PROVIDER_ORDER)
+    if preferred != "auto":
+        default_order = [preferred] + [p for p in default_order if p != preferred]
+    staged.extend(
+        ({"provider": provider, "model": ""}, "default_order")
+        for provider in default_order
+    )
+
+    chain: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for choice, source in staged:
+        provider = choice["provider"]
+        if provider == "auto":
+            continue
+        model = choice["model"]
+        if not model and provider == preferred and preferred_model:
+            model = preferred_model
+        if provider == "agy":
+            model = ""
+        key = (provider, model)
+        if key in seen:
+            continue
+        seen.add(key)
+        chain.append({"provider": provider, "model": model, "source": source})
+    return chain
 
 # Per-(user_id, season_id) lock for mutating agent runs
 _SEASON_RUN_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
@@ -303,6 +501,9 @@ class RouterRunResult:
     model_used: str = ""
     decision: AgentDecisionSchema | None = None
     devil_advocate: DevilAdvocateSchema | None = None
+    # Provider that actually reviewed the BUY (may differ from `provider`,
+    # which is the decision provider, when devil_advocate is routed else).
+    devil_provider: str = ""
     grounding_status: str = GroundingStatus.PASSED.value
     grounding_notes: str = ""
     raw_outputs: list[str] = field(default_factory=list)
@@ -787,6 +988,173 @@ class LLMRouter:
             )
             return False, "", f"OpenRouter error: {exc}"
 
+    async def check_openai_compatible_allowed(
+        self,
+        db: AsyncSession,
+        user_id: str,
+        provider: str,
+    ) -> tuple[bool, str, str | None, str]:
+        """(allowed, reason, api_key, model) for nvidia/groq/zai.
+
+        A missing key is unavailable with a named reason (where to get
+        the key), never a silent zero. The model comes from the stored
+        credential payload when set, else the provider default; an
+        action assignment overrides it at call time.
+        """
+        meta = OPENAI_COMPATIBLE_PROVIDERS[provider]
+        cred_res = await db.execute(
+            select(EncryptedCredential).where(
+                EncryptedCredential.user_id == user_id,
+                EncryptedCredential.provider == provider,
+            )
+        )
+        cred = cred_res.scalar_one_or_none()
+        if cred is None:
+            return (
+                False,
+                f"{meta['label']} API key not configured "
+                f"(add it in Settings; create a key at {meta['key_url']})",
+                None,
+                meta["default_model"],
+            )
+        payload = decrypt_secret_dict(cred.encrypted_payload)
+        api_key = str(payload.get("api_key") or "").strip()
+        model = str(payload.get("model") or "").strip() or meta["default_model"]
+        if not api_key:
+            return False, f"Empty {meta['label']} API key", None, model
+        return True, "ok", api_key, model
+
+    async def _call_openai_compatible(
+        self,
+        provider: str,
+        api_key: str,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+        log_context: dict[str, Any] | None = None,
+    ) -> tuple[bool, str, str]:
+        """One chat/completions call (nvidia/groq/zai).
+
+        Returns (ok, text, concrete_model); on failure (False, "",
+        named_reason). HTTP errors and empty content (with the model's
+        finish_reason) are named, and the api_key is redacted from every
+        detail/log line — it must never reach the log.
+        """
+        meta = OPENAI_COMPATIBLE_PROVIDERS[provider]
+        label = meta["label"]
+        model = (model or "").strip() or meta["default_model"]
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.2,
+            # Same budget as OpenRouter: reasoning models must not burn
+            # the whole answer budget on hidden thinking.
+            "max_tokens": 4000,
+        }
+        started = time.monotonic()
+        context = log_context or {}
+
+        def _redact(text: str) -> str:
+            return text.replace(api_key, "<redacted>") if api_key else text
+
+        try:
+            async with httpx.AsyncClient(timeout=90.0) as client:
+                resp = await client.post(meta["endpoint"], headers=headers, json=payload)
+                duration_ms = round((time.monotonic() - started) * 1000)
+                if resp.status_code >= 400:
+                    detail = _redact(resp.text[:500])
+                    log_event(
+                        logger,
+                        "MODEL_HTTP_RESPONSE",
+                        "error",
+                        provider=provider,
+                        model=model,
+                        http_status=resp.status_code,
+                        duration_ms=duration_ms,
+                        detail=detail,
+                        **context,
+                    )
+                    return False, "", f"{label} HTTP {resp.status_code}: {detail[:200]}"
+                data = resp.json()
+                concrete_model = str(data.get("model") or model)
+                choice = (data.get("choices") or [{}])[0]
+                if not isinstance(choice, dict):
+                    choice = {}
+                message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+                raw_content = message.get("content")
+                if isinstance(raw_content, list):
+                    # Some providers return content parts instead of a string.
+                    content = "".join(
+                        str(part.get("text", ""))
+                        for part in raw_content
+                        if isinstance(part, dict)
+                    ).strip()
+                else:
+                    content = str(raw_content or "").strip()
+                usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                log_event(
+                    logger,
+                    "MODEL_HTTP_RESPONSE",
+                    "ok" if content else "warning",
+                    provider=provider,
+                    model=concrete_model,
+                    http_status=resp.status_code,
+                    duration_ms=duration_ms,
+                    finish_reason=choice.get("finish_reason"),
+                    response_id=data.get("id"),
+                    prompt_tokens=usage.get("prompt_tokens"),
+                    completion_tokens=usage.get("completion_tokens"),
+                    total_tokens=usage.get("total_tokens"),
+                    output=text_fingerprint(content),
+                    **context,
+                )
+                if not content:
+                    return False, "", (
+                        f"{label} returned empty content "
+                        f"(model={concrete_model}, "
+                        f"finish_reason={choice.get('finish_reason')})"
+                    )
+                return True, content, concrete_model
+        except Exception as exc:
+            detail = _redact(str(exc))
+            log_event(
+                logger,
+                "MODEL_HTTP_RESPONSE",
+                "error",
+                provider=provider,
+                model=model,
+                duration_ms=round((time.monotonic() - started) * 1000),
+                error_type=type(exc).__name__,
+                detail=detail,
+                **context,
+            )
+            return False, "", f"{label} error: {detail}"
+
+    async def get_model_routing(
+        self, db: AsyncSession, user_id: str
+    ) -> tuple[dict[str, dict[str, dict[str, str]]], dict[str, str]]:
+        """(assignments, global_fallback) for a user, normalized.
+
+        No stored row = all-auto, i.e. exactly the historical behaviour.
+        """
+        res = await db.execute(
+            select(UserModelRouting).where(UserModelRouting.user_id == user_id)
+        )
+        row = res.scalar_one_or_none()
+        if row is None:
+            return normalize_assignments(None), normalize_model_choice(None)
+        return (
+            normalize_assignments(row.assignments),
+            normalize_model_choice(row.global_fallback),
+        )
+
     async def execute_agent_decision(
         self,
         db: AsyncSession,
@@ -812,6 +1180,7 @@ class LLMRouter:
         agy_run_fn: Callable[..., Awaitable[tuple[bool, str, str]]] | None = None,
         anthropic_fn: Callable[[str, str, str, str], Awaitable[tuple[bool, str, str]]] | None = None,
         openrouter_fn: Callable[[str, str, str], Awaitable[tuple[bool, str, str]]] | None = None,
+        openai_compatible_fn: Callable[[str, str, str, str, str], Awaitable[tuple[bool, str, str]]] | None = None,
     ) -> RouterRunResult:
         # dry-run/replay still call the real provider, so they are logged and
         # counted like any other call, only marked with their run_kind.
@@ -825,6 +1194,7 @@ class LLMRouter:
                 event_sink=event_sink, run_id=run_id, focus=focus,
                 trigger_reason=trigger_reason, market_data_issue=market_data_issue,
                 anthropic_fn=anthropic_fn, risk_profile=risk_profile, quota_override=quota_override,
+                openai_compatible_fn=openai_compatible_fn,
             )
         async with lock:
             return await self._run_pipeline(
@@ -834,6 +1204,7 @@ class LLMRouter:
                 event_sink=event_sink, run_id=run_id, focus=focus,
                 trigger_reason=trigger_reason, market_data_issue=market_data_issue,
                 anthropic_fn=anthropic_fn, risk_profile=risk_profile, quota_override=quota_override,
+                openai_compatible_fn=openai_compatible_fn,
             )
 
     async def _run_pipeline(
@@ -860,6 +1231,7 @@ class LLMRouter:
         anthropic_fn: Callable[[str, str, str, str], Awaitable[tuple[bool, str, str]]] | None = None,
         risk_profile: RiskProfile | None = None,
         quota_override: bool = False,
+        openai_compatible_fn: Callable[[str, str, str, str, str], Awaitable[tuple[bool, str, str]]] | None = None,
     ) -> RouterRunResult:
         events = event_sink if event_sink is not None else []
         pipeline_started = time.monotonic()
@@ -965,9 +1337,22 @@ class LLMRouter:
                 "the provider's real limit still applies and its error is named.",
                 preferred_provider=preferred_provider,
             )
+        assignments, global_fallback = await self.get_model_routing(db, season.user_id)
+        # Providers named explicitly somewhere (assignment / global fallback /
+        # season preference): their check is always recorded, so a missing
+        # key for a provider the user actually picked is named in the trace.
+        # Unconfigured optional providers stay silent, as before.
+        referenced = {preferred_provider, global_fallback["provider"]}
+        for _entry in assignments.values():
+            referenced.add(_entry["primary"]["provider"])
+            referenced.add(_entry["fallback"]["provider"])
+
+        # provider -> {allowed, reason, key, model(credential/default)}
+        provider_info: dict[str, dict[str, Any]] = {}
         agy_ok, agy_reason = await self.check_agy_allowed(
             db, season.user_id, usage_before, override=quota_override
         )
+        provider_info["agy"] = {"allowed": agy_ok, "reason": agy_reason, "key": None, "model": ""}
         record(
             "PROVIDER_CHECK",
             "ok" if agy_ok else "warning",
@@ -986,8 +1371,10 @@ class LLMRouter:
         ant_ok, ant_reason, anthropic_key, anthropic_model = (
             await self.check_anthropic_allowed(db, season.user_id)
         )
-        if preferred_provider == "anthropic" and preferred_model:
-            anthropic_model = preferred_model
+        provider_info["anthropic"] = {
+            "allowed": ant_ok, "reason": ant_reason,
+            "key": anthropic_key, "model": anthropic_model,
+        }
         record(
             "PROVIDER_CHECK",
             "ok" if ant_ok else "warning",
@@ -999,6 +1386,10 @@ class LLMRouter:
         or_ok, or_reason, openrouter_key = await self.check_openrouter_allowed(
             db, season.user_id, priority, override=quota_override
         )
+        provider_info["openrouter"] = {
+            "allowed": or_ok, "reason": or_reason,
+            "key": openrouter_key, "model": "openrouter/free",
+        }
         record(
             "PROVIDER_CHECK",
             "ok" if or_ok else "warning",
@@ -1006,11 +1397,34 @@ class LLMRouter:
             allowed=or_ok,
             reason=or_reason,
         )
-        allowed = {"agy": agy_ok, "anthropic": ant_ok, "openrouter": or_ok}
-        order = ["agy", "anthropic", "openrouter"]
-        if preferred_provider in order:
-            order = [preferred_provider] + [p for p in order if p != preferred_provider]
-        provider = next((p for p in order if allowed[p]), "")
+        for _provider in OPENAI_COMPATIBLE_PROVIDERS:
+            _ok, _reason, _key, _model = await self.check_openai_compatible_allowed(
+                db, season.user_id, _provider
+            )
+            provider_info[_provider] = {
+                "allowed": _ok, "reason": _reason, "key": _key, "model": _model,
+            }
+            if _ok or _provider in referenced:
+                record(
+                    "PROVIDER_CHECK",
+                    "ok" if _ok else "warning",
+                    provider=_provider,
+                    allowed=_ok,
+                    reason=_reason,
+                    model=_model if _ok else None,
+                )
+
+        def _chain(action: str) -> list[dict[str, str]]:
+            return resolve_routing_chain(
+                action, assignments, global_fallback,
+                preferred_provider, preferred_model,
+            )
+
+        decision_chain = _chain("decision")
+        provider = next(
+            (c["provider"] for c in decision_chain if provider_info[c["provider"]]["allowed"]),
+            "",
+        )
         if not provider:
             policy = await self.get_or_create_policy(db, season.user_id)
             if (
@@ -1023,15 +1437,24 @@ class LLMRouter:
                     usage_before.window_5h_reset_at, dry_run,
                     events=events, base_fields=base_fields, focus=focus,
                 )
+            exhausted = "; ".join(
+                f"{name}: {provider_info[name]['reason']}"
+                for name in DEFAULT_PROVIDER_ORDER
+            )
             return await self._defer_run(
                 db, season,
-                f"All providers exhausted (agy: {agy_reason}; anthropic: {ant_reason}; openrouter: {or_reason})",
+                f"All providers exhausted ({exhausted})",
                 usage_before.window_5h_reset_at, dry_run,
                 events=events, base_fields=base_fields, focus=focus,
             )
         record(
             "PROVIDER_SELECTED",
             provider=provider,
+            action="decision",
+            chain=[
+                f"{c['provider']}:{c['model']}" if c["model"] else c["provider"]
+                for c in decision_chain
+            ],
             preferred_provider=preferred_provider,
             preferred_model=preferred_model or None,
             quota_override=quota_override,
@@ -1043,7 +1466,8 @@ class LLMRouter:
         )
         whitelist_by_yf = {w.yf_ticker: w.t212_ticker for w in wl_res.scalars().all()}
 
-        async def _invoke(
+        async def _invoke_one(
+            candidate: dict[str, str],
             sys_p: str,
             usr_p: str,
             call_kind: str,
@@ -1055,24 +1479,30 @@ class LLMRouter:
             do dry-run/replay calls; all of them are counted (dry-run/replay
             rows are marked in model_used so they can be reported separately).
             """
+            call_provider = candidate["provider"]
+            info = provider_info[call_provider]
+            # Assignment model wins, then the credential/default model.
+            effective_model = candidate["model"] or info["model"]
             call_started = time.monotonic()
             record(
                 "MODEL_CALL_STARTED",
-                provider=provider,
+                provider=call_provider,
                 call_kind=call_kind,
+                model=effective_model or None,
+                source=candidate["source"],
                 system_prompt=text_fingerprint(sys_p),
                 user_prompt=text_fingerprint(usr_p),
             )
             try:
                 usage_before_call = (
-                    await usage_fn(season.user_id) if provider == "agy" else usage_before
+                    await usage_fn(season.user_id) if call_provider == "agy" else usage_before
                 )
             except Exception as exc:
                 usage_before_call = usage_before
                 record(
                     "AGY_USAGE_CHECK",
                     "warning",
-                    provider=provider,
+                    provider=call_provider,
                     call_kind=call_kind,
                     error_type=type(exc).__name__,
                     detail=str(exc),
@@ -1082,7 +1512,7 @@ class LLMRouter:
             model = ""
             call_error = ""
             try:
-                if provider == "agy":
+                if call_provider == "agy":
                     ok, out, model = await agy_exec(
                         user_id=season.user_id,
                         prompt=f"{sys_p}\n\n{usr_p}",
@@ -1093,14 +1523,14 @@ class LLMRouter:
                         # so every BUY was defensively rejected.
                         json_schema=json_schema or AgentDecisionSchema.model_json_schema(),
                     )
-                elif provider == "anthropic":
-                    assert anthropic_key is not None
-                    ok, out, model = await ant_exec(anthropic_key, anthropic_model, sys_p, usr_p)
-                else:
-                    assert openrouter_key is not None
+                elif call_provider == "anthropic":
+                    ok, out, model = await ant_exec(
+                        info["key"], effective_model, sys_p, usr_p
+                    )
+                elif call_provider == "openrouter":
                     if openrouter_fn is None:
                         ok, out, model = await self._call_openrouter_free(
-                            openrouter_key,
+                            info["key"],
                             sys_p,
                             usr_p,
                             log_context={
@@ -1109,12 +1539,29 @@ class LLMRouter:
                                 "call_kind": call_kind,
                                 "run_kind": run_kind,
                             },
-                            model=preferred_model
-                            if preferred_provider == "openrouter" and preferred_model
-                            else "openrouter/free",
+                            model=effective_model or "openrouter/free",
                         )
                     else:
-                        ok, out, model = await or_exec(openrouter_key, sys_p, usr_p)
+                        ok, out, model = await or_exec(info["key"], sys_p, usr_p)
+                else:
+                    if openai_compatible_fn is None:
+                        ok, out, model = await self._call_openai_compatible(
+                            call_provider,
+                            info["key"],
+                            effective_model,
+                            sys_p,
+                            usr_p,
+                            log_context={
+                                "run_id": run_id or None,
+                                "season_id": season.id,
+                                "call_kind": call_kind,
+                                "run_kind": run_kind,
+                            },
+                        )
+                    else:
+                        ok, out, model = await openai_compatible_fn(
+                            call_provider, info["key"], effective_model, sys_p, usr_p
+                        )
             except Exception as exc:
                 # A provider exception is a failed model call, not a reason
                 # to lose the whole trace or skip quota accounting.
@@ -1123,7 +1570,7 @@ class LLMRouter:
                 record(
                     "MODEL_CALL_EXCEPTION",
                     "error",
-                    provider=provider,
+                    provider=call_provider,
                     call_kind=call_kind,
                     error_type=type(exc).__name__,
                     detail=str(exc),
@@ -1135,7 +1582,7 @@ class LLMRouter:
             record(
                 "MODEL_CALL_FINISHED",
                 "ok" if ok else "error",
-                provider=provider,
+                provider=call_provider,
                 call_kind=call_kind,
                 model=model or None,
                 duration_ms=duration_ms,
@@ -1144,12 +1591,12 @@ class LLMRouter:
             )
             try:
                 await self._log_quota_call(
-                    db, season.user_id, provider, model, priority,
+                    db, season.user_id, call_provider, model, priority,
                     usage_before_call, usage_fn, call_kind, run_kind,
                 )
                 record(
                     "MODEL_QUOTA_LOGGED",
-                    provider=provider,
+                    provider=call_provider,
                     call_kind=call_kind,
                     model=model or None,
                 )
@@ -1157,7 +1604,7 @@ class LLMRouter:
                 record(
                     "MODEL_QUOTA_LOG_FAILED",
                     "error",
-                    provider=provider,
+                    provider=call_provider,
                     call_kind=call_kind,
                     error_type=type(exc).__name__,
                     detail=str(exc),
@@ -1167,10 +1614,57 @@ class LLMRouter:
                 return False, call_error, model
             return ok, out, model
 
+        async def _invoke(
+            action: str,
+            sys_p: str,
+            usr_p: str,
+            call_kind: str,
+            raw_outputs: list[str],
+            json_schema: dict[str, Any] | None = None,
+        ) -> tuple[bool, str, str, str]:
+            """Try the action's routing chain until a call succeeds.
+
+            Unavailable candidates (no key / quota) are skipped without a
+            call; a failed call (ok=False) moves to the next candidate
+            with a PROVIDER_FALLBACK event naming the reason. Quota is
+            logged per actual call inside _invoke_one. Returns
+            (ok, output, model, provider) of the successful call, or of
+            the last failed one.
+            """
+            candidates = [
+                c for c in _chain(action) if provider_info[c["provider"]]["allowed"]
+            ]
+            ok, out, model, used_provider = False, "", "", provider
+            for index, candidate in enumerate(candidates):
+                ok, out, model = await _invoke_one(
+                    candidate, sys_p, usr_p, call_kind, json_schema=json_schema
+                )
+                raw_outputs.append(out)
+                used_provider = candidate["provider"]
+                if ok:
+                    break
+                if index + 1 < len(candidates):
+                    record(
+                        "PROVIDER_FALLBACK",
+                        "warning",
+                        action=action,
+                        call_kind=call_kind,
+                        from_provider=candidate["provider"],
+                        to_provider=candidates[index + 1]["provider"],
+                        model=model or None,
+                        detail=out or model or "provider call failed",
+                    )
+            return ok, out, model, used_provider
+
         raw_outputs: list[str] = []
         # Attempt 1
-        ok1, out1, model_used = await _invoke(f"{system_prompt}\n\n{DECISION_JSON_CONTRACT}", context_prompt, "attempt")
-        raw_outputs.append(out1)
+        ok1, out1, model_used, provider = await _invoke(
+            "decision",
+            f"{system_prompt}\n\n{DECISION_JSON_CONTRACT}",
+            context_prompt,
+            "attempt",
+            raw_outputs,
+        )
         if not ok1:
             record(
                 "MODEL_PIPELINE_FINISHED",
@@ -1211,8 +1705,16 @@ class LLMRouter:
                 "Použij přesná čísla z MARKET SNAPSHOTS a vrať validní JSON. "
                 "Zkrať odpověď, ať není useknutá.\n" + DECISION_JSON_CONTRACT
             )
-            ok2, out2, model_used2 = await _invoke(f"{system_prompt}\n\n{DECISION_JSON_CONTRACT}", retry_prompt, "grounding_retry")
-            raw_outputs.append(out2)
+            # Grounding retry is the same action (decision), same chain.
+            ok2, out2, model_used2, provider2 = await _invoke(
+                "decision",
+                f"{system_prompt}\n\n{DECISION_JSON_CONTRACT}",
+                retry_prompt,
+                "grounding_retry",
+                raw_outputs,
+            )
+            if ok2:
+                provider = provider2
             if model_used2:
                 model_used = model_used2
             valid2, decision2, notes2 = validate_grounding(out2, snapshots_by_yf, whitelist_by_yf=whitelist_by_yf) if ok2 else (False, None, "Retry call failed")
@@ -1327,6 +1829,7 @@ class LLMRouter:
             )
 
         devil_result: DevilAdvocateSchema | None = None
+        devil_provider = ""
 
         # Hybrid Bear Review: 2nd LLM call ONLY when agent proposes BUY
         if decision.action == "BUY":
@@ -1340,10 +1843,10 @@ class LLMRouter:
                 f"{devil_advocate_prompt}\n\n{risk_profile.devil_strictness_cs}\n\n{DEVIL_JSON_CONTRACT}"
             )
             da_schema = DevilAdvocateSchema.model_json_schema()
-            da_ok, da_out, da_model = await _invoke(
-                da_system, da_user, "devil_advocate", json_schema=da_schema
+            da_ok, da_out, da_model, devil_provider = await _invoke(
+                "devil_advocate", da_system, da_user, "devil_advocate",
+                raw_outputs, json_schema=da_schema,
             )
-            raw_outputs.append(da_out)
             if da_ok:
                 try:
                     devil_result = parse_devil_advocate(da_out)
@@ -1355,7 +1858,7 @@ class LLMRouter:
                     record(
                         "DEVIL_ADVOCATE_PARSE_FAILED",
                         "warning",
-                        provider=provider,
+                        provider=devil_provider or provider,
                         attempt=1,
                         detail=str(exc),
                     )
@@ -1365,10 +1868,10 @@ class LLMRouter:
                         "Nevracej obchodní rozhodnutí (action/tickery/bull_case/bear_case). "
                         "Vrať pouze review dle následujícího tvaru.\n" + DEVIL_JSON_CONTRACT
                     )
-                    da_ok2, da_out2, da_model2 = await _invoke(
-                        da_system, retry_user, "devil_advocate_retry", json_schema=da_schema
+                    da_ok2, da_out2, da_model2, devil_provider = await _invoke(
+                        "devil_advocate", da_system, retry_user,
+                        "devil_advocate_retry", raw_outputs, json_schema=da_schema,
                     )
-                    raw_outputs.append(da_out2)
                     if da_ok2:
                         try:
                             devil_result = parse_devil_advocate(da_out2)
@@ -1399,7 +1902,7 @@ class LLMRouter:
             record(
                 "DEVIL_ADVOCATE_VERDICT",
                 "ok" if devil_result.approve_trade else "warning",
-                provider=provider,
+                provider=devil_provider or provider,
                 approve_trade=devil_result.approve_trade,
                 critical_flaws=devil_result.critical_flaws,
                 detail=devil_result.verdict_summary,
@@ -1418,6 +1921,7 @@ class LLMRouter:
             model_used=model_used,
             decision=decision,
             devil_advocate=devil_result,
+            devil_provider=devil_provider,
             grounding_status=grounding_status,
             grounding_notes=notes,
             raw_outputs=raw_outputs,
@@ -1432,22 +1936,36 @@ class LLMRouter:
         user_prompt: str,
         *,
         call_kind: str = "diary_narrative",
+        agy_usage_fn: Callable[[str], Awaitable[AgyUsageSnapshot]] | None = None,
+        agy_run_fn: Callable[..., Awaitable[tuple[bool, str, str]]] | None = None,
+        anthropic_fn: Callable[[str, str, str, str], Awaitable[tuple[bool, str, str]]] | None = None,
+        openrouter_fn: Callable[[str, str, str], Awaitable[tuple[bool, str, str]]] | None = None,
+        openai_compatible_fn: Callable[[str, str, str, str, str], Awaitable[tuple[bool, str, str]]] | None = None,
     ) -> tuple[bool, str, str, str]:
-        """One plain-text model call (diary narrative) with its own contract.
+        """One plain-text model call (diary narrative / post-mortem).
 
-        Returns (ok, text, provider, model_or_error). Provider selection
-        honours the season preference and internal quotas; when nothing is
-        available the caller falls back to the deterministic text and names
-        this reason. The call is quota-logged like every other model call.
+        Returns (ok, text, provider, model_or_error). The action is the
+        ``call_kind`` (diary_narrative / post_mortem; anything else is
+        treated as diary_narrative) and the same routing chain as the
+        decision pipeline applies: action primary -> action fallback ->
+        global fallback -> historical order, trying the next candidate
+        after a failed call. When nothing succeeds the caller falls back
+        to the deterministic text and names the joined reasons. Every
+        actual call is quota-logged.
         """
+        action = call_kind if call_kind in MODEL_ACTION_IDS else "diary_narrative"
         preferred = (getattr(season, "preferred_provider", "auto") or "auto").lower()
         preferred_model = (getattr(season, "preferred_model", "") or "").strip()
-        order = ["agy", "anthropic", "openrouter"]
-        if preferred in order:
-            order = [preferred] + [p for p in order if p != preferred]
+        assignments, global_fallback = await self.get_model_routing(db, season.user_id)
+        chain = resolve_routing_chain(
+            action, assignments, global_fallback, preferred, preferred_model
+        )
+        usage_fn = agy_usage_fn or get_agy_usage
+        agy_exec = agy_run_fn or run_agy_headless
         reasons: list[str] = []
-        usage = await get_agy_usage(season.user_id)
-        for provider in order:
+        usage = await usage_fn(season.user_id)
+        for index, candidate in enumerate(chain):
+            provider = candidate["provider"]
             ok = False
             out = ""
             model = ""
@@ -1461,14 +1979,12 @@ class LLMRouter:
                     "properties": {"narrative": {"type": "string"}},
                     "required": ["narrative"],
                 }
-                ok, out, model = await run_agy_headless(
+                ok, out, model = await agy_exec(
                     user_id=season.user_id,
                     prompt=f"{system_prompt}\n\n{user_prompt}",
                     mcp_token="",
                     json_schema=schema,
                 )
-                if ok:
-                    out = _extract_narrative(out)
             elif provider == "anthropic":
                 allowed, reason, key, model_name = await self.check_anthropic_allowed(
                     db, season.user_id
@@ -1476,36 +1992,68 @@ class LLMRouter:
                 if not allowed or key is None:
                     reasons.append(f"anthropic: {reason}")
                     continue
-                if preferred == "anthropic" and preferred_model:
-                    model_name = preferred_model
-                ok, out, model = await self._call_anthropic(key, model_name, system_prompt, user_prompt)
-                if ok:
-                    out = _extract_narrative(out)
-            else:
+                effective = candidate["model"] or model_name
+                if anthropic_fn is not None:
+                    ok, out, model = await anthropic_fn(key, effective, system_prompt, user_prompt)
+                else:
+                    ok, out, model = await self._call_anthropic(
+                        key, effective, system_prompt, user_prompt
+                    )
+            elif provider == "openrouter":
                 allowed, reason, key = await self.check_openrouter_allowed(db, season.user_id)
                 if not allowed or key is None:
                     reasons.append(f"openrouter: {reason}")
                     continue
-                ok, out, model = await self._call_openrouter_free(
-                    key,
-                    system_prompt,
-                    user_prompt,
-                    model=preferred_model if preferred == "openrouter" and preferred_model else "openrouter/free",
+                if openrouter_fn is not None:
+                    ok, out, model = await openrouter_fn(key, system_prompt, user_prompt)
+                else:
+                    ok, out, model = await self._call_openrouter_free(
+                        key,
+                        system_prompt,
+                        user_prompt,
+                        model=candidate["model"] or "openrouter/free",
+                    )
+            else:
+                allowed, reason, key, model_name = (
+                    await self.check_openai_compatible_allowed(db, season.user_id, provider)
                 )
-                if ok:
-                    out = _extract_narrative(out)
+                if not allowed or key is None:
+                    reasons.append(f"{provider}: {reason}")
+                    continue
+                effective = candidate["model"] or model_name
+                if openai_compatible_fn is not None:
+                    ok, out, model = await openai_compatible_fn(
+                        provider, key, effective, system_prompt, user_prompt
+                    )
+                else:
+                    ok, out, model = await self._call_openai_compatible(
+                        provider, key, effective, system_prompt, user_prompt
+                    )
+            if ok:
+                out = _extract_narrative(out)
             try:
                 await self._log_quota_call(
                     db, season.user_id, provider, model, "routine",
-                    usage, get_agy_usage, call_kind, "live",
+                    usage, usage_fn, call_kind, "live",
                 )
             except Exception:
                 await db.rollback()
             if ok and out.strip():
                 return True, out.strip(), provider, model
-            reasons.append(f"{provider}: {out or model or 'empty response'}")
+            failure = out or model or "empty response"
+            reasons.append(f"{provider}: {failure}")
+            if index + 1 < len(chain):
+                log_event(
+                    logger,
+                    "PROVIDER_FALLBACK",
+                    "warning",
+                    action=action,
+                    call_kind=call_kind,
+                    from_provider=provider,
+                    to_provider=chain[index + 1]["provider"],
+                    detail=failure,
+                )
         return False, "", "", "; ".join(reasons) or "no provider available"
-
 
     async def _log_quota_call(
         self,

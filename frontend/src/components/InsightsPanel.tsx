@@ -1,6 +1,13 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { BookOpen, Play, Plus, RefreshCw, Trophy } from "lucide-react";
-import { apiFetch, SeasonHud } from "../api/client";
+import {
+  apiFetch,
+  PROVIDER_OPTIONS,
+  SeasonHud,
+  STRATEGY_OPTIONS,
+  StrategyAttribution,
+  strategyLabel,
+} from "../api/client";
 import { CustomSelect, DetailContent, HelpTip } from "./ui";
 
 const RANGES = [
@@ -14,6 +21,58 @@ const RANGES = [
 function fmtDate(iso: string) {
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString("cs-CZ");
+}
+
+/** Per-strategy results; rendered only when the backend sends data. */
+export function StrategyAttributionTable({
+  rows,
+  title = "Výsledky podle strategie",
+}: {
+  rows?: StrategyAttribution[] | null;
+  title?: string;
+}) {
+  if (!rows || rows.length === 0) return null;
+  return (
+    <section className="ow-card space-y-3 border border-line bg-surface">
+      <h2 className="flex items-center gap-1 text-sm font-semibold">
+        {title}
+        <HelpTip text="Uzavřené obchody seskupené podle strategie, se kterou agent obchodoval. Součet výnosů je součet procent jednotlivých obchodů, ne složené zhodnocení." />
+      </h2>
+      <div className="overflow-x-auto">
+        <table className="w-full text-left text-xs font-mono-num">
+          <thead className="border-b border-line text-faint">
+            <tr>
+              <th className="py-2 pr-3">Strategie</th>
+              <th className="py-2 pr-3">Obchodů</th>
+              <th className="py-2 pr-3">Výhry / prohry</th>
+              <th className="py-2">Součet výnosů</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-line">
+            {rows.map((r) => (
+              <tr key={r.strategy}>
+                <td className="py-2 pr-3 font-semibold">{strategyLabel(r.strategy)}</td>
+                <td className="py-2 pr-3">{r.trades}</td>
+                <td className="py-2 pr-3">
+                  {r.wins} / {r.losses}
+                </td>
+                <td
+                  className={`py-2 ${Number(r.realized_return_pct_sum) >= 0 ? "text-emerald-400" : "text-rose-400"}`}
+                >
+                  {Number(r.realized_return_pct_sum) >= 0 ? "+" : ""}
+                  {Number(r.realized_return_pct_sum).toLocaleString("cs-CZ", {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}{" "}
+                  %
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </section>
+  );
 }
 
 /** Manual check now (focus optional) + equity/benchmark chart + diary. */
@@ -44,6 +103,7 @@ export function InsightsPanel({
   const [cloneProvider, setCloneProvider] = useState("auto");
   const [cloneModel, setCloneModel] = useState("");
   const [cloneRisk, setCloneRisk] = useState("auto");
+  const [cloneStrategy, setCloneStrategy] = useState("balanced");
 
   async function loadHistory(r = range) {
     try {
@@ -136,6 +196,7 @@ export function InsightsPanel({
             preferred_provider: cloneProvider,
             preferred_model: cloneModel,
             risk_appetite: cloneRisk,
+            strategy: cloneStrategy,
           }),
         }
       );
@@ -161,8 +222,12 @@ export function InsightsPanel({
         ["Obchodů", String(a.trades)],
         ["Úspěšnost", a.win_rate_pct ? `${a.win_rate_pct} %` : "—"],
         ["Model", `${a.preferred_provider}${a.preferred_model ? ` / ${a.preferred_model}` : ""}`],
+        ["Strategie", strategyLabel(a.strategy)],
         ["Riziko", a.risk_appetite_label],
       ],
+      body: a.strategy_attribution?.length ? (
+        <StrategyAttributionTable rows={a.strategy_attribution} />
+      ) : undefined,
       actionLabel: "Přepnout na tohoto agenta",
       onAction: () => onSelectAgent?.(a.season_id),
     });
@@ -335,6 +400,7 @@ export function InsightsPanel({
         )}
       </section>
 
+      <StrategyAttributionTable rows={activeSeason.strategy_attribution} />
       </>
       )}
       {section === "diary" && (
@@ -394,7 +460,8 @@ export function InsightsPanel({
                   </span>
                 </span>
                 <span className="mt-0.5 block whitespace-normal text-xs text-muted">
-                  {a.equity_czk} Kč · {a.trades} obchodů · riziko {a.risk_appetite_label}
+                  {a.equity_czk} Kč · {a.trades} obchodů · {strategyLabel(a.strategy)} · riziko{" "}
+                  {a.risk_appetite_label}
                 </span>
               </button>
             ))}
@@ -405,6 +472,7 @@ export function InsightsPanel({
                 <tr>
                   <th className="py-2 pr-3">Agent</th>
                   <th className="py-2 pr-3">Model</th>
+                  <th className="py-2 pr-3">Strategie</th>
                   <th className="py-2 pr-3">Riziko</th>
                   <th className="py-2 pr-3">Hodnota</th>
                   <th className="py-2 pr-3">Zisk / ztráta</th>
@@ -425,6 +493,7 @@ export function InsightsPanel({
                       {a.preferred_provider}
                       {a.preferred_model ? ` / ${a.preferred_model}` : ""}
                     </td>
+                    <td className="py-2 pr-3">{strategyLabel(a.strategy)}</td>
                     <td className="py-2 pr-3">{a.risk_appetite_label}</td>
                     <td className="py-2 pr-3">{a.equity_czk} Kč</td>
                     <td className={`py-2 pr-3 ${Number(a.pnl_pct) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
@@ -450,12 +519,7 @@ export function InsightsPanel({
             ariaLabel="Poskytovatel modelu"
             value={cloneProvider}
             onChange={setCloneProvider}
-            options={[
-              { value: "auto", label: "Model: automaticky" },
-              { value: "agy", label: "agy" },
-              { value: "anthropic", label: "Anthropic" },
-              { value: "openrouter", label: "OpenRouter" },
-            ]}
+            options={PROVIDER_OPTIONS}
           />
           <input
             value={cloneModel}
@@ -474,6 +538,15 @@ export function InsightsPanel({
               { value: "aggressive", label: "Agresivní" },
             ]}
           />
+          <CustomSelect
+            ariaLabel="Strategie agenta"
+            value={cloneStrategy}
+            onChange={setCloneStrategy}
+            options={STRATEGY_OPTIONS.map((o) => ({
+              value: o.value,
+              label: `Strategie: ${o.label}`,
+            }))}
+          />
           <button
             disabled={busy}
             className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-300 hover:bg-emerald-500/25"
@@ -482,10 +555,17 @@ export function InsightsPanel({
           </button>
         </form>
         <p className="text-[11px] text-slate-500">
-          Nový agent dostane stejný rozpočet, délku, rozpočet na ztrátu i whitelist;
-          liší se jen model a rizikovost.
+          {STRATEGY_OPTIONS.find((o) => o.value === cloneStrategy)?.description} Nový agent
+          dostane stejný rozpočet, délku, rozpočet na ztrátu i whitelist; liší se model,
+          rizikovost a strategie.
         </p>
       </section>
+      )}
+      {section === "agents" && (
+        <StrategyAttributionTable
+          rows={activeSeason.strategy_attribution}
+          title={`Výsledky podle strategie (${activeSeason.season_name})`}
+        />
       )}
     </div>
   );
@@ -645,10 +725,10 @@ export function ArenaSettingsExtras({
       </section>
       )}
 
-      {activeSeason && (show("benchmark", "benchmark index etf srovnání vwce") || show("model", "model poskytovatel agy anthropic openrouter")) && (
+      {activeSeason && (show("benchmark", "benchmark index etf srovnání vwce") || show("model", "model poskytovatel agy anthropic openrouter nvidia groq z.ai")) && (
         <section className="ow-card space-y-3 border border-line bg-surface">
           <h2 className="text-sm font-semibold">
-            {show("benchmark", "benchmark index etf srovnání vwce") && !show("model", "model poskytovatel agy anthropic openrouter")
+            {show("benchmark", "benchmark index etf srovnání vwce") && !show("model", "model poskytovatel agy anthropic openrouter nvidia groq z.ai")
               ? "Benchmark"
               : "Model agenta"}
           </h2>
@@ -669,18 +749,13 @@ export function ArenaSettingsExtras({
             </button>
           </div>
           )}
-          {show("model", "model poskytovatel agy anthropic openrouter") && (
+          {show("model", "model poskytovatel agy anthropic openrouter nvidia groq z.ai") && (
           <div className="flex flex-wrap items-center gap-2">
             <CustomSelect
               ariaLabel="Poskytovatel modelu"
               value={provider}
               onChange={setProvider}
-              options={[
-                { value: "auto", label: "Model: automaticky" },
-                { value: "agy", label: "agy" },
-                { value: "anthropic", label: "Anthropic" },
-                { value: "openrouter", label: "OpenRouter" },
-              ]}
+              options={PROVIDER_OPTIONS}
             />
             <input value={model} onChange={(e) => setModel(e.target.value)}
               placeholder="Konkrétní model (volitelné)"

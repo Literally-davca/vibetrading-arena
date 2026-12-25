@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import get_settings
 from app.db.models import ArenaSeason, MarketCache, Monitor, SeasonStatus, WhitelistInstrument, utcnow
 from app.notifications.dispatcher import send_notification
+from app.strategy import append_price_history
 from app.security.ssrf import safe_get_sync
 
 logger = logging.getLogger(__name__)
@@ -241,7 +242,13 @@ def _fetch_batch_sync(tickers: list[str], refresh_daily: bool = False) -> dict[s
             except Exception:
                 pass
 
+            raw_volume = getattr(fast, "last_volume", None) if fast is not None else None
+            if raw_volume is None:
+                raw_volume = info.get("regularMarketVolume") or info.get("volume")
+            raw_avg_volume = info.get("averageVolume10days") or info.get("averageVolume")
             results[sym] = {
+                "volume": Decimal(str(raw_volume)) if raw_volume else None,
+                "avg_volume": Decimal(str(raw_avg_volume)) if raw_avg_volume else None,
                 "price": price_dec,
                 "prev_close": prev_dec,
                 "currency": norm_cur,
@@ -361,6 +368,13 @@ async def fetch_and_cache_batch(
         row.currency = payload["currency"]
         row.is_regular_market_hours = payload["is_regular_market_hours"]
         row.fetched_at = now
+        if payload.get("volume") is not None:
+            row.volume = payload["volume"]
+        if payload.get("avg_volume") is not None:
+            row.avg_volume = payload["avg_volume"]
+        row.price_history_json = append_price_history(
+            list(row.price_history_json or []), Decimal(payload["price"]), now
+        )
         if payload["news"]:
             row.sanitized_news_json = payload["news"]
         ind = payload["indicators"]

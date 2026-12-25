@@ -28,7 +28,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { apiFetch, confirmAction, SeasonHud } from "./api/client";
+import { apiFetch, confirmAction, SeasonHud, strategyLabel } from "./api/client";
 import { AgentThinking } from "./components/AgentThinking";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { ArenaSettingsExtras, InsightsPanel } from "./components/InsightsPanel";
@@ -684,6 +684,20 @@ export default function App() {
           "Take-profit",
           pos.take_profit ? `${fmtNum(pos.take_profit)} ${pos.currency}` : "nenastaven",
         ],
+        ...(pos.recommended_position_czk != null
+          ? [
+              [
+                "Doporučená velikost (doporučení)",
+                `${fmtNum(pos.recommended_position_czk)} Kč`,
+              ] as [string, string],
+            ]
+          : []),
+        ...(pos.liquidity_warning
+          ? [["Likvidita (doporučení)", pos.liquidity_warning] as [string, string]]
+          : []),
+        ...(pos.volatility_pct != null
+          ? [["Volatilita", `${fmtNum(pos.volatility_pct)} %`] as [string, string]]
+          : []),
       ],
       body: (
         <p className="text-xs leading-relaxed text-muted">
@@ -1041,6 +1055,8 @@ export default function App() {
                     {modeLabel(activeSeason.mode)} · autopilot{" "}
                     {activeSeason.autopilot_enabled ? "zapnutý" : "vypnutý"} · riziko{" "}
                     {activeSeason.risk_appetite_label}
+                    {activeSeason.strategy &&
+                      ` · strategie ${strategyLabel(activeSeason.strategy)}`}
                   </div>
                 </div>
               </div>
@@ -1140,6 +1156,14 @@ export default function App() {
                               {pos.stop_loss && ` · SL ${fmtNum(pos.stop_loss)}`}
                               {pos.take_profit && ` · TP ${fmtNum(pos.take_profit)}`}
                             </span>
+                            {(pos.recommended_position_czk != null || pos.liquidity_warning) && (
+                              <span className="mt-0.5 block whitespace-normal text-[11px] text-amber-300">
+                                Doporučení:
+                                {pos.recommended_position_czk != null &&
+                                  ` velikost pozice ${fmtNum(pos.recommended_position_czk)} Kč`}
+                                {pos.liquidity_warning && ` · ${pos.liquidity_warning}`}
+                              </span>
+                            )}
                           </button>
                         ))}
                       </div>
@@ -1163,7 +1187,18 @@ export default function App() {
                                 className="cursor-pointer hover:bg-chip/60"
                                 title="Otevřít detail pozice"
                               >
-                                <td className="py-2 pr-3 font-semibold">{pos.yf_ticker}</td>
+                                <td className="py-2 pr-3 font-semibold">
+                                  {pos.yf_ticker}
+                                  {(pos.recommended_position_czk != null ||
+                                    pos.liquidity_warning) && (
+                                    <span className="block text-[11px] font-normal text-amber-300">
+                                      Doporučení:
+                                      {pos.recommended_position_czk != null &&
+                                        ` velikost ${fmtNum(pos.recommended_position_czk)} Kč`}
+                                      {pos.liquidity_warning && ` · ${pos.liquidity_warning}`}
+                                    </span>
+                                  )}
+                                </td>
                                 <td className="py-2 pr-3">{fmtNum(pos.quantity, 6)}</td>
                                 <td className="py-2 pr-3">
                                   {fmtNum(pos.avg_entry_price)} {pos.currency}

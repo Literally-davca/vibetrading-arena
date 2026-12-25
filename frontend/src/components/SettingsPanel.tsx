@@ -9,7 +9,8 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
-import { apiFetch, confirmAction, SeasonHud } from "../api/client";
+import { apiFetch, confirmAction, SeasonHud, STRATEGY_OPTIONS } from "../api/client";
+import { ModelRoutingPanel } from "./ModelRoutingPanel";
 import { CustomSelect, HelpTip } from "./ui";
 
 interface SettingsPanelProps {
@@ -45,17 +46,40 @@ export function SettingsPanel({
   const [newAutopilot, setNewAutopilot] = useState(true);
   const [newLossBudget, setNewLossBudget] = useState("200");
   const [newRiskAppetite, setNewRiskAppetite] = useState("auto");
+  const [newStrategy, setNewStrategy] = useState("balanced");
 
   // Risk settings of the active season (loss budget + risk appetite)
   const [riskLossBudget, setRiskLossBudget] = useState("");
   const [riskAppetite, setRiskAppetite] = useState("auto");
+  const [scannerEnabled, setScannerEnabled] = useState(false);
+  const [scannerThreshold, setScannerThreshold] = useState("3");
+  const [scannerCooldown, setScannerCooldown] = useState("60");
+  const [trailingEnabled, setTrailingEnabled] = useState(false);
+  const [trailingPct, setTrailingPct] = useState("5");
+  const [trailingActivation, setTrailingActivation] = useState("10");
 
   useEffect(() => {
     if (activeSeason) {
       setRiskLossBudget(activeSeason.loss_budget_czk ?? "");
       setRiskAppetite(activeSeason.risk_appetite_setting ?? "auto");
+      setScannerEnabled(activeSeason.scanner_enabled ?? false);
+      setScannerThreshold(String(activeSeason.scanner_threshold_pct ?? 3));
+      setScannerCooldown(String(activeSeason.scanner_cooldown_minutes ?? 60));
+      setTrailingEnabled(activeSeason.trailing_enabled ?? false);
+      setTrailingPct(String(activeSeason.trailing_pct ?? 5));
+      setTrailingActivation(String(activeSeason.trailing_activation_pct ?? 10));
     }
-  }, [activeSeason?.season_id, activeSeason?.loss_budget_czk, activeSeason?.risk_appetite_setting]);
+  }, [
+    activeSeason?.season_id,
+    activeSeason?.loss_budget_czk,
+    activeSeason?.risk_appetite_setting,
+    activeSeason?.scanner_enabled,
+    activeSeason?.scanner_threshold_pct,
+    activeSeason?.scanner_cooldown_minutes,
+    activeSeason?.trailing_enabled,
+    activeSeason?.trailing_pct,
+    activeSeason?.trailing_activation_pct,
+  ]);
 
   // Whitelist & T212 catalog
   const [whitelist, setWhitelist] = useState<any[]>([]);
@@ -69,6 +93,7 @@ export function SettingsPanel({
   const [credApiKey, setCredApiKey] = useState("");
   const [credSecret, setCredSecret] = useState("");
   const [credAnthropicModel, setCredAnthropicModel] = useState("claude-sonnet-4-5");
+  const [credModel, setCredModel] = useState("");
   const [credChatId, setCredChatId] = useState("");
 
   // Quotas form
@@ -151,6 +176,7 @@ export function SettingsPanel({
           autopilot_enabled: newAutopilot,
           loss_budget_czk: newLossBudget === "" ? null : newLossBudget,
           risk_appetite: newRiskAppetite,
+          strategy: newStrategy,
         }),
       });
       await onSeasonCreated(created);
@@ -172,10 +198,16 @@ export function SettingsPanel({
         body: JSON.stringify({
           loss_budget_czk: riskLossBudget === "" ? null : riskLossBudget,
           risk_appetite: riskAppetite,
+          scanner_enabled: scannerEnabled,
+          scanner_threshold_pct: Number(scannerThreshold),
+          scanner_cooldown_minutes: Number(scannerCooldown),
+          trailing_enabled: trailingEnabled,
+          trailing_pct: Number(trailingPct),
+          trailing_activation_pct: Number(trailingActivation),
         }),
       });
       await onRefreshCore();
-      setStatusMsg("Riziko sezóny uloženo (rozpočet na ztrátu + rizikovost).");
+      setStatusMsg("Riziko sezóny uloženo.");
     } catch (err: any) {
       setStatusMsg(err.message);
     } finally {
@@ -245,6 +277,10 @@ export function SettingsPanel({
         payload = { api_key: credApiKey, api_secret: credSecret };
       } else if (credProvider === "anthropic") {
         payload = { api_key: credApiKey, model: credAnthropicModel };
+      } else if (["nvidia", "groq", "zai"].includes(credProvider)) {
+        payload = credModel.trim()
+          ? { api_key: credApiKey, model: credModel.trim() }
+          : { api_key: credApiKey };
       } else if (credProvider === "discord") {
         payload = { webhook_url: credApiKey };
       } else if (credProvider === "telegram") {
@@ -314,7 +350,7 @@ export function SettingsPanel({
   return (
     <div className="space-y-6">
       {(show("season", "nová sezóna aréna rozpočet délka režim autopilot smazat") ||
-        show("keys", "klíče api připojení anthropic openrouter trading 212 discord telegram secret")) && (
+        show("keys", "klíče api připojení anthropic openrouter nvidia groq z.ai trading 212 discord telegram secret")) && (
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {show("season", "nová sezóna aréna rozpočet délka režim autopilot smazat") && (
         <>
@@ -395,6 +431,19 @@ export function SettingsPanel({
                 />
               </label>
             </div>
+            <label className="block">
+              <span className="text-slate-400">Strategie agenta</span>
+              <CustomSelect
+                ariaLabel="Strategie agenta"
+                className="mt-1 w-full"
+                value={newStrategy}
+                onChange={setNewStrategy}
+                options={STRATEGY_OPTIONS.map((o) => ({ value: o.value, label: o.label }))}
+              />
+              <span className="mt-1 block text-slate-500">
+                {STRATEGY_OPTIONS.find((o) => o.value === newStrategy)?.description}
+              </span>
+            </label>
             <label className="flex items-center gap-2 pt-1">
               <input
                 type="checkbox"
@@ -425,7 +474,7 @@ export function SettingsPanel({
         </form>
         </>
         )}
-        {show("keys", "klíče api připojení anthropic openrouter trading 212 discord telegram secret") && (
+        {show("keys", "klíče api připojení anthropic openrouter nvidia groq z.ai trading 212 discord telegram secret") && (
         <>
         <form onSubmit={handleSaveCredential} className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
           <div className="flex items-center justify-between">
@@ -470,6 +519,9 @@ export function SettingsPanel({
                 options={[
                   { value: "anthropic", label: "Anthropic (Claude API klíč)" },
                   { value: "openrouter", label: "OpenRouter Free API klíč" },
+                  { value: "nvidia", label: "NVIDIA API klíč" },
+                  { value: "groq", label: "Groq API klíč" },
+                  { value: "zai", label: "z.ai API klíč" },
                   { value: "t212_demo", label: "Trading 212 Demo API klíč" },
                   { value: "t212_live", label: "Trading 212 Live API klíč" },
                   { value: "discord", label: "Discord Webhook URL" },
@@ -523,6 +575,16 @@ export function SettingsPanel({
                 />
               </label>
             )}
+            {["nvidia", "groq", "zai"].includes(credProvider) && (
+              <label className="block">
+                <span className="text-slate-400">Model (volitelné, prázdné = výchozí)</span>
+                <input
+                  value={credModel}
+                  onChange={(e) => setCredModel(e.target.value)}
+                  className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2"
+                />
+              </label>
+            )}
             {credProvider === "telegram" && (
               <label className="block">
                 <span className="text-slate-400">Telegram Chat ID</span>
@@ -549,7 +611,7 @@ export function SettingsPanel({
       )}
 
       {/* 2b. Risk settings of the active season */}
-      {activeSeason && show("risk", "riziko rozpočet ztráta floor rizikovost devil") && (
+      {activeSeason && show("risk", "riziko rozpočet ztráta floor rizikovost devil skener prudký pohyb trailing posuvný take-profit") && (
         <form onSubmit={handleSaveRiskSettings} className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
           <h2 className="text-sm font-semibold">
             Riziko ({activeSeason.season_name})
@@ -597,6 +659,84 @@ export function SettingsPanel({
                 ]}
               />
             </label>
+          </div>
+          <div className="grid grid-cols-1 gap-3 text-xs sm:grid-cols-2">
+            <div className="space-y-2 rounded-xl border border-line bg-inset p-3">
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={scannerEnabled}
+                  onChange={(e) => setScannerEnabled(e.target.checked)}
+                  className="rounded border-slate-600"
+                />
+                <span className="font-medium text-slate-200">Skener prudkých pohybů</span>
+                <HelpTip text="Když akcie z whitelistu prudce poskočí nebo spadne o práh, agent se probudí mimo plán a podívá se na ni. Cooldown brání opakovanému buzení kvůli téže akci." />
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block">
+                  <span className="text-slate-400">Práh pohybu (%)</span>
+                  <input
+                    type="number"
+                    min={0.1}
+                    step={0.1}
+                    value={scannerThreshold}
+                    onChange={(e) => setScannerThreshold(e.target.value)}
+                    disabled={!scannerEnabled}
+                    className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 disabled:opacity-50"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-slate-400">Cooldown (min)</span>
+                  <input
+                    type="number"
+                    min={1}
+                    step={1}
+                    value={scannerCooldown}
+                    onChange={(e) => setScannerCooldown(e.target.value)}
+                    disabled={!scannerEnabled}
+                    className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 disabled:opacity-50"
+                  />
+                </label>
+              </div>
+            </div>
+            <div className="space-y-2 rounded-xl border border-line bg-inset p-3">
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={trailingEnabled}
+                  onChange={(e) => setTrailingEnabled(e.target.checked)}
+                  className="rounded border-slate-600"
+                />
+                <span className="font-medium text-slate-200">Posuvný take-profit</span>
+                <HelpTip text="Po dosažení aktivačního zisku se prodejní hranice posouvá nahoru s cenou a drží se trailing % pod maximem. Prodá se, až cena od maxima klesne o trailing %." />
+              </label>
+              <div className="grid grid-cols-2 gap-2">
+                <label className="block">
+                  <span className="text-slate-400">Trailing (%)</span>
+                  <input
+                    type="number"
+                    min={0.1}
+                    step={0.1}
+                    value={trailingPct}
+                    onChange={(e) => setTrailingPct(e.target.value)}
+                    disabled={!trailingEnabled}
+                    className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 disabled:opacity-50"
+                  />
+                </label>
+                <label className="block">
+                  <span className="text-slate-400">Aktivace při zisku (%)</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={0.1}
+                    value={trailingActivation}
+                    onChange={(e) => setTrailingActivation(e.target.value)}
+                    disabled={!trailingEnabled}
+                    className="mt-1 w-full bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 disabled:opacity-50"
+                  />
+                </label>
+              </div>
+            </div>
           </div>
           <button
             type="submit"
@@ -773,6 +913,9 @@ export function SettingsPanel({
       )}
 
       {/* 4. Quotas & agy PTY Login */}
+      {show("model", "model kvóty agy antigravity openrouter nvidia groq z.ai směrování routing klíče limity rezerva přihlášení devil deník post-mortem záloha fallback") && (
+        <ModelRoutingPanel setStatusMsg={setStatusMsg} />
+      )}
       {show("model", "model kvóty agy antigravity openrouter limity rezerva přihlášení") && (
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <form onSubmit={handleSaveQuotas} className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">

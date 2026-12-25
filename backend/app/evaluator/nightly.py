@@ -486,9 +486,15 @@ async def record_closed_trade_post_mortem(
             created = created.replace(tzinfo=timezone.utc)
         held_days = max(0, (utcnow() - created).days)
 
+    strategy = (
+        getattr(position, "strategy", None)
+        or getattr(thesis, "strategy", None)
+        or getattr(season, "strategy", None)
+        or "balanced"
+    )
     verdict = "teze vyšla" if worked else "teze nevyšla"
     parts = [
-        f"Post-mortem {ticker}: {verdict}, výnos {ret_pct} % "
+        f"Post-mortem [{strategy}] {ticker}: {verdict}, výnos {ret_pct} % "
         f"(vstup {entry}, výstup {exit_price}"
         + (f", drženo {held_days} dní" if held_days is not None else "")
         + ")."
@@ -517,7 +523,8 @@ async def record_closed_trade_post_mortem(
             season_id=season.id,
             entry_type="post_mortem",
             summary=lesson,
-            hud_snapshot={"t212_ticker": t212_ticker, "return_pct": str(ret_pct)},
+            hud_snapshot={"t212_ticker": t212_ticker, "return_pct": str(ret_pct),
+                          "strategy": strategy},
         )
     )
     await db.flush()

@@ -1,3 +1,95 @@
+export type Strategy = "balanced" | "dip_buy" | "breakout";
+
+export const STRATEGY_OPTIONS: Array<{ value: Strategy; label: string; description: string }> = [
+  {
+    value: "balanced",
+    label: "Vyvážená",
+    description: "Mix trendu a hodnoty, bez vyhraněného stylu.",
+  },
+  {
+    value: "dip_buy",
+    label: "Kupovat poklesy",
+    description: "Hledá kvalitní akcie po prudkém poklesu a nakupuje do slabosti.",
+  },
+  {
+    value: "breakout",
+    label: "Následovat průrazy",
+    description: "Nakupuje akcie prorážející maxima s rostoucím objemem.",
+  },
+];
+
+export const strategyLabel = (v?: string | null): string =>
+  STRATEGY_OPTIONS.find((o) => o.value === v)?.label ?? v ?? "—";
+
+/** preferred_provider choices (agent-level model preference). */
+export const PROVIDER_OPTIONS: Array<{ value: string; label: string }> = [
+  { value: "auto", label: "Model: automaticky" },
+  { value: "agy", label: "agy" },
+  { value: "anthropic", label: "Anthropic" },
+  { value: "openrouter", label: "OpenRouter" },
+  { value: "nvidia", label: "NVIDIA" },
+  { value: "groq", label: "Groq" },
+  { value: "zai", label: "z.ai" },
+];
+
+export const providerLabel = (v?: string | null): string =>
+  PROVIDER_OPTIONS.find((o) => o.value === v)?.label.replace("Model: ", "") ?? v ?? "—";
+
+export interface StrategyAttribution {
+  strategy: string;
+  trades: number;
+  wins: number;
+  losses: number;
+  realized_return_pct_sum: number | string;
+}
+
+export interface MarketSnapshot {
+  yf_ticker?: string;
+  ticker?: string;
+  price?: number | string;
+  current_price?: number | string;
+  close?: number | string;
+  change_pct?: number | string;
+  rsi_14?: number | string;
+  volume?: number | string | null;
+  avg_volume?: number | string | null;
+  liquidity_warning?: string | null;
+  recommended_position_czk?: number | null;
+  volatility_pct?: number | string | null;
+  [key: string]: unknown;
+}
+
+export type ModelRoutingActionId =
+  | "decision"
+  | "devil_advocate"
+  | "diary_narrative"
+  | "post_mortem";
+
+export interface ModelAssignment {
+  provider: string;
+  model: string;
+  fallback_provider: string;
+  fallback_model: string;
+}
+
+export interface ModelRouting {
+  assignments: Record<string, ModelAssignment>;
+  global_fallback: { provider: string; model: string };
+  actions: Array<{
+    id: string;
+    label_cs: string;
+    recommendation_cs: string;
+    recommended_providers: string[];
+  }>;
+  providers: Array<{
+    id: string;
+    label: string;
+    default_model: string;
+    key_url: string;
+    configured: boolean;
+  }>;
+}
+
 export interface SeasonHud {
   season_id: string;
   season_name: string;
@@ -16,6 +108,14 @@ export interface SeasonHud {
   benchmark_ticker?: string;
   preferred_provider?: string;
   preferred_model?: string;
+  strategy?: Strategy | string;
+  scanner_enabled?: boolean;
+  scanner_threshold_pct?: number | string;
+  scanner_cooldown_minutes?: number | string;
+  trailing_enabled?: boolean;
+  trailing_pct?: number | string;
+  trailing_activation_pct?: number | string;
+  strategy_attribution?: StrategyAttribution[];
   post_mortem_lessons?: string[];
   target_min_return_pct: string;
   max_drawdown_pct: string;
@@ -43,6 +143,12 @@ export interface SeasonHud {
     currency: string;
     stop_loss: string | null;
     take_profit: string | null;
+    // Optional hints (recommendations, not rules) when the backend sends them.
+    liquidity_warning?: string | null;
+    recommended_position_czk?: number | null;
+    volatility_pct?: number | string | null;
+    volume?: number | string | null;
+    avg_volume?: number | string | null;
   }>;
 }
 

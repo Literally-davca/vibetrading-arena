@@ -158,6 +158,18 @@ class ArenaSeason(Base):
         String(32), default="auto", server_default="auto"
     )
     preferred_model: Mapped[str] = mapped_column(String(128), default="", server_default="")
+    # Strategy agent: balanced | dip_buy | breakout (see app.strategy).
+    strategy: Mapped[str] = mapped_column(String(32), default="balanced", server_default="balanced")
+    # Sharp-move scanner: wake the agent when a whitelist ticker moves
+    # scanner_threshold_pct within 15 minutes (0-token, no model call).
+    scanner_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    scanner_threshold_pct: Mapped[Decimal] = mapped_column(Numeric(8, 4), default=Decimal("2.0"), server_default="2.0")
+    scanner_cooldown_minutes: Mapped[int] = mapped_column(Integer, default=60, server_default="60")
+    # Trailing take-profit: ratchet the stop-loss up behind the highest
+    # price once the position is up trailing_activation_pct; never down.
+    trailing_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
+    trailing_pct: Mapped[Decimal] = mapped_column(Numeric(8, 4), default=Decimal("5.0"), server_default="5.0")
+    trailing_activation_pct: Mapped[Decimal] = mapped_column(Numeric(8, 4), default=Decimal("3.0"), server_default="3.0")
     keep_native_currency_on_sell: Mapped[bool] = mapped_column(Boolean, default=True)
 
     status: Mapped[str] = mapped_column(String(32), default=SeasonStatus.ACTIVE.value, index=True)
@@ -239,6 +251,8 @@ class VirtualPosition(Base):
     stop_loss: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True)
     take_profit: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True)
     latest_thesis_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    strategy: Mapped[str] = mapped_column(String(32), default="balanced", server_default="balanced")
+    highest_price: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True)
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
@@ -330,6 +344,11 @@ class MarketCache(Base):
     atr_14: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True)
     sma_20: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True)
     sma_50: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True)
+    volume: Mapped[Decimal | None] = mapped_column(Numeric(18, 2), nullable=True)
+    avg_volume: Mapped[Decimal | None] = mapped_column(Numeric(18, 2), nullable=True)
+    price_history_json: Mapped[list] = mapped_column(
+        JSONVariant, default=list, server_default="[]"
+    )
     sanitized_news_json: Mapped[list] = mapped_column(JSONVariant, default=list)
     daily_ohlcv_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     fetched_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
@@ -381,6 +400,7 @@ class TradeThesis(Base):
     prompt_version_tag: Mapped[str] = mapped_column(String(64), default="v1")
     grounding_status: Mapped[str] = mapped_column(String(32), default=GroundingStatus.PASSED.value)
     grounding_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
+    strategy: Mapped[str] = mapped_column(String(32), default="balanced", server_default="balanced")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
@@ -495,6 +515,34 @@ class NotificationPreference(Base):
     channels: Mapped[dict] = mapped_column(JSONVariant, default=dict)
     # {"trade": true, "loss_budget": true, "run_failed": true}
     events: Mapped[dict] = mapped_column(JSONVariant, default=dict)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
+class UserModelRouting(Base):
+    """Per-user model assignment per action (decision / devil's advocate /
+    diary / post-mortem) plus one global fallback.
+
+    ``assignments`` shape (normalized by app.llm_router.router):
+    {"decision": {"primary": {"provider": "nvidia", "model": "..."},
+                  "fallback": {"provider": "groq", "model": ""}}, ...}
+    ``global_fallback`` is one {"provider": ..., "model": ...} choice;
+    provider "auto" means "no explicit choice" everywhere.
+    """
+
+    __tablename__ = "user_model_routing"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), unique=True, index=True
+    )
+    assignments: Mapped[dict] = mapped_column(
+        JSONVariant, default=dict, server_default="{}"
+    )
+    global_fallback: Mapped[dict] = mapped_column(
+        JSONVariant, default=dict, server_default="{}"
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow
     )

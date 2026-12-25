@@ -51,6 +51,16 @@ from app.risk_policy import (
     effective_max_position_pct,
     effective_max_risk_per_trade_pct,
 )
+from app.strategy import (
+    liquidity_warning,
+    normalize_strategy,
+    recommended_position_czk,
+    sharp_move_pct,
+    strategy_attribution,
+    strategy_label_cs,
+    trailing_stop_update,
+    volatility_pct,
+)
 from app.t212_guard.guard import T212Guard, detect_overnight_split_gap
 from app.t212_guard.reconciler import reconcile_pending_orders
 
@@ -390,12 +400,33 @@ async def build_season_hud(db: AsyncSession, season: ArenaSeason) -> dict[str, A
                 "avg_entry_price": str(p.avg_entry_price),
                 "current_price": str(cur_price),
                 "currency": p.currency,
+                "strategy": normalize_strategy(getattr(p, "strategy", None)),
+                "highest_price": str(p.highest_price) if getattr(p, "highest_price", None) is not None else None,
                 "stop_loss": str(p.stop_loss) if p.stop_loss is not None else None,
                 "take_profit": str(p.take_profit) if p.take_profit is not None else None,
             }
         )
 
+    pm_res = await db.execute(
+        select(SurvivalJournal).where(
+            SurvivalJournal.season_id == season.id,
+            SurvivalJournal.entry_type == "post_mortem",
+        )
+    )
+    attribution = strategy_attribution(
+        [{"hud_snapshot": e.hud_snapshot or {}} for e in pm_res.scalars().all()]
+    )
+
     return {
+        "strategy": normalize_strategy(getattr(season, "strategy", None)),
+        "strategy_label": strategy_label_cs(getattr(season, "strategy", None)),
+        "scanner_enabled": bool(getattr(season, "scanner_enabled", True)),
+        "scanner_threshold_pct": str(getattr(season, "scanner_threshold_pct", "2.0")),
+        "scanner_cooldown_minutes": int(getattr(season, "scanner_cooldown_minutes", 60) or 60),
+        "trailing_enabled": bool(getattr(season, "trailing_enabled", True)),
+        "trailing_pct": str(getattr(season, "trailing_pct", "5.0")),
+        "trailing_activation_pct": str(getattr(season, "trailing_activation_pct", "3.0")),
+        "strategy_attribution": attribution,
         "season_id": season.id,
         "season_name": season.name,
         "season_number": season.season_number,
@@ -714,6 +745,12 @@ async def _run_agent_cycle_inner(
                 )
         mc_res = await db.execute(select(MarketCache).where(MarketCache.yf_ticker.in_(yf_tickers)))
         for mc in mc_res.scalars().all():
+            vol_pct = volatility_pct(Decimal(mc.price), Decimal(mc.atr_14) if mc.atr_14 is not None else None)
+            rec_czk = recommended_position_czk(
+                equity_czk=Decimal(str(hud.get("equity_czk") or season.initial_budget_czk)),
+                max_position_pct=Decimal(str(hud.get("effective_max_position_pct") or season.max_position_pct)),
+                vol_pct=vol_pct,
+            )
             snap = {
                 "yf_ticker": mc.yf_ticker,
                 "t212_ticker": wl_t212_by_yf.get(mc.yf_ticker, ""),
@@ -724,6 +761,20 @@ async def _run_agent_cycle_inner(
                 "atr_14": str(mc.atr_14) if mc.atr_14 is not None else None,
                 "sma_20": str(mc.sma_20) if mc.sma_20 is not None else None,
                 "sma_50": str(mc.sma_50) if mc.sma_50 is not None else None,
+                "volume": str(mc.volume) if getattr(mc, "volume", None) is not None else None,
+                "avg_volume": str(mc.avg_volume) if getattr(mc, "avg_volume", None) is not None else None,
+                "volatility_pct": str(vol_pct) if vol_pct is not None else None,
+                # Recommendations only, never guards (David's choice).
+                "recommended_position_czk": str(rec_czk) if rec_czk is not None else None,
+                "liquidity_warning": liquidity_warning(
+                    Decimal(mc.volume) if getattr(mc, "volume", None) is not None else None,
+                    Decimal(mc.avg_volume) if getattr(mc, "avg_volume", None) is not None else None,
+                ),
+                "move_15m_pct": (
+                    str(sharp_move_pct(list(mc.price_history_json or []), Decimal(mc.price), utcnow()))
+                    if sharp_move_pct(list(mc.price_history_json or []), Decimal(mc.price), utcnow()) is not None
+                    else None
+                ),
                 "news": mc.sanitized_news_json or [],
             }
             snapshots.append(snap)
@@ -835,6 +886,7 @@ async def _run_agent_cycle_inner(
             prompt_version_tag=pv.version_tag,
             grounding_status=result.grounding_status,
             grounding_notes=result.grounding_notes,
+            strategy=normalize_strategy(getattr(season, "strategy", None)),
         )
         db.add(thesis)
         await db.flush()
@@ -1328,6 +1380,141 @@ async def evaluate_zero_token_monitors(db: AsyncSession) -> list[dict[str, Any]]
                 )
             )
             events.append({"event": "monitor_wakeup", "ticker": mon.yf_ticker})
+
+    # --- Sharp-move scanner + trailing take-profit (0-token) ---
+    seasons = list(
+        (
+            await db.execute(
+                select(ArenaSeason).where(ArenaSeason.status == SeasonStatus.ACTIVE.value)
+            )
+        ).scalars().all()
+    )
+    for season in seasons:
+        wl = list(
+            (
+                await db.execute(
+                    select(WhitelistInstrument).where(WhitelistInstrument.season_id == season.id)
+                )
+            ).scalars().all()
+        )
+        cache = {
+            mc.yf_ticker: mc
+            for mc in (
+                await db.execute(
+                    select(MarketCache).where(
+                        MarketCache.yf_ticker.in_([w.yf_ticker for w in wl] or [""])
+                    )
+                )
+            ).scalars().all()
+        }
+        if getattr(season, "scanner_enabled", True):
+            threshold_pct = Decimal(str(getattr(season, "scanner_threshold_pct", "2.0") or "2.0"))
+            cooldown = int(getattr(season, "scanner_cooldown_minutes", 60) or 60)
+            for w in wl:
+                mc = cache.get(w.yf_ticker)
+                if mc is None or not mc.is_regular_market_hours:
+                    continue
+                move = sharp_move_pct(
+                    list(mc.price_history_json or []), Decimal(mc.price), now
+                )
+                if move is None or abs(move) < threshold_pct:
+                    continue
+                recent = (
+                    await db.execute(
+                        select(ScheduledWakeup.id).where(
+                            ScheduledWakeup.season_id == season.id,
+                            ScheduledWakeup.context_note.like(f"Scanner:%{w.yf_ticker}%"),
+                            ScheduledWakeup.created_at >= now - timedelta(minutes=cooldown),
+                        )
+                    )
+                ).scalars().first()
+                if recent is not None:
+                    continue
+                direction = "spadl" if move < 0 else "vyskočil"
+                db.add(
+                    ScheduledWakeup(
+                        user_id=season.user_id,
+                        season_id=season.id,
+                        run_at_utc=now,
+                        priority="routine",
+                        focus=(
+                            f"Zkontrolovat {w.yf_ticker}: skener prudkých pohybů — cena za "
+                            f"15 minut {direction} o {abs(move)} % na {mc.price}. Ověřit, zda "
+                            "jde o příležitost dle strategie agenta, nebo o riziko pro pozici."
+                        ),
+                        context_note=f"Scanner: {w.yf_ticker} move_15m_pct={move}",
+                        status="pending",
+                    )
+                )
+                events.append({
+                    "event": "scanner_wakeup", "ticker": w.yf_ticker,
+                    "move_15m_pct": str(move), "season_id": season.id,
+                })
+                log_event(logger, "SCANNER_TRIGGERED", "warning",
+                          season_id=season.id, yf_ticker=w.yf_ticker,
+                          move_15m_pct=str(move), threshold_pct=str(threshold_pct))
+        if getattr(season, "trailing_enabled", True):
+            positions = list(
+                (
+                    await db.execute(
+                        select(VirtualPosition).where(
+                            VirtualPosition.season_id == season.id,
+                            VirtualPosition.quantity > 0,
+                        )
+                    )
+                ).scalars().all()
+            )
+            for pos in positions:
+                mc = cache.get(pos.yf_ticker)
+                if mc is None or not mc.is_regular_market_hours:
+                    continue
+                price = Decimal(mc.price)
+                if pos.highest_price is None or price > Decimal(pos.highest_price):
+                    pos.highest_price = price
+                new_stop = trailing_stop_update(
+                    entry_price=Decimal(pos.avg_entry_price or 0),
+                    highest_price=Decimal(pos.highest_price) if pos.highest_price else None,
+                    current_price=price,
+                    current_stop=Decimal(pos.stop_loss) if pos.stop_loss is not None else None,
+                    trailing_pct=Decimal(str(getattr(season, "trailing_pct", "5.0") or "5.0")),
+                    activation_pct=Decimal(str(getattr(season, "trailing_activation_pct", "3.0") or "3.0")),
+                )
+                if new_stop is None:
+                    continue
+                old_stop = pos.stop_loss
+                pos.stop_loss = new_stop
+                mon = (
+                    await db.execute(
+                        select(Monitor).where(
+                            Monitor.season_id == season.id,
+                            Monitor.t212_ticker == pos.t212_ticker,
+                            Monitor.condition == "auto_sl",
+                            Monitor.is_active.is_(True),
+                        )
+                    )
+                ).scalars().first()
+                if mon is not None:
+                    mon.threshold = new_stop
+                db.add(
+                    OrderAuditLog(
+                        user_id=season.user_id, season_id=season.id,
+                        action="TRAILING_SL", t212_ticker=pos.t212_ticker,
+                        fill_price=price, status_code="TRAILING_STOP_RAISED",
+                        detail=(
+                            f"Posuvný take-profit: stop-loss {old_stop} -> {new_stop} "
+                            f"(nejvyšší cena {pos.highest_price}, aktuální {price})."
+                        ),
+                    )
+                )
+                events.append({
+                    "event": "trailing_stop_raised", "ticker": pos.t212_ticker,
+                    "old_stop": str(old_stop) if old_stop is not None else None,
+                    "new_stop": str(new_stop), "season_id": season.id,
+                })
+                log_event(logger, "TRAILING_STOP_RAISED",
+                          season_id=season.id, t212_ticker=pos.t212_ticker,
+                          old_stop=str(old_stop) if old_stop is not None else None,
+                          new_stop=str(new_stop), price=str(price))
 
     await db.commit()
     return events

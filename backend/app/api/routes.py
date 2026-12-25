@@ -36,6 +36,7 @@ from app.db.models import (
     ThesisEvaluation,
     TradeThesis,
     User,
+    UserModelRouting,
     VirtualCashBalance,
     VirtualPosition,
     WhitelistInstrument,
@@ -49,7 +50,15 @@ from app.evaluator.nightly import (
 )
 from app.evaluator.replay import run_historical_replay
 from app.insights import BENCHMARK_CHOICES, build_diary, build_history, normalize_range
-from app.llm_router.router import LLMRouter
+from app.llm_router.router import (
+    DEFAULT_PROVIDER_ORDER,
+    MODEL_ACTIONS,
+    MODEL_ACTION_IDS,
+    PROVIDER_METADATA,
+    LLMRouter,
+    normalize_assignments,
+    normalize_model_choice,
+)
 from app.market_data.worker import fetch_and_cache_batch
 from app.notifications.dispatcher import (
     get_notification_preferences,
@@ -115,8 +124,15 @@ class CreateSeasonRequest(BaseModel):
     # Loss budget for the whole season; None = default 20 % of the budget.
     loss_budget_czk: Decimal | None = Field(default=None, ge=0, le=Decimal("1000000000"))
     risk_appetite: Literal["auto", "conservative", "balanced", "aggressive"] = "auto"
-    preferred_provider: Literal["auto", "agy", "anthropic", "openrouter"] = "auto"
+    preferred_provider: Literal["auto", "agy", "anthropic", "openrouter", "nvidia", "groq", "zai"] = "auto"
     preferred_model: str = Field(default="", max_length=128)
+    strategy: Literal["balanced", "dip_buy", "breakout"] = "balanced"
+    scanner_enabled: bool = True
+    scanner_threshold_pct: Decimal = Field(default=Decimal("2.0"), gt=0, le=50)
+    scanner_cooldown_minutes: int = Field(default=60, ge=5, le=1440)
+    trailing_enabled: bool = True
+    trailing_pct: Decimal = Field(default=Decimal("5.0"), gt=0, le=50)
+    trailing_activation_pct: Decimal = Field(default=Decimal("3.0"), ge=0, le=100)
     keep_native_currency_on_sell: bool = True
     rss_feeds: list[str] = Field(default_factory=list, max_length=20)
 
@@ -217,6 +233,29 @@ class _AnthropicPayload(BaseModel):
         return v
 
 
+class _ApiKeyModelPayload(BaseModel):
+    """OpenAI-compatible providers (nvidia/groq/zai): api_key + optional
+    model override; empty model means the provider default."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    api_key: str = Field(min_length=1, max_length=512)
+    model: str = Field(default="", max_length=128)
+
+    @field_validator("api_key")
+    @classmethod
+    def _strip_key(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("api_key must not be empty")
+        return v
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _clean_model(cls, v: Any) -> Any:
+        return "" if v is None else str(v).strip()
+
+
 class _DiscordPayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -263,13 +302,16 @@ CREDENTIAL_PAYLOAD_MODELS: dict[str, type[BaseModel]] = {
     "t212_live": _T212CredentialPayload,
     "anthropic": _AnthropicPayload,
     "openrouter": _ApiKeyPayload,
+    "nvidia": _ApiKeyModelPayload,
+    "groq": _ApiKeyModelPayload,
+    "zai": _ApiKeyModelPayload,
     "discord": _DiscordPayload,
     "telegram": _TelegramPayload,
 }
 
 
 class CredentialUpsertRequest(BaseModel):
-    provider: Literal["t212_demo", "t212_live", "anthropic", "openrouter", "discord", "telegram"]
+    provider: Literal["t212_demo", "t212_live", "anthropic", "openrouter", "nvidia", "groq", "zai", "discord", "telegram"]
     payload: dict[str, Any]
 
     @model_validator(mode="after")
@@ -399,6 +441,13 @@ async def create_season(
         risk_appetite=req.risk_appetite,
         preferred_provider=req.preferred_provider,
         preferred_model=req.preferred_model.strip(),
+        strategy=req.strategy,
+        scanner_enabled=req.scanner_enabled,
+        scanner_threshold_pct=req.scanner_threshold_pct,
+        scanner_cooldown_minutes=req.scanner_cooldown_minutes,
+        trailing_enabled=req.trailing_enabled,
+        trailing_pct=req.trailing_pct,
+        trailing_activation_pct=req.trailing_activation_pct,
         keep_native_currency_on_sell=req.keep_native_currency_on_sell,
         prompt_version_id=pv.id,
         rss_feeds=req.rss_feeds,
@@ -432,6 +481,13 @@ class RiskSettingsRequest(BaseModel):
 
     loss_budget_czk: Decimal | None = Field(default=None, ge=0, le=Decimal("1000000000"))
     risk_appetite: Literal["auto", "conservative", "balanced", "aggressive"] | None = None
+    strategy: Literal["balanced", "dip_buy", "breakout"] | None = None
+    scanner_enabled: bool | None = None
+    scanner_threshold_pct: Decimal | None = Field(default=None, gt=0, le=50)
+    scanner_cooldown_minutes: int | None = Field(default=None, ge=5, le=1440)
+    trailing_enabled: bool | None = None
+    trailing_pct: Decimal | None = Field(default=None, gt=0, le=50)
+    trailing_activation_pct: Decimal | None = Field(default=None, ge=0, le=100)
 
     @field_validator("risk_appetite", mode="before")
     @classmethod
@@ -440,8 +496,13 @@ class RiskSettingsRequest(BaseModel):
 
     @model_validator(mode="after")
     def _check_not_empty(self) -> "RiskSettingsRequest":
-        if self.loss_budget_czk is None and self.risk_appetite is None:
-            raise ValueError("Provide loss_budget_czk and/or risk_appetite")
+        if all(
+            getattr(self, f) is None
+            for f in ("loss_budget_czk", "risk_appetite", "strategy", "scanner_enabled",
+                      "scanner_threshold_pct", "scanner_cooldown_minutes",
+                      "trailing_enabled", "trailing_pct", "trailing_activation_pct")
+        ):
+            raise ValueError("Provide at least one risk/strategy setting")
         return self
 
 
@@ -462,6 +523,12 @@ async def update_risk_settings(
         season.loss_budget_czk = req.loss_budget_czk
     if req.risk_appetite is not None:
         season.risk_appetite = req.risk_appetite
+    for field in ("strategy", "scanner_enabled", "scanner_threshold_pct",
+                  "scanner_cooldown_minutes", "trailing_enabled", "trailing_pct",
+                  "trailing_activation_pct"):
+        value = getattr(req, field)
+        if value is not None:
+            setattr(season, field, value)
     await db.commit()
     await db.refresh(season)
     return await build_season_hud(db, season)
@@ -1475,11 +1542,138 @@ async def get_credentials_status(
         )
     )
     configured = {row[0]: row[1].isoformat() for row in res.all()}
-    providers = ["t212_demo", "t212_live", "anthropic", "openrouter", "discord", "telegram"]
+    providers = ["t212_demo", "t212_live", "anthropic", "openrouter", "nvidia", "groq", "zai", "discord", "telegram"]
     return {
         p: {"configured": p in configured, "updated_at": configured.get(p)}
         for p in providers
     }
+
+
+class ModelChoiceRequest(BaseModel):
+    """One provider/model pick; provider "auto" = no explicit choice,
+    empty model = credential/default model."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: Literal[
+        "auto", "agy", "anthropic", "openrouter", "nvidia", "groq", "zai"
+    ] = "auto"
+    model: str = Field(default="", max_length=128)
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _clean_model(cls, v: Any) -> Any:
+        return "" if v is None else str(v).strip()
+
+
+class ActionAssignmentRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    primary: ModelChoiceRequest = Field(default_factory=ModelChoiceRequest)
+    fallback: ModelChoiceRequest | None = None
+
+
+class ModelRoutingUpdateRequest(BaseModel):
+    """PUT replaces the whole routing; actions missing from the payload
+    reset to auto."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    assignments: dict[str, ActionAssignmentRequest] = Field(default_factory=dict)
+    global_fallback: ModelChoiceRequest | None = None
+
+    @field_validator("assignments")
+    @classmethod
+    def _known_actions(
+        cls, v: dict[str, ActionAssignmentRequest]
+    ) -> dict[str, ActionAssignmentRequest]:
+        unknown = sorted(set(v) - set(MODEL_ACTION_IDS))
+        if unknown:
+            raise ValueError(
+                f"unknown model-routing action(s): {', '.join(unknown)} "
+                f"(allowed: {', '.join(MODEL_ACTION_IDS)})"
+            )
+        return v
+
+
+async def _model_routing_response(db: AsyncSession, user: User) -> dict[str, Any]:
+    row = (
+        await db.execute(
+            select(UserModelRouting).where(UserModelRouting.user_id == user.id)
+        )
+    ).scalar_one_or_none()
+    configured = set(
+        (
+            await db.execute(
+                select(EncryptedCredential.provider).where(
+                    EncryptedCredential.user_id == user.id
+                )
+            )
+        ).scalars().all()
+    )
+    try:
+        agy_configured = (await get_agy_usage(user.id)).available
+    except Exception:
+        agy_configured = False
+    return {
+        "assignments": normalize_assignments(row.assignments if row else None),
+        "global_fallback": normalize_model_choice(
+            row.global_fallback if row else None
+        ),
+        "actions": MODEL_ACTIONS,
+        "providers": [
+            {
+                "id": provider,
+                "label": PROVIDER_METADATA[provider]["label"],
+                "default_model": PROVIDER_METADATA[provider]["default_model"],
+                "key_url": PROVIDER_METADATA[provider]["key_url"],
+                "configured": (
+                    agy_configured if provider == "agy" else provider in configured
+                ),
+            }
+            for provider in DEFAULT_PROVIDER_ORDER
+        ],
+    }
+
+
+@router.get("/settings/model-routing")
+async def get_model_routing(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await _model_routing_response(db, user)
+
+
+@router.put("/settings/model-routing")
+async def update_model_routing(
+    req: ModelRoutingUpdateRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    assignments = normalize_assignments(
+        {
+            action_id: {
+                "primary": entry.primary.model_dump(),
+                "fallback": entry.fallback.model_dump() if entry.fallback else None,
+            }
+            for action_id, entry in req.assignments.items()
+        }
+    )
+    global_fallback = normalize_model_choice(
+        req.global_fallback.model_dump() if req.global_fallback else None
+    )
+    row = (
+        await db.execute(
+            select(UserModelRouting).where(UserModelRouting.user_id == user.id)
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        row = UserModelRouting(user_id=user.id)
+        db.add(row)
+    row.assignments = assignments
+    row.global_fallback = global_fallback
+    await db.commit()
+    return await _model_routing_response(db, user)
 
 
 @router.get("/prompts")
@@ -1734,7 +1928,8 @@ async def update_benchmark(
 
 
 class AgentSettingsRequest(BaseModel):
-    preferred_provider: Literal["auto", "agy", "anthropic", "openrouter"] | None = None
+    preferred_provider: Literal["auto", "agy", "anthropic", "openrouter", "nvidia", "groq", "zai"] | None = None
+    strategy: Literal["balanced", "dip_buy", "breakout"] | None = None
     preferred_model: str | None = Field(default=None, max_length=128)
     risk_appetite: Literal["auto", "conservative", "balanced", "aggressive"] | None = None
 
@@ -1758,13 +1953,16 @@ async def update_agent_settings(
         season.preferred_model = req.preferred_model.strip()
     if req.risk_appetite is not None:
         season.risk_appetite = req.risk_appetite
+    if req.strategy is not None:
+        season.strategy = req.strategy
     await db.commit()
     return await build_season_hud(db, season)
 
 
 class CloneAgentRequest(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=128)
-    preferred_provider: Literal["auto", "agy", "anthropic", "openrouter"] = "auto"
+    strategy: Literal["balanced", "dip_buy", "breakout"] | None = None
+    preferred_provider: Literal["auto", "agy", "anthropic", "openrouter", "nvidia", "groq", "zai"] = "auto"
     preferred_model: str = Field(default="", max_length=128)
     risk_appetite: Literal["auto", "conservative", "balanced", "aggressive"] = "auto"
 
@@ -1843,6 +2041,13 @@ async def clone_agent(
         risk_appetite=req.risk_appetite,
         preferred_provider=req.preferred_provider,
         preferred_model=req.preferred_model.strip(),
+        strategy=req.strategy or getattr(source, "strategy", "balanced") or "balanced",
+        scanner_enabled=getattr(source, "scanner_enabled", True),
+        scanner_threshold_pct=getattr(source, "scanner_threshold_pct", Decimal("2.0")),
+        scanner_cooldown_minutes=getattr(source, "scanner_cooldown_minutes", 60),
+        trailing_enabled=getattr(source, "trailing_enabled", True),
+        trailing_pct=getattr(source, "trailing_pct", Decimal("5.0")),
+        trailing_activation_pct=getattr(source, "trailing_activation_pct", Decimal("3.0")),
         keep_native_currency_on_sell=source.keep_native_currency_on_sell,
         prompt_version_id=source.prompt_version_id,
         post_mortem_lessons=list(source.post_mortem_lessons or []),

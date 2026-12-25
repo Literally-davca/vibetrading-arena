@@ -719,12 +719,17 @@ class T212Guard:
                 stop_loss=stop_loss,
                 take_profit=take_profit,
                 latest_thesis_id=thesis_id,
+                strategy=getattr(season, "strategy", "balanced") or "balanced",
+                highest_price=price,
             )
             db.add(existing_pos)
         else:
             existing_pos.stop_loss = stop_loss
             existing_pos.take_profit = take_profit
             existing_pos.latest_thesis_id = thesis_id
+            existing_pos.strategy = getattr(season, "strategy", "balanced") or "balanced"
+            if existing_pos.highest_price is None or price > Decimal(existing_pos.highest_price):
+                existing_pos.highest_price = price
         await db.flush()
         pending_id = pending.id
 
@@ -892,6 +897,8 @@ class T212Guard:
                 stop_loss=stop_loss,
                 take_profit=take_profit,
                 latest_thesis_id=thesis_id,
+                strategy=getattr(season, "strategy", "balanced") or "balanced",
+                highest_price=price,
             )
             db.add(existing_pos)
         else:
@@ -901,6 +908,9 @@ class T212Guard:
             existing_pos.stop_loss = stop_loss
             existing_pos.take_profit = take_profit
             existing_pos.latest_thesis_id = thesis_id
+            existing_pos.strategy = getattr(season, "strategy", "balanced") or "balanced"
+            if existing_pos.highest_price is None or price > Decimal(existing_pos.highest_price):
+                existing_pos.highest_price = price
 
         await ensure_auto_sl_tp_monitors(
             db,

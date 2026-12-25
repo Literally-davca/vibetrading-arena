@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronRight } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, CircleHelp, X } from "lucide-react";
 
 /** OW-style custom dropdown replacing native <select> (keyboard + aria). */
 export function CustomSelect({
@@ -184,5 +184,112 @@ export function JsonBlock({ value, maxHeight = "max-h-80" }: { value: unknown; m
     >
       {text}
     </pre>
+  );
+}
+
+/** Small "?" help: explanation lives here instead of a paragraph on screen. */
+export function HelpTip({ text, label = "Vysvětlení" }: { text: string; label?: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <span className="relative inline-flex align-middle">
+      <button
+        type="button"
+        aria-label={label}
+        aria-expanded={open}
+        title={text}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((o) => !o);
+        }}
+        className="rounded-full p-0.5 text-faint hover:text-accent"
+      >
+        <CircleHelp className="h-3.5 w-3.5" />
+      </button>
+      {open && (
+        <span className="ow-pop absolute left-0 top-full z-40 mt-1.5 block w-64 border border-line bg-surface p-3 text-left text-xs font-normal leading-relaxed text-ink-2">
+          {text}
+        </span>
+      )}
+    </span>
+  );
+}
+
+export interface DetailContent {
+  title: string;
+  subtitle?: string;
+  rows?: Array<[string, React.ReactNode]>;
+  body?: React.ReactNode;
+  actionLabel?: string;
+  onAction?: () => void;
+}
+
+/** Right-hand detail panel opened by clicking a row/card/marker. */
+export function DetailDrawer({
+  detail,
+  onClose,
+}: {
+  detail: DetailContent | null;
+  onClose: () => void;
+}) {
+  useEffect(() => {
+    if (!detail) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [detail, onClose]);
+  if (!detail) return null;
+  return (
+    <div className="fixed inset-0 z-50" role="dialog" aria-modal="true" aria-label={detail.title}>
+      <button
+        type="button"
+        aria-label="Zavřít detail"
+        onClick={onClose}
+        className="ow-overlay absolute inset-0 h-full w-full bg-black/40"
+      />
+      <aside className="ow-drawer absolute right-0 top-0 flex h-full w-[min(26rem,100vw)] flex-col border-l border-line bg-surface shadow-xl">
+        <div className="flex items-start gap-3 border-b border-line px-4 py-3">
+          <div className="min-w-0 flex-1">
+            <h2 className="truncate text-base font-semibold text-ink">{detail.title}</h2>
+            {detail.subtitle && (
+              <p className="mt-0.5 break-words text-xs text-muted">{detail.subtitle}</p>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Zavřít"
+            className="rounded-full p-1.5 text-muted hover:bg-chip hover:text-ink"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+        <div className="flex-1 space-y-4 overflow-y-auto px-4 py-4">
+          {detail.rows && detail.rows.length > 0 && (
+            <dl className="space-y-2">
+              {detail.rows.map(([k, v]) => (
+                <div key={k} className="flex items-baseline justify-between gap-4 text-xs">
+                  <dt className="shrink-0 text-faint">{k}</dt>
+                  <dd className="break-words text-right font-medium text-ink">{v}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+          {detail.body}
+        </div>
+        {detail.actionLabel && detail.onAction && (
+          <div className="border-t border-line px-4 py-3">
+            <button
+              type="button"
+              onClick={detail.onAction}
+              className="w-full rounded-full bg-accent-soft px-4 py-2.5 text-sm font-medium text-accent hover:bg-chip"
+            >
+              {detail.actionLabel}
+            </button>
+          </div>
+        )}
+      </aside>
+    </div>
   );
 }

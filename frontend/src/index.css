@@ -259,3 +259,63 @@ input[type="checkbox"] {
     transform: none;
   }
 }
+
+/* Density: comfortable (default) / compact. Cards and table cells read
+   these variables so one toggle tightens the whole arena. */
+:root {
+  --ow-card-pad: 1rem;
+  --ow-cell-pad-y: 0.5rem;
+  --ow-gap: 1.5rem;
+}
+:root[data-density="compact"] {
+  --ow-card-pad: 0.625rem;
+  --ow-cell-pad-y: 0.25rem;
+  --ow-gap: 0.75rem;
+}
+.ow-card {
+  padding: var(--ow-card-pad);
+}
+.ow-card.p-4,
+.ow-card.p-5,
+.ow-card.p-8 {
+  padding: var(--ow-card-pad);
+}
+table th,
+table td {
+  padding-top: var(--ow-cell-pad-y);
+  padding-bottom: var(--ow-cell-pad-y);
+}
+
+/* Detail drawer slides in from the right (mini motion, ease-out). */
+.ow-drawer {
+  animation: ow-drawer-in 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+@keyframes ow-drawer-in {
+  from {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+.ow-overlay {
+  animation: ow-fade-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* Live run indicator. */
+.ow-live-dot {
+  animation: ow-live-pulse 1.6s ease-in-out infinite;
+}
+@keyframes ow-live-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
+}

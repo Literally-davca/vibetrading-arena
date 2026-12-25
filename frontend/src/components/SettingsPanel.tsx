@@ -10,11 +10,14 @@ import {
   Trash2,
 } from "lucide-react";
 import { apiFetch, confirmAction, SeasonHud } from "../api/client";
-import { CustomSelect } from "./ui";
+import { CustomSelect, HelpTip } from "./ui";
 
 interface SettingsPanelProps {
   activeSeason: SeasonHud | null;
   quotasData: any;
+  section?: string;
+  search?: string;
+  onDeleteSeason?: () => void;
   onSeasonCreated: (s: SeasonHud) => Promise<void>;
   onRefreshCore: () => Promise<void>;
   setStatusMsg: (msg: string) => void;
@@ -23,11 +26,16 @@ interface SettingsPanelProps {
 export function SettingsPanel({
   activeSeason,
   quotasData,
+  section = "risk",
+  search = "",
+  onDeleteSeason,
   onSeasonCreated,
   onRefreshCore,
   setStatusMsg,
 }: SettingsPanelProps) {
   const [busy, setBusy] = useState(false);
+  const q = search.trim().toLowerCase();
+  const show = (key: string, keywords: string) => (q ? keywords.includes(q) : section === key);
 
   // New season state
   const [newName, setNewName] = useState("Aréna 1000 Kč");
@@ -305,10 +313,13 @@ export function SettingsPanel({
 
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* 1. New Season */}
+      {(show("season", "nová sezóna aréna rozpočet délka režim autopilot smazat") ||
+        show("keys", "klíče api připojení anthropic openrouter trading 212 discord telegram secret")) && (
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+        {show("season", "nová sezóna aréna rozpočet délka režim autopilot smazat") && (
+        <>
         <form onSubmit={handleCreateSeason} className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
-          <h2 className="text-sm font-semibold">Nová sezóna arény</h2>
+          <h2 className="text-sm font-semibold">Nová sezóna</h2>
           <div className="space-y-3 text-xs">
             <label className="block">
               <span className="text-slate-400">Název arény</span>
@@ -350,9 +361,9 @@ export function SettingsPanel({
                 value={newMode}
                 onChange={setNewMode}
                 options={[
-                  { value: "VIRTUAL_OVERRIDE", label: "VIRTUAL_OVERRIDE (Paper sandbox)" },
-                  { value: "VIRTUAL_BUDGET_ON_LIVE", label: "VIRTUAL_BUDGET_ON_LIVE (1000 Kč na T212)" },
-                  { value: "REAL_SYNC", label: "REAL_SYNC (Dedikovaný T212 účet)" },
+                  { value: "VIRTUAL_OVERRIDE", label: "Cvičný režim (bez reálných peněz)" },
+                  { value: "VIRTUAL_BUDGET_ON_LIVE", label: "Rozpočet na živém účtu Trading 212" },
+                  { value: "REAL_SYNC", label: "Živý účet (celý zůstatek)" },
                 ]}
               />
             </label>
@@ -391,7 +402,7 @@ export function SettingsPanel({
                 onChange={(e) => setNewAutopilot(e.target.checked)}
                 className="rounded border-slate-600"
               />
-              <span className="text-slate-300">Zapnout Autopilot (auto-bootstrap & auto-rollover)</span>
+              <span className="text-slate-300">Zapnout autopilota (sám startuje a navazuje sezóny)</span>
             </label>
           </div>
           <button
@@ -401,14 +412,26 @@ export function SettingsPanel({
           >
             Vytvořit a spustit sezónu
           </button>
+          {activeSeason && onDeleteSeason && (
+            <button
+              type="button"
+              onClick={onDeleteSeason}
+              disabled={busy}
+              className="w-full rounded-lg border border-rose-500/40 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/15"
+            >
+              Smazat aktuální sezónu „{activeSeason.season_name}“
+            </button>
+          )}
         </form>
-
-        {/* 2. Encrypted Credentials */}
+        </>
+        )}
+        {show("keys", "klíče api připojení anthropic openrouter trading 212 discord telegram secret") && (
+        <>
         <form onSubmit={handleSaveCredential} className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
           <div className="flex items-center justify-between">
             <h2 className="text-sm font-semibold flex items-center gap-2">
               <KeyRound className="w-4 h-4 text-emerald-400" />
-              Šifrované API klíče & Notifikace
+              Klíče a připojení
             </h2>
           </div>
           <div className="flex flex-wrap gap-2 text-[11px]">
@@ -438,7 +461,7 @@ export function SettingsPanel({
           </div>
           <div className="space-y-3 text-xs">
             <label className="block">
-              <span className="text-slate-400">Provider</span>
+              <span className="text-slate-400">Služba</span>
               <CustomSelect
                 ariaLabel="Provider"
                 className="mt-1 w-full"
@@ -517,30 +540,23 @@ export function SettingsPanel({
             disabled={busy}
             className="w-full py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-semibold"
           >
-            Zašifrovat a uložit
+            Uložit klíč
           </button>
         </form>
+        </>
+        )}
       </div>
+      )}
 
       {/* 2b. Risk settings of the active season */}
-      {activeSeason && (
+      {activeSeason && show("risk", "riziko rozpočet ztráta floor rizikovost devil") && (
         <form onSubmit={handleSaveRiskSettings} className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
           <h2 className="text-sm font-semibold">
-            Riziko sezóny — rozpočet na ztrátu a rizikovost ({activeSeason.season_name})
+            Riziko ({activeSeason.season_name})
           </h2>
-          <p className="text-xs text-slate-400">
-            Rozpočet na ztrátu je maximální povolená ztráta za celé období; ideál
-            na konci je mít stejně nebo více než na začátku a hodnota nesmí
-            klesnout pod tvrdý floor (počáteční kapitál minus rozpočet).
-            Dokud z něj zbývá, agent smí riskovat a nákupy se povolují; po vyčerpání
-            (aktuální ztráta + otevřené riziko do stop-lossů) se nové nákupy blokují.
-            Cíl je vždy co největší výdělek; rizikovost se nastavuje automaticky
-            podle rozpočtu na ztrátu a určuje rozdělení peněz (velikost pozic) a
-            úroveň Ďáblova advokáta. Velký nevyčerpaný rozpočet = větší pozice a
-            měkčí Ďábel, jak se rozpočet čerpá, pozice se zmenšují a Ďábel
-            zpřísňuje. Ruční volba je jen volitelný override. Žádná povinná
-            expozice ani deadline — v špatném období může agent dál držet
-            hotovost, když to zdůvodní.
+          <p className="flex items-center gap-1 text-xs text-muted">
+            Kolik smí agent prodělat a jak moc má riskovat.
+            <HelpTip text="Rozpočet na ztrátu je maximální povolená ztráta za celé období; ideál na konci je stejně nebo více než na začátku a hodnota nesmí klesnout pod tvrdý floor. Dokud z rozpočtu zbývá, nákupy se povolují, po vyčerpání se blokují. Rizikovost se odvozuje automaticky z rozpočtu a určuje velikost pozic a přísnost Ďáblova advokáta. Žádná povinná expozice ani deadline — v špatném období může agent držet hotovost, když to zdůvodní." />
           </p>
           <div className="text-xs text-slate-300">
             Zbývá riskovat:{" "}
@@ -593,11 +609,12 @@ export function SettingsPanel({
       )}
 
       {/* 3. Whitelist & T212 Catalog */}
-      {activeSeason && (
-        <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
+      {activeSeason && show("whitelist", "whitelist povolené akcie tickery katalog trading 212") && (
+        <section className="ow-card space-y-4 border border-line bg-surface">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-sm font-semibold">
-              Hard Whitelist sezóny & T212 Katalog ({activeSeason.season_name})
+            <h2 className="flex items-center gap-1 text-sm font-semibold">
+              Povolené akcie ({activeSeason.season_name})
+              <HelpTip text="Agent smí obchodovat jen akcie z tohoto seznamu. Prázdný seznam znamená, že nemá pro co stáhnout ceny a každá kontrola skončí držením hotovosti." />
             </h2>
             <button
               onClick={async () => {
@@ -615,7 +632,7 @@ export function SettingsPanel({
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs"
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              Synchronizovat T212 katalog
+              Načíst katalog Trading 212
             </button>
           </div>
 
@@ -627,11 +644,11 @@ export function SettingsPanel({
 
           {/* Current Whitelist */}
           <div className="space-y-2">
-            <div className="text-xs text-slate-400">Povolené tickery v této sezóně:</div>
+            <div className="text-xs text-slate-400">Povolené akcie v této sezóně:</div>
             {whitelist.length === 0 ? (
               <div className="space-y-2">
                 <div className="text-xs text-amber-300">
-                  Whitelist je prázdný — agent nemá žádné tickery, pro které by stáhl ceny,
+                  Seznam je prázdný — agent nemá žádné akcie, pro které by stáhl ceny,
                   takže každá kontrola skončí HOLD (no-market-data). Vyber akcie z katalogu
                   níže, nebo přidej startovní sadu.
                 </div>
@@ -657,7 +674,7 @@ export function SettingsPanel({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25 text-xs"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Přidat startovní whitelist
+                  Přidat startovní sadu
                 </button>
               </div>
             ) : (
@@ -726,7 +743,7 @@ export function SettingsPanel({
               <input
                 value={catalogQuery}
                 onChange={(e) => handleSearchCatalog(e.target.value)}
-                placeholder="Hledat v T212 katalogu (např. AAPL, NVDA, VWCE, SAP, AZN)..."
+                placeholder="Hledat akcie (např. AAPL, NVDA, VWCE, SAP)…"
                 className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-8 pr-3 py-2 text-xs"
               />
             </div>
@@ -756,11 +773,12 @@ export function SettingsPanel({
       )}
 
       {/* 4. Quotas & agy PTY Login */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      {show("model", "model kvóty agy antigravity openrouter limity rezerva přihlášení") && (
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         <form onSubmit={handleSaveQuotas} className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
           <h2 className="text-sm font-semibold flex items-center gap-2">
             <ShieldCheck className="w-4 h-4 text-sky-400" />
-            4 prahy kvót Antigravity & OpenRouter Free
+            Limity modelů
           </h2>
           <div className="grid grid-cols-2 gap-3 text-xs">
             <label className="block">
@@ -841,7 +859,7 @@ export function SettingsPanel({
             }}
             className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-600 text-xs font-medium"
           >
-            Spustit PTY login (`agy login --no-browser`)
+            Přihlásit agy
           </button>
           {agyLoginState && (
             <div className="bg-slate-950 border border-slate-800 rounded-lg p-3 space-y-2 text-xs">
@@ -860,7 +878,7 @@ export function SettingsPanel({
                   <input
                     value={agyCode}
                     onChange={(e) => setAgyCode(e.target.value)}
-                    placeholder="Vlož OAuth kód..."
+                    placeholder="Vlož přihlašovací kód…"
                     className="flex-1 bg-slate-900 border border-slate-700 rounded px-2.5 py-1.5"
                   />
                   <button
@@ -883,10 +901,15 @@ export function SettingsPanel({
           )}
         </div>
       </div>
+      )}
 
-      {/* 5. Prompt Versions */}
-      <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
-        <h2 className="text-sm font-semibold">Verze systémových promptů</h2>
+      {/* Prompty */}
+      {show("prompts", "prompty verze systémový prompt devil") && (
+      <section className="ow-card space-y-4 border border-line bg-surface">
+        <h2 className="flex items-center gap-1 text-sm font-semibold">
+          Verze promptů
+          <HelpTip text="Systémový prompt určuje, jak agent uvažuje. Nová verze se uloží vedle starých, stará se nepřepíše." />
+        </h2>
         <div className="flex flex-wrap gap-2 text-xs">
           {promptVersions.map((pv) => (
             <span key={pv.id} className="px-2.5 py-1 rounded bg-slate-950 border border-slate-700 font-mono text-emerald-300">
@@ -937,6 +960,7 @@ export function SettingsPanel({
           </button>
         </div>
       </section>
+      )}
     </div>
   );
 }

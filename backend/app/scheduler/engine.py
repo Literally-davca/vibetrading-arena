@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import time
@@ -10,7 +11,7 @@ from typing import Any
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from sqlalchemy import desc, func, select, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.models import (
     AccountMode,
@@ -201,6 +202,56 @@ async def recover_stale_running_wakeups(
             attempt=attempt,
             focus=wakeup.focus or None,
             reason="claimed wakeup had no finishing worker; scheduled for catch-up",
+        )
+    if recovered:
+        await db.commit()
+    return recovered
+
+
+STALE_RUNNING_AGENT_RUN_MINUTES = 30
+
+
+async def recover_stale_running_agent_runs(
+    db: AsyncSession, now: datetime | None = None
+) -> int:
+    """Close live-run rows whose worker vanished (deploy/crash mid-run).
+
+    A run row is created with status="running" so the UI can watch it live;
+    if the process dies before the final update, the row would otherwise
+    claim "běží" forever. After the stale window it is closed as
+    interrupted with a named reason.
+    """
+
+    now = now or utcnow()
+    cutoff = now - timedelta(minutes=STALE_RUNNING_AGENT_RUN_MINUTES)
+    rows = list(
+        (
+            await db.execute(
+                select(AgentRun).where(AgentRun.status == "running")
+            )
+        )
+        .scalars()
+        .all()
+    )
+    recovered = 0
+    for run in rows:
+        started = run.started_at or run.created_at
+        if started is not None and _aware_utc(started) > cutoff:
+            continue
+        run.status = "interrupted"
+        run.ok = False
+        run.error = run.error or "Běh byl přerušen (restart nebo pád serveru během kontroly)."
+        run.summary = run.summary or run.error
+        run.finished_at = now
+        recovered += 1
+        log_event(
+            logger,
+            "AGENT_RUN_INTERRUPTED",
+            "warning",
+            agent_run_id=run.id,
+            season_id=run.season_id,
+            user_id=run.user_id,
+            reason="running agent run had no finishing worker",
         )
     if recovered:
         await db.commit()
@@ -450,11 +501,125 @@ async def run_agent_cycle(
     manual: bool = False,
     quota_override: bool = False,
 ) -> dict[str, Any]:
+    """Run one cycle while persisting a live "running" AgentRun row.
+
+    The row is created before the cycle starts and its event timeline is
+    flushed about once a second from a side session, so the UI can show
+    Myšlení agenta in realtime (provider selection, model call started,
+    grounding, execution) instead of only after the run finishes. The
+    final update reuses the same row; a crash leaves it "running" for
+    recover_stale_running_agent_runs to close as interrupted.
+    """
+    events: list[dict[str, Any]] = []
+    live_run = AgentRun(
+        user_id=season.user_id,
+        season_id=season.id,
+        trigger_reason=trigger_reason[:64],
+        focus=focus,
+        dry_run=dry_run,
+        ok=False,
+        deferred=False,
+        status="running",
+        summary="Běží…",
+        events=[],
+        started_at=utcnow(),
+    )
+    db.add(live_run)
+    await db.commit()
+    await db.refresh(live_run)
+    live_run_id = live_run.id
+    bind = db.bind
+
+    async def _flush_live_events() -> None:
+        flushed = 0
+        factory = async_sessionmaker(
+            bind=bind, class_=AsyncSession, expire_on_commit=False, autoflush=False
+        )
+        while True:
+            await asyncio.sleep(1.0)
+            if len(events) == flushed:
+                continue
+            snapshot = list(events)
+            flushed = len(snapshot)
+            provider = next(
+                (str(e["provider"]) for e in reversed(snapshot) if e.get("provider")), ""
+            )
+            model = next(
+                (str(e["model"]) for e in reversed(snapshot) if e.get("model")), ""
+            )
+            try:
+                async with factory() as side:
+                    row = await side.get(AgentRun, live_run_id)
+                    if row is None or row.status != "running":
+                        return
+                    row.events = snapshot
+                    if provider:
+                        row.provider = provider[:32]
+                    if model:
+                        row.model_used = model[:128]
+                    await side.commit()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # live view is best-effort, never break the run
+                logger.debug("live agent-run flush failed (%s)", type(exc).__name__)
+
+    flusher = asyncio.create_task(_flush_live_events())
+    try:
+        return await _run_agent_cycle_inner(
+            db,
+            season,
+            is_bootstrap=is_bootstrap,
+            priority=priority,
+            dry_run=dry_run,
+            trigger_reason=trigger_reason,
+            focus=focus,
+            scheduling=scheduling,
+            run_id=run_id,
+            manual=manual,
+            quota_override=quota_override,
+            _events=events,
+            _live_run=live_run,
+        )
+    except Exception as exc:
+        try:
+            await db.rollback()
+            row = await db.get(AgentRun, live_run_id)
+            if row is not None and row.status == "running":
+                row.status = "error"
+                row.ok = False
+                row.error = f"{type(exc).__name__}: {exc}"
+                row.summary = row.error
+                row.events = list(events)
+                row.finished_at = utcnow()
+                await db.commit()
+        except Exception:
+            logger.debug("closing live agent-run after error failed", exc_info=True)
+        raise
+    finally:
+        flusher.cancel()
+        await asyncio.gather(flusher, return_exceptions=True)
+
+
+async def _run_agent_cycle_inner(
+    db: AsyncSession,
+    season: ArenaSeason,
+    is_bootstrap: bool = False,
+    priority: str = "routine",
+    dry_run: bool = False,
+    trigger_reason: str = "scheduled",
+    focus: str = "",
+    scheduling: dict[str, Any] | None = None,
+    run_id: str | None = None,
+    manual: bool = False,
+    quota_override: bool = False,
+    _events: list[dict[str, Any]] | None = None,
+    _live_run: AgentRun | None = None,
+) -> dict[str, Any]:
     """Execute one complete AI cycle (HUD -> Context -> LLMRouter -> optional execution -> journal)."""
-    cycle_started_at = utcnow()
+    cycle_started_at = (_live_run.started_at if _live_run is not None else None) or utcnow()
     cycle_started = time.monotonic()
     run_id = run_id or uuid.uuid4().hex[:12]
-    events: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = _events if _events is not None else []
     base_fields: dict[str, Any] = {
         "run_id": run_id,
         "user_id": season.user_id,
@@ -602,6 +767,22 @@ async def run_agent_cycle(
         context_prompt=text_fingerprint(context_prompt),
     )
     mcp_token = issue_scoped_mcp_token(season.user_id, season.id, run_id, dry_run=dry_run)
+
+    if _live_run is not None:
+        # Make inputs/prompts visible in the live view before the model
+        # call, not only in the finished trace.
+        _live_run.input_snapshot = {
+            "hud": hud,
+            "budgets": budgets,
+            "market_snapshots": snapshots,
+            "focus": focus,
+            "scheduling": scheduling,
+        }
+        _live_run.system_prompt = sys_prompt
+        _live_run.prompt_preview = context_prompt
+        _live_run.prompt_version_tag = pv.version_tag
+        _live_run.events = list(events)
+        await db.commit()
 
     router = LLMRouter()
     result: RouterRunResult = await router.execute_agent_decision(
@@ -927,7 +1108,8 @@ async def run_agent_cycle(
     # Persist the full reasoning trace (inputs, prompt, raw attempts,
     # verdict) for the read-only "Myšlení agenta" view — also for dry-runs
     # and hard-fails, which otherwise left no trace. No secrets/tokens here.
-    agent_run = AgentRun(
+    agent_run = _live_run if _live_run is not None else AgentRun()
+    for _field, _value in dict(
         user_id=season.user_id,
         season_id=season.id,
         trigger_reason=trigger_reason[:64],
@@ -960,7 +1142,8 @@ async def run_agent_cycle(
         started_at=cycle_started_at,
         finished_at=finished_at,
         duration_ms=duration_ms,
-    )
+    ).items():
+        setattr(agent_run, _field, _value)
     db.add(agent_run)
     await db.commit()
     await db.refresh(agent_run)
@@ -1578,6 +1761,7 @@ class ArenaScheduler:
         try:
             async with factory() as db:
                 recovered = await recover_stale_running_wakeups(db, now)
+                await recover_stale_running_agent_runs(db, now)
                 if recovered:
                     log_event(
                         logger,

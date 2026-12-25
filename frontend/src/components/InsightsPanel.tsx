@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { BookOpen, Play, Plus, RefreshCw, Trophy } from "lucide-react";
 import { apiFetch, SeasonHud } from "../api/client";
-import { CustomSelect } from "./ui";
+import { CustomSelect, DetailContent, HelpTip } from "./ui";
 
 const RANGES = [
   ["all", "Celé období"],
@@ -21,11 +21,17 @@ export function InsightsPanel({
   activeSeason,
   setStatusMsg,
   onRefreshCore,
+  onRunStarted,
+  onDetail,
+  onSelectAgent,
   section = "overview",
 }: {
   activeSeason: SeasonHud;
   setStatusMsg: (m: string) => void;
   onRefreshCore: () => Promise<void>;
+  onRunStarted?: () => void;
+  onDetail?: (d: DetailContent) => void;
+  onSelectAgent?: (seasonId: string) => void;
   section?: "overview" | "agents" | "diary";
 }) {
   const [focus, setFocus] = useState("");
@@ -72,7 +78,10 @@ export function InsightsPanel({
 
   async function handleRunNow() {
     setBusy(true);
-    setStatusMsg("Spouštím kontrolu hned (interní kvóty se obcházejí)…");
+    setStatusMsg("Spouštím kontrolu hned… průběh vidíš živě v Myšlení agenta.");
+    // Switch to the live view right away; the request keeps running and
+    // the live-run polling shows each step as it happens.
+    onRunStarted?.();
     try {
       const res = await apiFetch<any>(`/api/seasons/${activeSeason.season_id}/run-now`, {
         method: "POST",
@@ -103,8 +112,8 @@ export function InsightsPanel({
       setDiary(res);
       if (!res.narrative) {
         setStatusMsg(
-          `Modelový narativ není dostupný (${res.narrative_unavailable_reason || "bez modelu"}), ` +
-            "zobrazuje se deterministický deník."
+          `Souhrn modelem není dostupný (${res.narrative_unavailable_reason || "bez modelu"}), ` +
+            "zobrazuje se základní deník."
         );
       }
     } catch (err: any) {
@@ -140,6 +149,23 @@ export function InsightsPanel({
     } finally {
       setBusy(false);
     }
+  }
+
+  function openAgentDetail(a: any) {
+    onDetail?.({
+      title: a.season_name,
+      subtitle: "Konkurenční agent",
+      rows: [
+        ["Hodnota", `${a.equity_czk} Kč`],
+        ["Zisk / ztráta", `${a.pnl_pct} %`],
+        ["Obchodů", String(a.trades)],
+        ["Úspěšnost", a.win_rate_pct ? `${a.win_rate_pct} %` : "—"],
+        ["Model", `${a.preferred_provider}${a.preferred_model ? ` / ${a.preferred_model}` : ""}`],
+        ["Riziko", a.risk_appetite_label],
+      ],
+      actionLabel: "Přepnout na tohoto agenta",
+      onAction: () => onSelectAgent?.(a.season_id),
+    });
   }
 
   const chart = useMemo(() => {
@@ -190,9 +216,9 @@ export function InsightsPanel({
             <Play className="h-3.5 w-3.5" /> Spustit kontrolu
           </button>
         </div>
-        <p className="text-[11px] text-slate-500">
-          Ruční spuštění obchází interní kvótové rezervy a odklady; reálný limit
-          poskytovatele obejít nejde a jeho chyba se pojmenuje.
+        <p className="flex items-center gap-1 text-[11px] text-faint">
+          Zaměření je volitelné.
+          <HelpTip text="Ruční spuštění obchází interní kvótové rezervy a odklady. Reálný limit poskytovatele obejít nejde a jeho chyba se pojmenuje v průběhu běhu." />
         </p>
       </section>
 
@@ -239,8 +265,26 @@ export function InsightsPanel({
               );
               if (!nearest) return null;
               return (
-                <circle key={i} cx={chart.x(t)} cy={chart.y(nearest.v)} r="4"
-                        fill={markerColor(m.action)} stroke="#0f172a">
+                <circle
+                  key={i}
+                  cx={chart.x(t)}
+                  cy={chart.y(nearest.v)}
+                  r="5"
+                  fill={markerColor(m.action)}
+                  stroke="var(--ow-surface)"
+                  className="cursor-pointer"
+                  onClick={() =>
+                    onDetail?.({
+                      title: `${m.action} ${m.yf_ticker}`,
+                      subtitle: fmtDate(m.at),
+                      body: (
+                        <p className="whitespace-pre-wrap text-sm leading-relaxed text-ink-2">
+                          {m.reason}
+                        </p>
+                      ),
+                    })
+                  }
+                >
                   <title>{`${m.action} ${m.yf_ticker} — ${fmtDate(m.at)}\n${m.reason}`}</title>
                 </circle>
               );
@@ -252,7 +296,7 @@ export function InsightsPanel({
         <div className="flex flex-wrap gap-4 text-[11px] text-slate-400">
           <span><span className="text-emerald-400">—</span> portfolio</span>
           <span><span className="text-sky-400">- -</span> benchmark (prosté držení od začátku)</span>
-          <span>● BUY / SELL / HOLD (najetím se ukáže důvod)</span>
+          <span>● rozhodnutí (kliknutím detail)</span>
           {history?.benchmark?.available ? (
             <span>
               Benchmark: {history.benchmark.return_pct} % → {history.benchmark.value_czk} Kč
@@ -266,12 +310,26 @@ export function InsightsPanel({
         {(history?.markers || []).length > 0 && (
           <div className="max-h-40 overflow-y-auto space-y-1">
             {[...history.markers].reverse().slice(0, 20).map((m: any, i: number) => (
-              <div key={i} className="text-[11px] text-slate-400">
+              <button
+                key={i}
+                onClick={() =>
+                  onDetail?.({
+                    title: `${m.action} ${m.yf_ticker}`,
+                    subtitle: fmtDate(m.at),
+                    body: (
+                      <p className="whitespace-pre-wrap text-sm leading-relaxed text-ink-2">
+                        {m.reason}
+                      </p>
+                    ),
+                  })
+                }
+                className="block w-full rounded-lg px-2 py-1 text-left text-[11px] text-muted hover:bg-chip"
+              >
                 <span style={{ color: markerColor(m.action) }} className="font-semibold">
                   {m.action} {m.yf_ticker}
                 </span>{" "}
                 {fmtDate(m.at)} — {m.reason}
-              </div>
+              </button>
             ))}
           </div>
         )}
@@ -290,14 +348,14 @@ export function InsightsPanel({
             disabled={busy}
             className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
           >
-            <RefreshCw className="h-3.5 w-3.5" /> Doplnit modelový narativ
+            <RefreshCw className="h-3.5 w-3.5" /> Doplnit souhrn modelem
           </button>
         </div>
         {diary?.narrative && (
           <div className="rounded-lg bg-slate-950 border border-slate-800 p-3 text-xs leading-relaxed text-slate-200 whitespace-pre-wrap">
             {diary.narrative}
             <div className="mt-2 text-[11px] text-slate-500">
-              Narativ: {diary.narrative_meta?.provider}/{diary.narrative_meta?.model_used}
+              Souhrn: {diary.narrative_meta?.provider}/{diary.narrative_meta?.model_used}
             </div>
           </div>
         )}
@@ -306,7 +364,7 @@ export function InsightsPanel({
         </pre>
         {(activeSeason.post_mortem_lessons || []).length > 0 && (
           <div className="text-xs text-slate-400 space-y-1">
-            <div className="font-semibold text-slate-300">Post-mortem poučení</div>
+            <div className="font-semibold text-slate-300">Poučení z uzavřených obchodů</div>
             {[...(activeSeason.post_mortem_lessons || [])].reverse().slice(0, 5).map((l, i) => (
               <div key={i}>• {l}</div>
             ))}
@@ -316,12 +374,32 @@ export function InsightsPanel({
 
       )}
       {section === "agents" && (
-      <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-        <h2 className="text-sm font-semibold inline-flex items-center gap-1.5">
-          <Trophy className="h-4 w-4" /> Agenti proti sobě (max {comparison?.max_agents ?? 3})
+      <section id="agents-compare" className="ow-card scroll-mt-40 space-y-3 border border-line bg-surface">
+        <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold">
+          <Trophy className="h-4 w-4" /> Srovnání agentů (max {comparison?.max_agents ?? 3})
         </h2>
         {(comparison?.agents || []).length > 0 && (
-          <div className="overflow-x-auto">
+          <>
+          <div className="space-y-2 sm:hidden">
+            {comparison.agents.map((a: any) => (
+              <button
+                key={a.season_id}
+                onClick={() => openAgentDetail(a)}
+                className="block w-full rounded-xl border border-line bg-inset px-3 py-2.5 text-left"
+              >
+                <span className="flex items-baseline justify-between gap-2">
+                  <span className="font-semibold">{a.season_name}</span>
+                  <span className={`font-mono-num text-sm font-bold ${Number(a.pnl_pct) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                    {a.pnl_pct} %
+                  </span>
+                </span>
+                <span className="mt-0.5 block whitespace-normal text-xs text-muted">
+                  {a.equity_czk} Kč · {a.trades} obchodů · riziko {a.risk_appetite_label}
+                </span>
+              </button>
+            ))}
+          </div>
+          <div className="hidden overflow-x-auto sm:block">
             <table className="w-full text-xs text-left font-mono-num">
               <thead className="text-slate-400 border-b border-slate-800">
                 <tr>
@@ -329,14 +407,19 @@ export function InsightsPanel({
                   <th className="py-2 pr-3">Model</th>
                   <th className="py-2 pr-3">Riziko</th>
                   <th className="py-2 pr-3">Hodnota</th>
-                  <th className="py-2 pr-3">P&amp;L</th>
+                  <th className="py-2 pr-3">Zisk / ztráta</th>
                   <th className="py-2 pr-3">Obchodů</th>
-                  <th className="py-2">Win rate</th>
+                  <th className="py-2">Úspěšnost</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
                 {comparison.agents.map((a: any) => (
-                  <tr key={a.season_id}>
+                  <tr
+                    key={a.season_id}
+                    onClick={() => openAgentDetail(a)}
+                    className="cursor-pointer hover:bg-chip/60"
+                    title="Otevřít detail agenta"
+                  >
                     <td className="py-2 pr-3 font-semibold text-slate-200">{a.season_name}</td>
                     <td className="py-2 pr-3">
                       {a.preferred_provider}
@@ -354,8 +437,9 @@ export function InsightsPanel({
               </tbody>
             </table>
           </div>
+          </>
         )}
-        <form onSubmit={handleClone} className="flex flex-wrap gap-2">
+        <form id="agents-add" onSubmit={handleClone} className="flex flex-wrap gap-2">
           <input
             value={cloneName}
             onChange={(e) => setCloneName(e.target.value)}
@@ -425,11 +509,18 @@ export function ArenaSettingsExtras({
   activeSeason,
   setStatusMsg,
   onRefreshCore,
+  section = "notifications",
+  search = "",
 }: {
   activeSeason: SeasonHud | null;
   setStatusMsg: (m: string) => void;
   onRefreshCore: () => Promise<void>;
+  section?: string;
+  search?: string;
 }) {
+  const q = search.trim().toLowerCase();
+  const show = (key: string, keywords: string) =>
+    q ? keywords.includes(q) : section === key;
   const [prefs, setPrefs] = useState<any>(null);
   const [benchmark, setBenchmark] = useState("");
   const [provider, setProvider] = useState("auto");
@@ -517,8 +608,9 @@ export function ArenaSettingsExtras({
 
   return (
     <div className="space-y-6">
-      <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-        <h2 className="text-sm font-semibold">Upozornění — kanály a události</h2>
+      {show("notifications", "upozornění notifikace discord telegram e-mail kanály události") && (
+      <section className="ow-card space-y-3 border border-line bg-surface">
+        <h2 className="text-sm font-semibold">Upozornění</h2>
         {prefs ? (
           <>
             <div className="flex flex-wrap gap-4 text-xs text-slate-300">
@@ -551,10 +643,16 @@ export function ArenaSettingsExtras({
           <p className="text-xs text-slate-400">Načítám nastavení upozornění…</p>
         )}
       </section>
+      )}
 
-      {activeSeason && (
-        <section className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
-          <h2 className="text-sm font-semibold">Benchmark a model agenta</h2>
+      {activeSeason && (show("benchmark", "benchmark index etf srovnání vwce") || show("model", "model poskytovatel agy anthropic openrouter")) && (
+        <section className="ow-card space-y-3 border border-line bg-surface">
+          <h2 className="text-sm font-semibold">
+            {show("benchmark", "benchmark index etf srovnání vwce") && !show("model", "model poskytovatel agy anthropic openrouter")
+              ? "Benchmark"
+              : "Model agenta"}
+          </h2>
+          {show("benchmark", "benchmark index etf srovnání vwce") && (
           <div className="flex flex-wrap items-center gap-2">
             <CustomSelect
               ariaLabel="Benchmark ETF"
@@ -570,6 +668,8 @@ export function ArenaSettingsExtras({
               Uložit benchmark
             </button>
           </div>
+          )}
+          {show("model", "model poskytovatel agy anthropic openrouter") && (
           <div className="flex flex-wrap items-center gap-2">
             <CustomSelect
               ariaLabel="Poskytovatel modelu"
@@ -590,6 +690,7 @@ export function ArenaSettingsExtras({
               Uložit model
             </button>
           </div>
+          )}
         </section>
       )}
     </div>

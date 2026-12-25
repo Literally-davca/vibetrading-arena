@@ -171,10 +171,17 @@ function fmtTime(iso?: string): string {
 
 function actionBadge(run: AgentRun) {
   const action = run.decision?.action;
+  if (run.status === "running")
+    return (
+      <Badge tone="accent">
+        <span className="ow-live-dot h-2 w-2 rounded-full bg-emerald-400" /> Běží
+      </Badge>
+    );
+  if (run.status === "interrupted") return <Badge tone="warning">Přerušeno</Badge>;
   if (run.groundingStatus === "hard_fail")
     return (
       <Badge tone="danger">
-        <AlertOctagon className="h-3 w-3" /> hard_fail
+        <AlertOctagon className="h-3 w-3" /> Neprošlo kontrolou
       </Badge>
     );
   if (action === "BUY") return <Badge tone="positive">BUY</Badge>;
@@ -210,6 +217,18 @@ function RunDetail({
   liveHud: unknown;
   liveBudgets: unknown;
 }) {
+  const [, setTick] = useState(0);
+  const isRunning = run.status === "running";
+  useEffect(() => {
+    if (!isRunning) return;
+    const timer = window.setInterval(() => setTick((t) => t + 1), 1000);
+    return () => window.clearInterval(timer);
+  }, [isRunning]);
+  const elapsedSec =
+    isRunning && run.startedAt
+      ? Math.max(0, Math.round((Date.now() - new Date(run.startedAt).getTime()) / 1000))
+      : null;
+  const lastEvent = run.events && run.events.length > 0 ? run.events[run.events.length - 1] : null;
   const hardFail = run.groundingStatus === "hard_fail";
   const hold = run.decision?.action === "HOLD";
   const devil = run.devilAdvocate;
@@ -240,10 +259,10 @@ function RunDetail({
       >
         <div className="flex flex-wrap items-center gap-2">
           {actionBadge(run)}
-          {run.dryRun && <Badge tone="info">dry-run (bez exekuce)</Badge>}
+          {run.dryRun && <Badge tone="info">zkušební běh</Badge>}
           {run.groundingStatus && !hardFail && (
             <Badge tone={run.groundingStatus === "passed" ? "positive" : "warning"}>
-              grounding: {run.groundingStatus}
+              kontrola dat: {run.groundingStatus}
             </Badge>
           )}
           {run.executed !== undefined && (
@@ -253,19 +272,51 @@ function RunDetail({
           )}
           <span className="text-xs text-muted">{fmtTime(run.createdAt)}</span>
         </div>
+        {isRunning && (
+          <p className="mt-2 flex items-center gap-2 text-xs font-medium text-accent" role="status">
+            <span className="ow-live-dot h-2 w-2 rounded-full bg-emerald-400" />
+            Běží{elapsedSec !== null ? ` ${elapsedSec} s` : ""}
+            {lastEvent ? ` · poslední krok: ${String(lastEvent.event)}` : " · připravuje data"}
+            {run.provider ? ` · ${run.provider}${run.model ? ` / ${run.model}` : ""}` : ""}
+          </p>
+        )}
         <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-1.5 text-xs sm:grid-cols-4">
           {[
-            ["Zdroj", run.source],
-            ["Trigger", run.trigger],
+            
+            [
+              "Spuštění",
+              (
+                {
+                  manual_run_now: "Ručně",
+                  manual_dry_run: "Zkušební běh",
+                  scheduled: "Naplánovaná kontrola",
+                  autopilot_bootstrap: "První spuštění",
+                  monitor: "Hlídač",
+                } as Record<string, string>
+              )[run.trigger || ""] || run.trigger,
+            ],
             ["Zaměření", run.focus],
             [
               "Délka běhu",
               run.durationMs !== undefined ? `${(run.durationMs / 1000).toFixed(1)} s` : undefined,
             ],
-            ["Provider", run.provider],
+            ["Poskytovatel", run.provider],
             ["Model", run.model],
-            ["Prompt", run.promptVersion],
-            ["Stav", run.status || (run.ok === undefined ? undefined : run.ok ? "ok" : "neúspěch")],
+            ["Verze promptu", run.promptVersion],
+            [
+              "Stav",
+              (
+                {
+                  running: "Běží",
+                  ok: "Hotovo",
+                  error: "Chyba",
+                  deferred: "Odloženo",
+                  hard_fail: "Neprošlo kontrolou",
+                  interrupted: "Přerušeno",
+                } as Record<string, string>
+              )[run.status || ""] ||
+                (run.ok === undefined ? undefined : run.ok ? "Hotovo" : "Neúspěch"),
+            ],
           ]
             .filter(([, v]) => v)
             .map(([k, v]) => (
@@ -284,10 +335,10 @@ function RunDetail({
       </div>
 
       <Section
-        title="Průběh akcí a volání modelu"
+        title="Průběh"
         icon={<ScrollText className="h-4 w-4 text-accent" />}
         defaultOpen
-        badge={run.events?.length ? <Badge>{run.events.length} událostí</Badge> : undefined}
+        badge={run.events?.length ? <Badge>{run.events.length} kroků</Badge> : undefined}
       >
         {run.events && run.events.length > 0 ? (
           <ol className="relative space-y-3 border-l border-line pl-5">
@@ -332,8 +383,7 @@ function RunDetail({
           </ol>
         ) : (
           <EmptyState>
-            K tomuto staršímu běhu zatím není uložená timeline událostí. Nové běhy ji mají
-            včetně každého volání modelu, grounding validace a exekuce.
+            K tomuto staršímu běhu není uložený průběh. Nové běhy ho mají včetně každého volání modelu.
           </EmptyState>
         )}
       </Section>
@@ -342,31 +392,31 @@ function RunDetail({
         title="Vstupní data"
         icon={<Database className="h-4 w-4 text-accent" />}
         defaultOpen
-        badge={!hasInput ? <Badge tone="warning">snapshot chybí</Badge> : undefined}
+        badge={!hasInput ? <Badge tone="warning">data chybí</Badge> : undefined}
       >
         {hasInput ? (
           <div className="space-y-3">
             {run.hud != null && (
               <div>
-                <h4 className="mb-1.5 text-xs font-semibold text-ink">HUD</h4>
+                <h4 className="mb-1.5 text-xs font-semibold text-ink">Stav portfolia</h4>
                 <JsonBlock value={run.hud} />
               </div>
             )}
             {run.budgets != null && (
               <div>
-                <h4 className="mb-1.5 text-xs font-semibold text-ink">Budgets / kvóty</h4>
+                <h4 className="mb-1.5 text-xs font-semibold text-ink">Limity</h4>
                 <JsonBlock value={run.budgets} />
               </div>
             )}
             {run.marketSnapshots != null && (
               <div>
-                <h4 className="mb-1.5 text-xs font-semibold text-ink">Market snapshots</h4>
+                <h4 className="mb-1.5 text-xs font-semibold text-ink">Ceny akcií</h4>
                 <JsonBlock value={run.marketSnapshots} maxHeight="max-h-96" />
               </div>
             )}
             {run.messages != null && (
               <div>
-                <h4 className="mb-1.5 text-xs font-semibold text-ink">Zprávy / news</h4>
+                <h4 className="mb-1.5 text-xs font-semibold text-ink">Zprávy</h4>
                 <JsonBlock value={run.messages} />
               </div>
             )}
@@ -374,20 +424,17 @@ function RunDetail({
         ) : (
           <div className="space-y-3">
             <EmptyState>
-              Backend k tomuto běhu zatím nevrací vstupní snapshot (očekává se{" "}
-              <code>input_snapshot</code> / <code>hud_snapshot</code>, <code>budgets</code>,{" "}
-              <code>market_snapshots</code>, <code>messages</code>). Níže je jen aktuální živý
-              kontext sezóny — není to snapshot z tohoto běhu.
+              K tomuto běhu nejsou uložená vstupní data. Níže je jen aktuální stav sezóny.
             </EmptyState>
             {liveHud != null && (
               <div>
-                <h4 className="mb-1.5 text-xs font-semibold text-ink">Aktuální HUD (živá data)</h4>
+                <h4 className="mb-1.5 text-xs font-semibold text-ink">Aktuální stav portfolia</h4>
                 <JsonBlock value={liveHud} />
               </div>
             )}
             {liveBudgets != null && (
               <div>
-                <h4 className="mb-1.5 text-xs font-semibold text-ink">Aktuální budgets (živá data)</h4>
+                <h4 className="mb-1.5 text-xs font-semibold text-ink">Aktuální limity</h4>
                 <JsonBlock value={liveBudgets} />
               </div>
             )}
@@ -395,32 +442,29 @@ function RunDetail({
         )}
       </Section>
 
-      <Section title="Prompt" icon={<FileText className="h-4 w-4 text-accent" />}>
+      <Section title="Zadání pro model" icon={<FileText className="h-4 w-4 text-accent" />}>
         {run.promptPreview || run.systemPrompt ? (
           <div className="space-y-3">
             {run.systemPrompt && (
               <div>
-                <h4 className="mb-1.5 text-xs font-semibold text-ink">System prompt</h4>
+                <h4 className="mb-1.5 text-xs font-semibold text-ink">Systémové zadání</h4>
                 <JsonBlock value={run.systemPrompt} maxHeight="max-h-64" />
               </div>
             )}
             {run.promptPreview && (
               <div>
-                <h4 className="mb-1.5 text-xs font-semibold text-ink">Kontextový prompt (náhled)</h4>
+                <h4 className="mb-1.5 text-xs font-semibold text-ink">Data a kontext</h4>
                 <JsonBlock value={run.promptPreview} maxHeight="max-h-96" />
               </div>
             )}
           </div>
         ) : (
-          <EmptyState>
-            Prompt se k tomuto běhu zatím nevrací (očekává se <code>prompt_preview</code>, případně{" "}
-            <code>system_prompt</code>). U dry-runu ho backend vrací už teď.
-          </EmptyState>
+          <EmptyState>Zadání se k tomuto běhu neuložilo.</EmptyState>
         )}
       </Section>
 
       <Section
-        title="Raw výstupy modelu (pokusy)"
+        title="Odpovědi modelu"
         icon={<Sparkles className="h-4 w-4 text-accent" />}
         defaultOpen={hardFail}
         badge={attempts.length ? <Badge>{attempts.length}×</Badge> : undefined}
@@ -442,14 +486,15 @@ function RunDetail({
           </ol>
         ) : (
           <EmptyState>
-            Raw výstupy se k tomuto běhu zatím nevrací (očekává se <code>raw_outputs: string[]</code>{" "}
-            v pořadí pokusů, případně <code>attempts[]</code>). U dry-runu je backend vrací už teď.
+            {run.status === "running"
+              ? "Model ještě neodpověděl."
+              : "Odpověď modelu se k tomuto běhu neuložila."}
           </EmptyState>
         )}
       </Section>
 
       <Section
-        title="Grounding"
+        title="Kontrola dat"
         icon={<ShieldCheck className="h-4 w-4 text-accent" />}
         defaultOpen={hardFail}
         badge={
@@ -464,17 +509,14 @@ function RunDetail({
           <div className="space-y-2 text-xs leading-relaxed text-ink-2">
             {hardFail && (
               <p className="font-medium text-rose-400">
-                Grounding hard-fail: rozhodnutí neprošlo kontrolou vůči snapshotu a nebylo provedeno.
+                Rozhodnutí neprošlo kontrolou vůči cenám a nebylo provedeno.
               </p>
             )}
             {run.groundingNotes && <p className="whitespace-pre-wrap">{run.groundingNotes}</p>}
             {!run.groundingNotes && <p>Bez poznámek.</p>}
           </div>
         ) : (
-          <EmptyState>
-            Grounding se k tomuto běhu zatím nevrací (očekává se <code>grounding_status</code> a{" "}
-            <code>grounding_notes</code>).
-          </EmptyState>
+          <EmptyState>Kontrola dat u tohoto běhu neproběhla nebo se neuložila.</EmptyState>
         )}
       </Section>
 
@@ -485,7 +527,7 @@ function RunDetail({
               {actionBadge(run)}
               {run.decision.yf_ticker && <Badge>{run.decision.yf_ticker}</Badge>}
               {run.decision.confidence !== undefined && (
-                <Badge>confidence {String(run.decision.confidence)}</Badge>
+                <Badge>jistota {String(run.decision.confidence)}</Badge>
               )}
               {run.decision.horizon_days !== undefined && (
                 <Badge>horizont {String(run.decision.horizon_days)} d</Badge>
@@ -495,28 +537,27 @@ function RunDetail({
           </div>
         ) : (
           <EmptyState>
-            Strukturované rozhodnutí se k tomuto běhu zatím nevrací (očekává se{" "}
-            <code>decision</code>).
+            {run.status === "running" ? "Rozhodnutí ještě není." : "Rozhodnutí se neuložilo."}
           </EmptyState>
         )}
       </Section>
 
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-        <Section title="Bull case" icon={<TrendingUp className="h-4 w-4 text-positive" />} defaultOpen>
+        <Section title="Pro nákup" icon={<TrendingUp className="h-4 w-4 text-positive" />} defaultOpen>
           <CaseList
             items={run.bullCase}
-            empty="Bull case se zatím nevrací (očekává se decision.bull_case / bull_case)."
+            empty="Žádné argumenty pro."
           />
         </Section>
-        <Section title="Bear case" icon={<TrendingDown className="h-4 w-4 text-danger" />} defaultOpen>
+        <Section title="Proti" icon={<TrendingDown className="h-4 w-4 text-danger" />} defaultOpen>
           <CaseList
             items={run.bearCase}
-            empty="Bear case se zatím nevrací (očekává se decision.bear_case / bear_case)."
+            empty="Žádné argumenty proti."
           />
         </Section>
       </div>
 
-      <Section title="Devil's advocate" icon={<Scale className="h-4 w-4 text-accent" />}>
+      <Section title="Ďáblův advokát" icon={<Scale className="h-4 w-4 text-accent" />}>
         {devil ? (
           typeof devil === "string" ? (
             <p className="whitespace-pre-wrap text-xs leading-relaxed text-ink-2">{devil}</p>
@@ -535,26 +576,25 @@ function RunDetail({
           )
         ) : (
           <EmptyState>
-            Verdikt devil's advocate se k tomuto běhu zatím nevrací (očekává se{" "}
-            <code>devil_advocate</code> / <code>devil_advocate_verdict</code>).
+            Ďáblův advokát se k tomuto běhu nevyjádřil (u HOLD se nevolá).
           </EmptyState>
         )}
       </Section>
 
-      <Section title="Execution" icon={<Gavel className="h-4 w-4 text-accent" />}>
+      <Section title="Provedení" icon={<Gavel className="h-4 w-4 text-accent" />}>
         {run.execution != null ? (
           <JsonBlock value={run.execution} />
         ) : run.dryRun ? (
-          <EmptyState>Dry-run: nic se neprovedlo, execution je záměrně prázdná.</EmptyState>
+          <EmptyState>Zkušební běh: nic se neobchodovalo.</EmptyState>
         ) : run.executed !== undefined ? (
           <p className="text-xs text-ink-2">
             {run.executed
-              ? "Teze byla provedena (detail exekuce backend zatím nevrací — očekává se execution)."
-              : "Teze nebyla provedena (HOLD, zamítnutí, nebo guardrail; detail zatím chybí — očekává se execution)."}
+              ? "Rozhodnutí bylo provedeno."
+              : "Rozhodnutí nebylo provedeno (držení hotovosti, zamítnutí, nebo pojistka)."}
           </p>
         ) : (
           <EmptyState>
-            Výsledek exekuce se k tomuto běhu zatím nevrací (očekává se <code>execution</code>).
+            Provedení se k tomuto běhu neuložilo.
           </EmptyState>
         )}
       </Section>
@@ -579,25 +619,50 @@ export function AgentThinking({
 }) {
   const [endpointRuns, setEndpointRuns] = useState<AgentRun[] | null>(null);
   const [selectedKey, setSelectedKey] = useState<string>("");
+  const [liveRun, setLiveRun] = useState<AgentRun | null>(null);
 
   useEffect(() => {
     setEndpointRuns(null);
+    setLiveRun(null);
     if (!activeSeason) return;
     let cancelled = false;
-    apiFetch<any>(`/api/seasons/${activeSeason.season_id}/agent-runs`)
-      .then((res) => {
+    const loadFull = () =>
+      apiFetch<any>(`/api/seasons/${activeSeason.season_id}/agent-runs?limit=30`)
+        .then((res) => {
+          if (cancelled) return;
+          const items: AnyObj[] = Array.isArray(res)
+            ? res
+            : res?.items || res?.runs || res?.entries || [];
+          setEndpointRuns(items.map((r, i) => normalizeRun(r, "běhy agenta", `run-${i}`)));
+        })
+        .catch(() => {
+          if (!cancelled) setEndpointRuns([]);
+        });
+    loadFull();
+    // Realtime: while a check runs, poll the lightweight live endpoint and
+    // merge its timeline into the list; refetch the full trace on finish.
+    let wasRunning = false;
+    const tick = async () => {
+      try {
+        const res = await apiFetch<any>(
+          `/api/seasons/${activeSeason.season_id}/agent-runs/live`
+        );
         if (cancelled) return;
-        const items: AnyObj[] = Array.isArray(res)
-          ? res
-          : res?.items || res?.runs || res?.entries || [];
-        setEndpointRuns(items.map((r, i) => normalizeRun(r, "agent-runs API", `run-${i}`)));
-      })
-      .catch(() => {
-        // Endpoint may not exist yet — journal/evaluations fallback below.
-        if (!cancelled) setEndpointRuns([]);
-      });
+        const run = res?.run ? normalizeRun(res.run, "živý běh", res.run.id) : null;
+        setLiveRun(run);
+        const running = !!res?.run?.is_running;
+        if (running) setSelectedKey(res.run.id);
+        if (wasRunning && !running) loadFull();
+        wasRunning = running;
+      } catch {
+        /* transient */
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 2500);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
     };
   }, [activeSeason?.season_id]);
 
@@ -613,7 +678,26 @@ export function AgentThinking({
       );
     }
     if (endpointRuns && endpointRuns.length > 0) {
-      list.push(...endpointRuns);
+      list.push(
+        ...endpointRuns.map((r) =>
+          liveRun && r.key === liveRun.key
+            ? {
+                ...r,
+                status: liveRun.status,
+                events: liveRun.events,
+                provider: liveRun.provider || r.provider,
+                model: liveRun.model || r.model,
+                summary: liveRun.status === "running" ? r.summary : liveRun.summary || r.summary,
+                decision: liveRun.decision || r.decision,
+                error: liveRun.error || r.error,
+                startedAt: liveRun.startedAt || r.startedAt,
+              }
+            : r
+        )
+      );
+      if (liveRun && !endpointRuns.some((r) => r.key === liveRun.key)) list.unshift(liveRun);
+    } else if (liveRun) {
+      list.push(liveRun);
     } else {
       for (const j of journalData?.journal || [])
         list.push(normalizeRun(j, "journal", `journal-${j.id}`));
@@ -621,7 +705,7 @@ export function AgentThinking({
         list.push(normalizeRun(e, "evaluations (teze)", `thesis-${e.thesis_id}`));
     }
     return list.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
-  }, [dryRunResult, dryRunAt, endpointRuns, journalData, evalData]);
+  }, [dryRunResult, dryRunAt, endpointRuns, liveRun, journalData, evalData]);
 
   const selected = runs.find((r) => r.key === selectedKey) || runs[0];
 
@@ -638,22 +722,17 @@ export function AgentThinking({
         <div className="min-w-0 flex-1">
           <h2 className="text-base font-medium text-ink">Myšlení agenta</h2>
           <p className="mt-0.5 text-xs leading-relaxed text-muted">
-            Jen pro čtení: vstupy, prompt, raw výstupy pokusů, grounding, rozhodnutí, bull/bear,
-            devil's advocate a exekuce pro každé probuzení či dry-run.{" "}
-            {endpointRuns && endpointRuns.length > 0
-              ? "Data běhů jdou z agent-runs API."
-              : "Agent-runs API zatím nic nevrací, takže se skládá journal + evaluations + poslední dry-run; chybějící pole jsou označená přímo v detailu."}
+            Jen pro čtení. Běžící kontrola se tu ukazuje živě, krok za krokem.
           </p>
         </div>
         <Badge tone="accent">
-          <MessageSquareText className="h-3 w-3" /> read-only
+          <MessageSquareText className="h-3 w-3" /> jen čtení
         </Badge>
       </div>
 
       {runs.length === 0 ? (
         <EmptyState>
-          Zatím žádný běh agenta. Spusť dry-run tlačítkem nahoře, nebo počkej na první probuzení —
-          pak se tu objeví jeho vstupy, prompt i raw výstupy.
+          Zatím žádný běh agenta. Spusť kontrolu na Přehledu, nebo počkej na naplánovanou.
         </EmptyState>
       ) : (
         <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[20rem_minmax(0,1fr)]">
@@ -670,7 +749,7 @@ export function AgentThinking({
                 >
                   <span className="flex flex-wrap items-center gap-1.5">
                     {actionBadge(r)}
-                    {r.dryRun && <Badge tone="info">dry-run</Badge>}
+                    {r.dryRun && <Badge tone="info">zkušební</Badge>}
                     <span className="text-[11px] text-faint">{fmtTime(r.createdAt)}</span>
                   </span>
                   <span className="mt-1 line-clamp-2 block whitespace-normal text-xs leading-relaxed text-ink-2">

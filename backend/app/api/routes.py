@@ -1259,6 +1259,58 @@ async def get_evaluations(
     }
 
 
+def _agent_run_live_dict(r: AgentRun) -> dict[str, Any]:
+    """Lightweight live view of a run: status + timeline, no prompt payload."""
+    started = r.started_at or r.created_at
+    if started is not None and started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    stale = bool(
+        r.status == "running"
+        and started is not None
+        and started < utcnow() - timedelta(minutes=30)
+    )
+    return {
+        "id": r.id,
+        "status": r.status,
+        "is_running": r.status == "running" and not stale,
+        "stale": stale,
+        "trigger_reason": r.trigger_reason,
+        "focus": r.focus,
+        "dry_run": r.dry_run,
+        "ok": r.ok,
+        "deferred": r.deferred,
+        "error": r.error,
+        "provider": r.provider,
+        "model_used": r.model_used,
+        "summary": r.summary,
+        "grounding_status": r.grounding_status,
+        "decision": r.decision,
+        "events": r.events or [],
+        "started_at": started.isoformat() if started else None,
+        "finished_at": r.finished_at.isoformat() if r.finished_at else None,
+        "duration_ms": r.duration_ms,
+        "created_at": r.created_at.isoformat(),
+    }
+
+
+@router.get("/seasons/{season_id}/agent-runs/live")
+async def get_live_agent_run(
+    season_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Latest run of the season for realtime polling (běží / hotovo)."""
+    season = await _get_user_season(db, user, season_id)
+    res = await db.execute(
+        select(AgentRun)
+        .where(AgentRun.season_id == season.id)
+        .order_by(desc(AgentRun.created_at))
+        .limit(1)
+    )
+    run = res.scalars().first()
+    return {"run": _agent_run_live_dict(run) if run is not None else None}
+
+
 @router.get("/seasons/{season_id}/agent-runs")
 async def get_agent_runs(
     season_id: str,
@@ -1285,6 +1337,8 @@ async def get_agent_runs(
                 "ok": r.ok,
                 "deferred": r.deferred,
                 "status": r.status,
+                "is_running": _agent_run_live_dict(r)["is_running"],
+                "stale": _agent_run_live_dict(r)["stale"],
                 "error": r.error,
                 "provider": r.provider,
                 "model_used": r.model_used,
@@ -1587,6 +1641,19 @@ async def list_notifications(user: User = Depends(get_current_user), db: AsyncSe
         }
         for n in res.scalars().all()
     ]
+
+
+@router.post("/notifications/read-all")
+async def mark_notifications_read(
+    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
+):
+    res = await db.execute(
+        sa_update(Notification)
+        .where(Notification.user_id == user.id, Notification.is_read.is_(False))
+        .values(is_read=True)
+    )
+    await db.commit()
+    return {"marked_read": res.rowcount or 0}
 
 
 # --- Manual run, history/benchmark, multi-agent, notifications, diary -----

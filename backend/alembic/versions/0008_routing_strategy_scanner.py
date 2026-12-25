@@ -1,6 +1,6 @@
 """Model routing table + strategy/scanner/trailing columns.
 
-Revision ID: 0008_model_routing_strategy_scanner
+Revision ID: 0008_routing_strategy_scanner
 Revises: 0007_multi_agent_notifications
 
 Adds ``user_model_routing`` (per-action provider/model assignment) and the
@@ -11,7 +11,14 @@ price_history_json. Defaults keep today's behaviour (balanced, scanner and
 trailing on).
 
 Idempotent: 0001 builds the schema with Base.metadata.create_all(), so on a
-fresh database these columns/table already exist.
+fresh database these columns/table already exist. Safe to re-run after a
+failed attempt: every column/table is checked before it is added, and on
+PostgreSQL env.py runs the whole upgrade in one transaction, so a failure
+rolls the DDL back with the version stamp.
+
+Revision id stays within 32 chars: alembic_version.version_num is
+VARCHAR(32) on PostgreSQL, a longer id fails the version UPDATE and the
+backend never starts (regression test: tests/test_alembic_revisions.py).
 """
 
 from __future__ import annotations
@@ -19,7 +26,7 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0008_model_routing_strategy_scanner"
+revision = "0008_routing_strategy_scanner"
 down_revision = "0007_multi_agent_notifications"
 branch_labels = None
 depends_on = None

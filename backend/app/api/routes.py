@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agy_bridge.bridge import agy_login_manager, get_agy_usage
 from app.auth.oidc import get_current_user
-from app.db.crypto import encrypt_secret_dict
+from app.db.crypto import decrypt_secret_dict, encrypt_secret_dict
 from app.db.models import (
     AccountMode,
     AgentRun,
@@ -52,12 +52,17 @@ from app.evaluator.replay import run_historical_replay
 from app.insights import BENCHMARK_CHOICES, build_diary, build_history, normalize_range
 from app.llm_router.router import (
     DEFAULT_PROVIDER_ORDER,
+    LOCAL_PROVIDERS,
     MODEL_ACTIONS,
     MODEL_ACTION_IDS,
+    OPENAI_COMPATIBLE_PROVIDERS,
     PROVIDER_METADATA,
     LLMRouter,
+    is_custom_provider,
+    is_known_provider,
     normalize_assignments,
     normalize_model_choice,
+    normalize_provider_base_url,
 )
 from app.market_data.worker import fetch_and_cache_batch
 from app.notifications.dispatcher import (
@@ -81,6 +86,7 @@ from app.t212_guard.guard import T212Guard
 from app.t212_guard.reconciler import check_live_position_discrepancies, reconcile_pending_orders
 
 import logging
+import secrets
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["arena"])
@@ -105,6 +111,14 @@ def _validate_http_url(value: str, *, field: str) -> str:
     return v
 
 
+
+def _validate_provider_id(value: Any) -> str:
+    provider = str(value or "auto").strip().lower()
+    if provider != "auto" and not is_known_provider(provider):
+        raise ValueError(f"unknown provider '{provider}'")
+    return provider
+
+
 class CreateSeasonRequest(BaseModel):
     name: str = Field(min_length=2, max_length=128)
     mode: AccountMode = AccountMode.VIRTUAL_OVERRIDE
@@ -124,7 +138,7 @@ class CreateSeasonRequest(BaseModel):
     # Loss budget for the whole season; None = default 20 % of the budget.
     loss_budget_czk: Decimal | None = Field(default=None, ge=0, le=Decimal("1000000000"))
     risk_appetite: Literal["auto", "conservative", "balanced", "aggressive"] = "auto"
-    preferred_provider: Literal["auto", "agy", "anthropic", "openrouter", "nvidia", "groq", "zai"] = "auto"
+    preferred_provider: str = "auto"
     preferred_model: str = Field(default="", max_length=128)
     strategy: Literal["balanced", "dip_buy", "breakout"] = "balanced"
     scanner_enabled: bool = True
@@ -135,6 +149,11 @@ class CreateSeasonRequest(BaseModel):
     trailing_activation_pct: Decimal = Field(default=Decimal("3.0"), ge=0, le=100)
     keep_native_currency_on_sell: bool = True
     rss_feeds: list[str] = Field(default_factory=list, max_length=20)
+
+    @field_validator("preferred_provider", mode="before")
+    @classmethod
+    def _check_preferred_provider(cls, v: Any) -> Any:
+        return _validate_provider_id(v)
 
     @field_validator("risk_appetite", mode="before")
     @classmethod
@@ -234,8 +253,9 @@ class _AnthropicPayload(BaseModel):
 
 
 class _ApiKeyModelPayload(BaseModel):
-    """OpenAI-compatible providers (nvidia/groq/zai): api_key + optional
-    model override; empty model means the provider default."""
+    """OpenAI-compatible providers: api_key + optional model override;
+    empty model means the provider default, empty api_key on an already
+    configured provider keeps the stored key (model-only edit)."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -296,23 +316,104 @@ class _TelegramPayload(BaseModel):
         return v
 
 
+
+class _LocalProviderPayload(BaseModel):
+    """Ollama / LM Studio: address + model, key optional (usually none)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    base_url: str = Field(default="", max_length=2048)
+    model: str = Field(default="", max_length=128)
+    api_key: str = Field(default="", max_length=512)
+
+    @field_validator("base_url", mode="before")
+    @classmethod
+    def _clean_base_url(cls, v: Any) -> Any:
+        text = "" if v is None else str(v).strip()
+        return normalize_provider_base_url(text) if text else ""
+
+    @field_validator("model", "api_key", mode="before")
+    @classmethod
+    def _clean_text(cls, v: Any) -> Any:
+        return "" if v is None else str(v).strip()
+
+
+class CustomProviderRequest(BaseModel):
+    """One user-defined OpenAI-compatible provider."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(min_length=1, max_length=64)
+    base_url: str = Field(min_length=1, max_length=2048)
+    api_key: str = Field(default="", max_length=512)
+    model: str = Field(default="", max_length=128)
+
+    @field_validator("label", "model", "api_key", mode="before")
+    @classmethod
+    def _clean_text(cls, v: Any) -> Any:
+        return "" if v is None else str(v).strip()
+
+    @field_validator("base_url", mode="before")
+    @classmethod
+    def _clean_base_url(cls, v: Any) -> Any:
+        return normalize_provider_base_url(str(v or ""))
+
+
+class ProviderProbeRequest(BaseModel):
+    """List-models / test input; unsaved form values may override stored."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    provider: str = Field(min_length=1, max_length=64)
+    label: str = Field(default="", max_length=64)
+    base_url: str = Field(default="", max_length=2048)
+    api_key: str = Field(default="", max_length=512)
+    model: str = Field(default="", max_length=128)
+
+    @field_validator("provider")
+    @classmethod
+    def _check_provider(cls, v: str) -> str:
+        return _validate_provider_id(v)
+
+    @field_validator("label", "api_key", "model", mode="before")
+    @classmethod
+    def _clean_text(cls, v: Any) -> Any:
+        return "" if v is None else str(v).strip()
+
+    @field_validator("base_url", mode="before")
+    @classmethod
+    def _clean_base_url(cls, v: Any) -> Any:
+        text = "" if v is None else str(v).strip()
+        return normalize_provider_base_url(text) if text else ""
+
 # Typed credential payloads per provider — no arbitrary dicts are stored.
 CREDENTIAL_PAYLOAD_MODELS: dict[str, type[BaseModel]] = {
     "t212_demo": _T212CredentialPayload,
     "t212_live": _T212CredentialPayload,
     "anthropic": _AnthropicPayload,
     "openrouter": _ApiKeyPayload,
-    "nvidia": _ApiKeyModelPayload,
-    "groq": _ApiKeyModelPayload,
-    "zai": _ApiKeyModelPayload,
+    **{
+        provider: _ApiKeyModelPayload
+        for provider in OPENAI_COMPATIBLE_PROVIDERS
+        if provider not in LOCAL_PROVIDERS
+    },
+    **{provider: _LocalProviderPayload for provider in LOCAL_PROVIDERS},
     "discord": _DiscordPayload,
     "telegram": _TelegramPayload,
 }
 
 
 class CredentialUpsertRequest(BaseModel):
-    provider: Literal["t212_demo", "t212_live", "anthropic", "openrouter", "nvidia", "groq", "zai", "discord", "telegram"]
+    provider: str
     payload: dict[str, Any]
+
+    @field_validator("provider")
+    @classmethod
+    def _check_provider(cls, v: str) -> str:
+        provider = str(v or "").strip().lower()
+        if provider not in CREDENTIAL_PAYLOAD_MODELS:
+            raise ValueError(f"unsupported credential provider '{provider}'")
+        return provider
 
     @model_validator(mode="after")
     def _validate_payload(self) -> "CredentialUpsertRequest":
@@ -1490,7 +1591,6 @@ async def upsert_credential(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    enc = encrypt_secret_dict(req.payload)
     res = await db.execute(
         select(EncryptedCredential).where(
             EncryptedCredential.user_id == user.id,
@@ -1498,6 +1598,21 @@ async def upsert_credential(
         )
     )
     cred = res.scalar_one_or_none()
+    payload = dict(req.payload)
+    if payload.get("api_key") == "" and req.provider not in LOCAL_PROVIDERS:
+        # Model-only edit: keep the stored key; a first save needs one.
+        # (Local providers legitimately run without a key.)
+        stored = (
+            decrypt_secret_dict(cred.encrypted_payload).get("api_key")
+            if cred is not None else ""
+        )
+        if not stored:
+            raise HTTPException(
+                status_code=422,
+                detail=f"API klíč pro {req.provider} nesmí být prázdný.",
+            )
+        payload["api_key"] = str(stored)
+    enc = encrypt_secret_dict(payload)
     if cred is None:
         cred = EncryptedCredential(user_id=user.id, provider=req.provider, encrypted_payload=enc)
         db.add(cred)
@@ -1513,7 +1628,8 @@ async def delete_credential(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    if provider not in CREDENTIAL_PAYLOAD_MODELS:
+    provider = provider.strip().lower()
+    if provider not in CREDENTIAL_PAYLOAD_MODELS and not is_custom_provider(provider):
         raise HTTPException(status_code=400, detail=f"Unsupported provider '{provider}'")
     cred = (
         await db.execute(
@@ -1542,7 +1658,11 @@ async def get_credentials_status(
         )
     )
     configured = {row[0]: row[1].isoformat() for row in res.all()}
-    providers = ["t212_demo", "t212_live", "anthropic", "openrouter", "nvidia", "groq", "zai", "discord", "telegram"]
+    providers = [
+        "t212_demo", "t212_live", "anthropic", "openrouter",
+        *OPENAI_COMPATIBLE_PROVIDERS, "discord", "telegram",
+        *sorted(p for p in configured if is_custom_provider(p)),
+    ]
     return {
         p: {"configured": p in configured, "updated_at": configured.get(p)}
         for p in providers
@@ -1555,9 +1675,12 @@ class ModelChoiceRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal[
-        "auto", "agy", "anthropic", "openrouter", "nvidia", "groq", "zai"
-    ] = "auto"
+    provider: str = "auto"
+
+    @field_validator("provider", mode="before")
+    @classmethod
+    def _check_provider(cls, v: Any) -> Any:
+        return _validate_provider_id(v)
     model: str = Field(default="", max_length=128)
 
     @field_validator("model", mode="before")
@@ -1596,43 +1719,71 @@ class ModelRoutingUpdateRequest(BaseModel):
         return v
 
 
+async def _provider_summaries(db: AsyncSession, user: User) -> list[dict[str, Any]]:
+    """Provider cards for Settings → Model. Never includes a stored key;
+    label/address/model of local and custom providers are shown so the
+    form can be edited (they are not secrets)."""
+    creds = (
+        await db.execute(
+            select(EncryptedCredential).where(
+                EncryptedCredential.user_id == user.id
+            )
+        )
+    ).scalars().all()
+    by_provider = {c.provider: c for c in creds}
+    try:
+        agy_configured = (await get_agy_usage(user.id)).available
+    except Exception:
+        agy_configured = False
+    summaries: list[dict[str, Any]] = []
+    for provider in [*DEFAULT_PROVIDER_ORDER, *LOCAL_PROVIDERS]:
+        meta = PROVIDER_METADATA[provider]
+        cred = by_provider.get(provider)
+        payload = decrypt_secret_dict(cred.encrypted_payload) if cred else {}
+        summaries.append(
+            {
+                "id": provider,
+                "label": meta["label"],
+                "kind": meta.get("kind", "preset"),
+                "default_model": meta["default_model"],
+                "key_url": meta["key_url"],
+                "base_url": str(payload.get("base_url") or meta.get("base_url") or ""),
+                "model": str(payload.get("model") or ""),
+                "configured": (
+                    agy_configured if provider == "agy" else cred is not None
+                ),
+            }
+        )
+    for provider in sorted(p for p in by_provider if is_custom_provider(p)):
+        payload = decrypt_secret_dict(by_provider[provider].encrypted_payload)
+        summaries.append(
+            {
+                "id": provider,
+                "label": str(payload.get("label") or "Vlastní provider"),
+                "kind": "custom",
+                "default_model": "",
+                "key_url": "",
+                "base_url": str(payload.get("base_url") or ""),
+                "model": str(payload.get("model") or ""),
+                "configured": True,
+            }
+        )
+    return summaries
+
+
 async def _model_routing_response(db: AsyncSession, user: User) -> dict[str, Any]:
     row = (
         await db.execute(
             select(UserModelRouting).where(UserModelRouting.user_id == user.id)
         )
     ).scalar_one_or_none()
-    configured = set(
-        (
-            await db.execute(
-                select(EncryptedCredential.provider).where(
-                    EncryptedCredential.user_id == user.id
-                )
-            )
-        ).scalars().all()
-    )
-    try:
-        agy_configured = (await get_agy_usage(user.id)).available
-    except Exception:
-        agy_configured = False
     return {
         "assignments": normalize_assignments(row.assignments if row else None),
         "global_fallback": normalize_model_choice(
             row.global_fallback if row else None
         ),
         "actions": MODEL_ACTIONS,
-        "providers": [
-            {
-                "id": provider,
-                "label": PROVIDER_METADATA[provider]["label"],
-                "default_model": PROVIDER_METADATA[provider]["default_model"],
-                "key_url": PROVIDER_METADATA[provider]["key_url"],
-                "configured": (
-                    agy_configured if provider == "agy" else provider in configured
-                ),
-            }
-            for provider in DEFAULT_PROVIDER_ORDER
-        ],
+        "providers": await _provider_summaries(db, user),
     }
 
 
@@ -1674,6 +1825,176 @@ async def update_model_routing(
     row.global_fallback = global_fallback
     await db.commit()
     return await _model_routing_response(db, user)
+
+
+@router.post("/settings/model-providers/custom")
+async def create_custom_provider(
+    req: CustomProviderRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Add a user-defined OpenAI-compatible provider (encrypted at rest)."""
+    existing = set(
+        (
+            await db.execute(
+                select(EncryptedCredential.provider).where(
+                    EncryptedCredential.user_id == user.id
+                )
+            )
+        ).scalars().all()
+    )
+    if sum(1 for p in existing if is_custom_provider(p)) >= 20:
+        raise HTTPException(
+            status_code=409, detail="Maximum 20 vlastních providerů na uživatele."
+        )
+    provider = f"custom-{secrets.token_hex(4)}"
+    while provider in existing:
+        provider = f"custom-{secrets.token_hex(4)}"
+    db.add(
+        EncryptedCredential(
+            user_id=user.id,
+            provider=provider,
+            encrypted_payload=encrypt_secret_dict(req.model_dump()),
+        )
+    )
+    await db.commit()
+    summaries = await _provider_summaries(db, user)
+    return next(p for p in summaries if p["id"] == provider)
+
+
+@router.put("/settings/model-providers/custom/{provider}")
+async def update_custom_provider(
+    provider: str,
+    req: CustomProviderRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    provider = provider.strip().lower()
+    if not is_custom_provider(provider):
+        raise HTTPException(status_code=400, detail=f"Unsupported provider '{provider}'")
+    cred = (
+        await db.execute(
+            select(EncryptedCredential).where(
+                EncryptedCredential.user_id == user.id,
+                EncryptedCredential.provider == provider,
+            )
+        )
+    ).scalar_one_or_none()
+    if cred is None:
+        raise HTTPException(status_code=404, detail="Vlastní provider nenalezen.")
+    payload = req.model_dump()
+    if not payload["api_key"]:
+        # Empty key in the edit form means "keep the stored one".
+        payload["api_key"] = str(
+            decrypt_secret_dict(cred.encrypted_payload).get("api_key") or ""
+        )
+    cred.encrypted_payload = encrypt_secret_dict(payload)
+    await db.commit()
+    summaries = await _provider_summaries(db, user)
+    return next(p for p in summaries if p["id"] == provider)
+
+
+async def _probe_descriptor(
+    db: AsyncSession, user: User, req: ProviderProbeRequest
+) -> dict[str, Any]:
+    return await LLMRouter().resolve_provider_descriptor(
+        db,
+        user.id,
+        req.provider,
+        api_key_override=req.api_key or None,
+        base_url_override=req.base_url or None,
+        model_override=req.model or None,
+        label_override=req.label or None,
+    )
+
+
+@router.post("/settings/model-providers/models")
+async def list_models_for_provider(
+    req: ProviderProbeRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Available models from the provider API (dropdown source).
+
+    Works with unsaved form values. Failure is a named 200 result, not
+    an HTTP error, so the UI can fall back to manual model entry.
+    """
+    if req.provider in ("agy", "anthropic", "openrouter"):
+        return {
+            "ok": False,
+            "provider": req.provider,
+            "models": [],
+            "detail": "Tento provider seznam modelů přes API nenabízí; zadej model ručně.",
+        }
+    descriptor = await _probe_descriptor(db, user, req)
+    ok, models, error = await LLMRouter().list_provider_models(descriptor)
+    return {"ok": ok, "provider": req.provider, "models": models, "detail": error}
+
+
+@router.post("/settings/model-providers/test")
+async def test_model_provider(
+    req: ProviderProbeRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """One tiny call proving key/address/model work; error is named."""
+    if req.provider == "agy":
+        usage = await get_agy_usage(user.id)
+        return {
+            "ok": usage.available,
+            "provider": "agy",
+            "label": "Antigravity (agy)",
+            "model": "",
+            "detail": "agy je přihlášený." if usage.available else usage.reason,
+            "duration_ms": 0,
+        }
+    router_llm = LLMRouter()
+    if req.provider == "anthropic":
+        allowed, reason, key, model = await router_llm.check_anthropic_allowed(
+            db, user.id
+        )
+        key = req.api_key or key
+        model = req.model or model
+        if not key:
+            return {"ok": False, "provider": req.provider, "label": "Anthropic",
+                    "model": model, "detail": reason, "duration_ms": 0}
+        ok, _out, model_or_error = await router_llm._call_anthropic(
+            key, model, "Reply with exactly: OK", "OK"
+        )
+        return {
+            "ok": ok, "provider": req.provider, "label": "Anthropic",
+            "model": model_or_error if ok else model,
+            "detail": f"Odpověděl model {model_or_error}." if ok else model_or_error,
+            "duration_ms": 0,
+        }
+    if req.provider == "openrouter":
+        allowed, reason, key = await router_llm.check_openrouter_allowed(
+            db, user.id, override=True
+        )
+        key = req.api_key or key
+        model = req.model or "openrouter/free"
+        if not key:
+            return {"ok": False, "provider": req.provider, "label": "OpenRouter",
+                    "model": model, "detail": reason, "duration_ms": 0}
+        ok, _out, model_or_error = await router_llm._call_openrouter_free(
+            key, "Reply with exactly: OK", "OK", model=model
+        )
+        return {
+            "ok": ok, "provider": req.provider, "label": "OpenRouter",
+            "model": model_or_error if ok else model,
+            "detail": f"Odpověděl model {model_or_error}." if ok else model_or_error,
+            "duration_ms": 0,
+        }
+    descriptor = await _probe_descriptor(db, user, req)
+    if not descriptor["model"]:
+        return {
+            "ok": False, "provider": req.provider,
+            "label": descriptor["label"], "model": "",
+            "detail": descriptor["reason"] or "Není vybraný model.",
+            "duration_ms": 0,
+        }
+    return await router_llm.test_provider(descriptor)
+
 
 
 @router.get("/prompts")
@@ -1928,10 +2249,15 @@ async def update_benchmark(
 
 
 class AgentSettingsRequest(BaseModel):
-    preferred_provider: Literal["auto", "agy", "anthropic", "openrouter", "nvidia", "groq", "zai"] | None = None
+    preferred_provider: str | None = None
     strategy: Literal["balanced", "dip_buy", "breakout"] | None = None
     preferred_model: str | None = Field(default=None, max_length=128)
     risk_appetite: Literal["auto", "conservative", "balanced", "aggressive"] | None = None
+
+    @field_validator("preferred_provider", mode="before")
+    @classmethod
+    def _check_preferred_provider(cls, v: Any) -> Any:
+        return None if v is None else _validate_provider_id(v)
 
     @field_validator("risk_appetite", mode="before")
     @classmethod
@@ -1962,9 +2288,14 @@ async def update_agent_settings(
 class CloneAgentRequest(BaseModel):
     name: str | None = Field(default=None, min_length=2, max_length=128)
     strategy: Literal["balanced", "dip_buy", "breakout"] | None = None
-    preferred_provider: Literal["auto", "agy", "anthropic", "openrouter", "nvidia", "groq", "zai"] = "auto"
+    preferred_provider: str = "auto"
     preferred_model: str = Field(default="", max_length=128)
     risk_appetite: Literal["auto", "conservative", "balanced", "aggressive"] = "auto"
+
+    @field_validator("preferred_provider", mode="before")
+    @classmethod
+    def _check_preferred_provider(cls, v: Any) -> Any:
+        return _validate_provider_id(v)
 
     @field_validator("risk_appetite", mode="before")
     @classmethod

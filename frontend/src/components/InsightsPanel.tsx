@@ -75,6 +75,23 @@ export function StrategyAttributionTable({
   );
 }
 
+
+/** Preset options plus the user's custom providers from the API. */
+function useProviderOptions() {
+  const [options, setOptions] = useState(PROVIDER_OPTIONS);
+  useEffect(() => {
+    apiFetch<any>("/api/settings/model-routing")
+      .then((data) => {
+        const custom = (data.providers || [])
+          .filter((p: any) => p.kind === "custom")
+          .map((p: any) => ({ value: p.id, label: p.label }));
+        if (custom.length) setOptions([...PROVIDER_OPTIONS, ...custom]);
+      })
+      .catch(() => {});
+  }, []);
+  return options;
+}
+
 /** Manual check now (focus optional) + equity/benchmark chart + diary. */
 export function InsightsPanel({
   activeSeason,
@@ -104,6 +121,7 @@ export function InsightsPanel({
   const [cloneModel, setCloneModel] = useState("");
   const [cloneRisk, setCloneRisk] = useState("auto");
   const [cloneStrategy, setCloneStrategy] = useState("balanced");
+  const providerOptions = useProviderOptions();
 
   async function loadHistory(r = range) {
     try {
@@ -519,7 +537,7 @@ export function InsightsPanel({
             ariaLabel="Poskytovatel modelu"
             value={cloneProvider}
             onChange={setCloneProvider}
-            options={PROVIDER_OPTIONS}
+            options={providerOptions}
           />
           <input
             value={cloneModel}
@@ -604,6 +622,7 @@ export function ArenaSettingsExtras({
   const [prefs, setPrefs] = useState<any>(null);
   const [benchmark, setBenchmark] = useState("");
   const [provider, setProvider] = useState("auto");
+  const providerOptions = useProviderOptions();
   const [model, setModel] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -725,10 +744,10 @@ export function ArenaSettingsExtras({
       </section>
       )}
 
-      {activeSeason && (show("benchmark", "benchmark index etf srovnání vwce") || show("model", "model poskytovatel agy anthropic openrouter nvidia groq z.ai")) && (
+      {activeSeason && (show("benchmark", "benchmark index etf srovnání vwce") || show("model", "model poskytovatel agy anthropic openrouter nvidia groq z.ai openai gemini mistral deepseek xai together fireworks cerebras ollama lm studio vlastní")) && (
         <section className="ow-card space-y-3 border border-line bg-surface">
           <h2 className="text-sm font-semibold">
-            {show("benchmark", "benchmark index etf srovnání vwce") && !show("model", "model poskytovatel agy anthropic openrouter nvidia groq z.ai")
+            {show("benchmark", "benchmark index etf srovnání vwce") && !show("model", "model poskytovatel agy anthropic openrouter nvidia groq z.ai openai gemini mistral deepseek xai together fireworks cerebras ollama lm studio vlastní")
               ? "Benchmark"
               : "Model agenta"}
           </h2>
@@ -749,13 +768,13 @@ export function ArenaSettingsExtras({
             </button>
           </div>
           )}
-          {show("model", "model poskytovatel agy anthropic openrouter nvidia groq z.ai") && (
+          {show("model", "model poskytovatel agy anthropic openrouter nvidia groq z.ai openai gemini mistral deepseek xai together fireworks cerebras ollama lm studio vlastní") && (
           <div className="flex flex-wrap items-center gap-2">
             <CustomSelect
               ariaLabel="Poskytovatel modelu"
               value={provider}
               onChange={setProvider}
-              options={PROVIDER_OPTIONS}
+              options={providerOptions}
             />
             <input value={model} onChange={(e) => setModel(e.target.value)}
               placeholder="Konkrétní model (volitelné)"

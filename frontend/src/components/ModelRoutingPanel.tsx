@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { ExternalLink, KeyRound, Route, Trash2 } from "lucide-react";
+import { ExternalLink, KeyRound, Plus, Route, Trash2 } from "lucide-react";
 import {
   apiFetch,
   confirmAction,
@@ -10,19 +10,24 @@ import {
 import { Badge, CustomSelect, HelpTip } from "./ui";
 
 /*
- * Nastavení → Model: per-action model routing + API keys for the extra
- * providers (NVIDIA / Groq / z.ai).
+ * Nastavení → Model: poskytovatelé (přednastavení, lokální, vlastní),
+ * seznam modelů z API, test připojení a směrování akcí na modely.
  *
  * Contract:
  *   GET/PUT /api/settings/model-routing
- *     { assignments: {decision|devil_advocate|diary_narrative|post_mortem:
- *         {primary:{provider,model}, fallback:{provider,model}}},
- *       global_fallback: {provider, model},
- *       actions: [{id, label_cs, recommendation_cs, recommended_providers}],
- *       providers: [{id, label, default_model, key_url, configured}] }
- *   Provider values: auto/agy/anthropic/openrouter/nvidia/groq/zai.
- *   Credentials: POST /api/settings/credentials {provider, payload:{api_key, model?}}
+ *     { assignments, global_fallback, actions,
+ *       providers: [{id, label, kind, default_model, key_url, base_url,
+ *                    model, configured}] }
+ *   POST /api/settings/credentials {provider, payload}
+ *   POST/PUT /api/settings/model-providers/custom[/{id}]
+ *   POST /api/settings/model-providers/models {provider, ...form}
+ *   POST /api/settings/model-providers/test {provider, ...form}
+ * Klíč se nikdy nevrací z API; prázdné pole klíče při úpravě znamená
+ * „nechat uložený“ (u vlastních providerů) resp. nic neukládat.
  */
+
+type Provider = ModelRouting["providers"][number];
+type ProviderInput = { label: string; baseUrl: string; apiKey: string; model: string };
 
 const ACTION_FALLBACK: ModelRouting["actions"] = [
   { id: "decision", label_cs: "Rozhodnutí agenta", recommendation_cs: "", recommended_providers: [] },
@@ -31,16 +36,6 @@ const ACTION_FALLBACK: ModelRouting["actions"] = [
   { id: "post_mortem", label_cs: "Post-mortem", recommendation_cs: "", recommended_providers: [] },
 ];
 
-/** Key cards stay usable even if the routing endpoint is not up yet. */
-const KEY_PROVIDERS_FALLBACK: ModelRouting["providers"] = [
-  { id: "nvidia", label: "NVIDIA", default_model: "", key_url: "https://build.nvidia.com/", configured: false },
-  { id: "groq", label: "Groq", default_model: "", key_url: "https://console.groq.com/keys", configured: false },
-  { id: "zai", label: "z.ai", default_model: "", key_url: "https://z.ai/manage-apikey/apikey-list", configured: false },
-];
-const KEY_PROVIDER_IDS = KEY_PROVIDERS_FALLBACK.map((p) => p.id);
-const ALL_PROVIDER_IDS = ["auto", "agy", "anthropic", "openrouter", "nvidia", "groq", "zai"];
-
-// Backend shape is nested {primary, fallback}; the form edits it flat.
 const flattenAssignment = (raw: any): ModelAssignment => ({
   provider: raw?.primary?.provider || raw?.provider || "auto",
   model: raw?.primary?.model || raw?.model || "",
@@ -67,17 +62,25 @@ const emptyAssignment = (): ModelAssignment => ({
 
 const inputCls =
   "w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-slate-200";
+const btnCls =
+  "rounded-lg border border-slate-600 bg-slate-800 px-2 py-2 text-xs font-semibold hover:bg-slate-700 disabled:opacity-50";
 
 export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) => void }) {
   const [routing, setRouting] = useState<ModelRouting | null>(null);
   const [loadError, setLoadError] = useState("");
   const [assignments, setAssignments] = useState<Record<string, ModelAssignment>>({});
   const [globalFallback, setGlobalFallback] = useState({ provider: "auto", model: "" });
-  const [credStatus, setCredStatus] = useState<
-    Record<string, { configured: boolean; updated_at: string | null }>
-  >({});
-  const [keyInputs, setKeyInputs] = useState<Record<string, { apiKey: string; model: string }>>({});
-  const [busy, setBusy] = useState(false);
+  const [inputs, setInputs] = useState<Record<string, ProviderInput>>({});
+  const [models, setModels] = useState<Record<string, string[]>>({});
+  const [probeMsg, setProbeMsg] = useState<Record<string, string>>({});
+  const [newCustom, setNewCustom] = useState<ProviderInput>({
+    label: "",
+    baseUrl: "",
+    apiKey: "",
+    model: "",
+  });
+  const [busy, setBusy] = useState("");
+  const [showAll, setShowAll] = useState(false);
 
   async function load() {
     try {
@@ -93,13 +96,20 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
         provider: data.global_fallback?.provider || "auto",
         model: data.global_fallback?.model || "",
       });
+      setInputs((prev) => {
+        const merged: Record<string, ProviderInput> = {};
+        for (const p of data.providers || []) {
+          merged[p.id] = {
+            label: prev[p.id]?.label ?? p.label,
+            baseUrl: prev[p.id]?.baseUrl ?? p.base_url ?? "",
+            apiKey: prev[p.id]?.apiKey ?? "",
+            model: prev[p.id]?.model ?? p.model ?? "",
+          };
+        }
+        return merged;
+      });
     } catch (err: any) {
       setLoadError(err.message || "Nepodařilo se načíst směrování modelů.");
-    }
-    try {
-      setCredStatus(await apiFetch("/api/settings/credentials/status"));
-    } catch {
-      /* status badges are best-effort */
     }
   }
 
@@ -108,17 +118,16 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const providers = routing?.providers?.length ? routing.providers : KEY_PROVIDERS_FALLBACK;
+  const providers = routing?.providers || [];
   const providerById = new Map(providers.map((p) => [p.id, p]));
-  const providerOptions = ALL_PROVIDER_IDS.map((id) => {
-    const p = providerById.get(id);
-    const label = id === "auto" ? "Automaticky" : p?.label || providerLabel(id);
-    const configured = p ? p.configured : credStatus[id]?.configured;
-    return {
-      value: id,
-      label: id !== "auto" && configured === false ? `${label} (bez klíče)` : label,
-    };
-  });
+  const labelOf = (id: string) => providerById.get(id)?.label || providerLabel(id);
+  const providerOptions = [
+    { value: "auto", label: "Automaticky" },
+    ...providers.map((p) => ({
+      value: p.id,
+      label: p.configured ? p.label : `${p.label} (nenastaveno)`,
+    })),
+  ];
   const modelPlaceholder = (provider: string) =>
     providerById.get(provider)?.default_model
       ? `Výchozí: ${providerById.get(provider)!.default_model}`
@@ -127,10 +136,18 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
   function patchAssignment(id: string, patch: Partial<ModelAssignment>) {
     setAssignments((prev) => ({ ...prev, [id]: { ...emptyAssignment(), ...prev[id], ...patch } }));
   }
+  function patchInput(id: string, patch: Partial<ProviderInput>) {
+    setInputs((prev) => {
+      const base: ProviderInput = prev[id] || {
+        label: "", baseUrl: "", apiKey: "", model: "",
+      };
+      return { ...prev, [id]: { ...base, ...patch } };
+    });
+  }
 
   async function handleSaveRouting(e: React.FormEvent) {
     e.preventDefault();
-    setBusy(true);
+    setBusy("routing");
     try {
       const saved = await apiFetch<ModelRouting>("/api/settings/model-routing", {
         method: "PUT",
@@ -152,145 +169,387 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
     } catch (err: any) {
       setStatusMsg(err.message);
     } finally {
-      setBusy(false);
+      setBusy("");
     }
   }
 
-  async function handleSaveKey(provider: string) {
-    const input = keyInputs[provider];
-    if (!input?.apiKey.trim()) return;
-    setBusy(true);
+  function probeBody(id: string, input: ProviderInput) {
+    return {
+      provider: id,
+      label: input.label,
+      base_url: input.baseUrl,
+      api_key: input.apiKey,
+      model: input.model,
+    };
+  }
+
+  async function handleLoadModels(id: string, input: ProviderInput) {
+    setBusy(`models:${id}`);
     try {
-      const payload: Record<string, string> = { api_key: input.apiKey.trim() };
-      if (input.model.trim()) payload.model = input.model.trim();
-      await apiFetch("/api/settings/credentials", {
+      const res = await apiFetch<any>("/api/settings/model-providers/models", {
         method: "POST",
-        body: JSON.stringify({ provider, payload }),
+        body: JSON.stringify(probeBody(id, input)),
       });
-      setKeyInputs((prev) => ({ ...prev, [provider]: { apiKey: "", model: input.model } }));
-      await load();
-      setStatusMsg(`Šifrovaný klíč pro '${providerLabel(provider)}' uložen.`);
+      if (res.ok && res.models?.length) {
+        setModels((prev) => ({ ...prev, [id]: res.models }));
+        setProbeMsg((prev) => ({
+          ...prev,
+          [id]: `Načteno ${res.models.length} modelů, vyber z nabídky u pole Model.`,
+        }));
+      } else {
+        setProbeMsg((prev) => ({ ...prev, [id]: res.detail || "Seznam modelů se nepodařilo načíst." }));
+      }
     } catch (err: any) {
-      setStatusMsg(err.message);
+      setProbeMsg((prev) => ({ ...prev, [id]: err.message }));
     } finally {
-      setBusy(false);
+      setBusy("");
     }
   }
 
-  async function handleDeleteKey(provider: string) {
-    if (!confirmAction(`Smazat uložený klíč pro '${providerLabel(provider)}'?`)) return;
-    setBusy(true);
+  async function handleTest(id: string, input: ProviderInput) {
+    setBusy(`test:${id}`);
     try {
-      await apiFetch(`/api/settings/credentials/${provider}`, { method: "DELETE" });
+      const res = await apiFetch<any>("/api/settings/model-providers/test", {
+        method: "POST",
+        body: JSON.stringify(probeBody(id, input)),
+      });
+      setProbeMsg((prev) => ({
+        ...prev,
+        [id]: res.ok
+          ? `Test OK: ${res.detail}${res.duration_ms ? ` (${res.duration_ms} ms)` : ""}`
+          : `Test selhal: ${res.detail}`,
+      }));
+    } catch (err: any) {
+      setProbeMsg((prev) => ({ ...prev, [id]: `Test selhal: ${err.message}` }));
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function handleSaveProvider(p: Provider) {
+    const input = inputs[p.id] || { label: p.label, baseUrl: p.base_url || "", apiKey: "", model: "" };
+    setBusy(`save:${p.id}`);
+    try {
+      if (p.kind === "custom") {
+        await apiFetch(`/api/settings/model-providers/custom/${p.id}`, {
+          method: "PUT",
+          body: JSON.stringify({
+            label: input.label || p.label,
+            base_url: input.baseUrl,
+            api_key: input.apiKey,
+            model: input.model,
+          }),
+        });
+      } else if (p.kind === "local") {
+        await apiFetch("/api/settings/credentials", {
+          method: "POST",
+          body: JSON.stringify({
+            provider: p.id,
+            payload: { base_url: input.baseUrl, model: input.model, api_key: input.apiKey },
+          }),
+        });
+      } else if (p.id === "anthropic") {
+        if (!input.apiKey.trim()) throw new Error("Zadej API klíč.");
+        await apiFetch("/api/settings/credentials", {
+          method: "POST",
+          body: JSON.stringify({
+            provider: p.id,
+            payload: { api_key: input.apiKey.trim(), model: input.model.trim() || p.default_model },
+          }),
+        });
+      } else if (p.id === "openrouter") {
+        if (!input.apiKey.trim()) throw new Error("Zadej API klíč.");
+        await apiFetch("/api/settings/credentials", {
+          method: "POST",
+          body: JSON.stringify({ provider: p.id, payload: { api_key: input.apiKey.trim() } }),
+        });
+      } else {
+        if (!input.apiKey.trim()) throw new Error("Zadej API klíč.");
+        const payload: Record<string, string> = { api_key: input.apiKey.trim() };
+        if (input.model.trim()) payload.model = input.model.trim();
+        await apiFetch("/api/settings/credentials", {
+          method: "POST",
+          body: JSON.stringify({ provider: p.id, payload }),
+        });
+      }
+      patchInput(p.id, { apiKey: "" });
       await load();
-      setStatusMsg(`Klíč pro '${providerLabel(provider)}' smazán.`);
+      setStatusMsg(`Provider '${p.label}' uložen.`);
     } catch (err: any) {
       setStatusMsg(err.message);
     } finally {
-      setBusy(false);
+      setBusy("");
+    }
+  }
+
+  async function handleDeleteProvider(p: Provider) {
+    const what = p.kind === "custom" ? `provider '${p.label}'` : `uložený klíč pro '${p.label}'`;
+    if (!confirmAction(`Smazat ${what}?`)) return;
+    setBusy(`delete:${p.id}`);
+    try {
+      await apiFetch(`/api/settings/credentials/${p.id}`, { method: "DELETE" });
+      await load();
+      setStatusMsg(`Smazáno: ${p.label}.`);
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy("");
+    }
+  }
+
+  async function handleAddCustom() {
+    setBusy("add-custom");
+    try {
+      const created = await apiFetch<any>("/api/settings/model-providers/custom", {
+        method: "POST",
+        body: JSON.stringify({
+          label: newCustom.label,
+          base_url: newCustom.baseUrl,
+          api_key: newCustom.apiKey,
+          model: newCustom.model,
+        }),
+      });
+      setNewCustom({ label: "", baseUrl: "", apiKey: "", model: "" });
+      await load();
+      setStatusMsg(`Vlastní provider '${created.label}' přidán, teď ho můžeš vybrat u akcí.`);
+    } catch (err: any) {
+      setStatusMsg(err.message);
+    } finally {
+      setBusy("");
     }
   }
 
   const actions = routing?.actions?.length ? routing.actions : ACTION_FALLBACK;
-  const keyProviders = KEY_PROVIDER_IDS.map(
-    (id) => providerById.get(id) || KEY_PROVIDERS_FALLBACK.find((p) => p.id === id)!
-  );
+  const cardProviders = providers.filter((p) => p.id !== "agy");
+  const visibleCards = showAll
+    ? cardProviders
+    : cardProviders.filter(
+        (p) => p.configured || ["nvidia", "groq", "zai", "openai", "ollama"].includes(p.id),
+      );
+
+  function providerCard(p: Provider) {
+    const input = inputs[p.id] || {
+      label: p.label,
+      baseUrl: p.base_url || "",
+      apiKey: "",
+      model: p.model || "",
+    };
+    const needsKey = p.kind === "preset";
+    const canSave =
+      p.kind === "custom" || p.kind === "local" ? !!input.baseUrl.trim() : !!input.apiKey.trim();
+    return (
+      <div key={p.id} className="space-y-2 rounded-xl border border-line bg-inset p-3">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold">{p.label}</span>
+          <span className="flex items-center gap-1.5">
+            <Badge tone={p.configured ? "positive" : "neutral"}>
+              {p.configured ? "nastaveno" : "nenastaveno"}
+            </Badge>
+            {p.configured && (
+              <button
+                type="button"
+                disabled={!!busy}
+                onClick={() => handleDeleteProvider(p)}
+                className="text-slate-400 hover:text-rose-300"
+                title={`Smazat ${p.label}`}
+                aria-label={`Smazat ${p.label}`}
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </span>
+        </div>
+        {p.key_url && (
+          <a
+            href={p.key_url}
+            target="_blank"
+            rel="noreferrer"
+            className="inline-flex items-center gap-1 text-[11px] text-emerald-400 underline"
+          >
+            {p.kind === "local" ? "Kde stáhnout" : "Kde vzít klíč"} <ExternalLink className="h-3 w-3" />
+          </a>
+        )}
+        {p.kind === "custom" && (
+          <input
+            value={input.label}
+            onChange={(e) => patchInput(p.id, { label: e.target.value })}
+            placeholder="Název"
+            aria-label={`Název ${p.label}`}
+            className={inputCls}
+          />
+        )}
+        {(p.kind === "custom" || p.kind === "local") && (
+          <input
+            value={input.baseUrl}
+            onChange={(e) => patchInput(p.id, { baseUrl: e.target.value })}
+            placeholder="Adresa API, např. http://localhost:11434/v1"
+            aria-label={`Adresa API ${p.label}`}
+            className={inputCls}
+          />
+        )}
+        <input
+          type="password"
+          value={input.apiKey}
+          onChange={(e) => patchInput(p.id, { apiKey: e.target.value })}
+          placeholder={
+            needsKey
+              ? p.configured
+                ? "Nový API klíč (prázdné = beze změny při testu)"
+                : "API klíč"
+              : "API klíč (volitelný)"
+          }
+          aria-label={`API klíč ${p.label}`}
+          className={inputCls}
+        />
+        <input
+          value={input.model}
+          onChange={(e) => patchInput(p.id, { model: e.target.value })}
+          placeholder={p.default_model ? `Model (výchozí: ${p.default_model})` : "Model"}
+          aria-label={`Model ${p.label}`}
+          list={`models-${p.id}`}
+          className={inputCls}
+        />
+        <datalist id={`models-${p.id}`}>
+          {(models[p.id] || []).map((m) => (
+            <option key={m} value={m} />
+          ))}
+        </datalist>
+        <div className="grid grid-cols-3 gap-2">
+          <button
+            type="button"
+            disabled={!!busy}
+            onClick={() => handleLoadModels(p.id, input)}
+            className={btnCls}
+          >
+            {busy === `models:${p.id}` ? "Načítám…" : "Modely"}
+          </button>
+          <button
+            type="button"
+            disabled={!!busy}
+            onClick={() => handleTest(p.id, input)}
+            className={btnCls}
+          >
+            {busy === `test:${p.id}` ? "Testuju…" : "Test"}
+          </button>
+          <button
+            type="button"
+            disabled={!!busy || !canSave}
+            onClick={() => handleSaveProvider(p)}
+            className={btnCls}
+          >
+            Uložit
+          </button>
+        </div>
+        {probeMsg[p.id] && <p className="text-[11px] leading-relaxed text-muted">{probeMsg[p.id]}</p>}
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-6">
-      {/* API keys for the extra providers */}
       <section className="ow-card space-y-4 border border-line bg-surface">
         <h2 className="flex items-center gap-2 text-sm font-semibold">
-          <KeyRound className="h-4 w-4 text-emerald-400" /> Klíče NVIDIA / Groq / z.ai
-          <HelpTip text="Klíč se uloží zašifrovaně. Model je volitelný — prázdný znamená výchozí model poskytovatele." />
+          <KeyRound className="h-4 w-4 text-emerald-400" /> Poskytovatelé modelů
+          <HelpTip text="Klíče se ukládají zašifrovaně. Tlačítko Modely stáhne dostupné modely z API, Test ověří klíč, adresu a model jedním malým voláním. Lokální Ollama a LM Studio klíč nepotřebují; adresa je z pohledu serveru arény, takže localhost znamená samotný server." />
         </h2>
-        <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
-          {keyProviders.map((p) => {
-            const configured = credStatus[p.id]?.configured ?? p.configured;
-            const input = keyInputs[p.id] || { apiKey: "", model: "" };
-            return (
-              <div key={p.id} className="space-y-2 rounded-xl border border-line bg-inset p-3">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold">{p.label}</span>
-                  <span className="flex items-center gap-1.5">
-                    <Badge tone={configured ? "positive" : "neutral"}>
-                      {configured ? "klíč uložen" : "bez klíče"}
-                    </Badge>
-                    {configured && (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => handleDeleteKey(p.id)}
-                        className="text-slate-400 hover:text-rose-300"
-                        title={`Smazat klíč pro ${p.label}`}
-                        aria-label={`Smazat klíč pro ${p.label}`}
-                      >
-                        <Trash2 className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </span>
-                </div>
-                {p.key_url && (
-                  <a
-                    href={p.key_url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-[11px] text-emerald-400 underline"
-                  >
-                    Kde vzít klíč <ExternalLink className="h-3 w-3" />
-                  </a>
-                )}
+        {loadError ? (
+          <div className="space-y-2 text-xs">
+            <p className="text-amber-300">Poskytovatele se nepodařilo načíst: {loadError}</p>
+            <button type="button" onClick={load} className={btnCls}>
+              Zkusit znovu
+            </button>
+          </div>
+        ) : !routing ? (
+          <p className="text-xs text-muted">Načítám poskytovatele…</p>
+        ) : (
+          <>
+            <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+              {visibleCards.map(providerCard)}
+            </div>
+            <button type="button" onClick={() => setShowAll((v) => !v)} className={btnCls}>
+              {showAll ? "Zobrazit méně poskytovatelů" : `Zobrazit všechny poskytovatele (${cardProviders.length})`}
+            </button>
+            <div className="space-y-2 rounded-xl border border-dashed border-line bg-inset p-3">
+              <span className="flex items-center gap-2 text-xs font-semibold">
+                <Plus className="h-3.5 w-3.5 text-emerald-400" /> Vlastní OpenAI-kompatibilní provider
+              </span>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                <input
+                  value={newCustom.label}
+                  onChange={(e) => setNewCustom((v) => ({ ...v, label: e.target.value }))}
+                  placeholder="Název, např. Můj server"
+                  aria-label="Název vlastního providera"
+                  className={inputCls}
+                />
+                <input
+                  value={newCustom.baseUrl}
+                  onChange={(e) => setNewCustom((v) => ({ ...v, baseUrl: e.target.value }))}
+                  placeholder="Adresa API, např. https://api.example.com/v1"
+                  aria-label="Adresa API vlastního providera"
+                  className={inputCls}
+                />
                 <input
                   type="password"
-                  value={input.apiKey}
-                  onChange={(e) =>
-                    setKeyInputs((prev) => ({ ...prev, [p.id]: { ...input, apiKey: e.target.value } }))
-                  }
-                  placeholder="API klíč"
-                  aria-label={`API klíč ${p.label}`}
+                  value={newCustom.apiKey}
+                  onChange={(e) => setNewCustom((v) => ({ ...v, apiKey: e.target.value }))}
+                  placeholder="API klíč (volitelný)"
+                  aria-label="API klíč vlastního providera"
                   className={inputCls}
                 />
                 <input
-                  value={input.model}
-                  onChange={(e) =>
-                    setKeyInputs((prev) => ({ ...prev, [p.id]: { ...input, model: e.target.value } }))
-                  }
-                  placeholder={p.default_model ? `Model (výchozí: ${p.default_model})` : "Model (volitelné)"}
-                  aria-label={`Model ${p.label}`}
+                  value={newCustom.model}
+                  onChange={(e) => setNewCustom((v) => ({ ...v, model: e.target.value }))}
+                  placeholder="Model"
+                  aria-label="Model vlastního providera"
+                  list="models-new-custom"
                   className={inputCls}
                 />
+                <datalist id="models-new-custom">
+                  {(models["custom-00000000"] || []).map((m) => (
+                    <option key={m} value={m} />
+                  ))}
+                </datalist>
+              </div>
+              <div className="grid grid-cols-3 gap-2">
                 <button
                   type="button"
-                  disabled={busy || !input.apiKey.trim()}
-                  onClick={() => handleSaveKey(p.id)}
-                  className="w-full rounded-lg border border-slate-600 bg-slate-800 py-2 text-xs font-semibold hover:bg-slate-700 disabled:opacity-50"
+                  disabled={!!busy || !newCustom.baseUrl.trim()}
+                  onClick={() => handleLoadModels("custom-00000000", newCustom)}
+                  className={btnCls}
                 >
-                  Uložit klíč
+                  Modely
+                </button>
+                <button
+                  type="button"
+                  disabled={!!busy || !newCustom.baseUrl.trim() || !newCustom.model.trim()}
+                  onClick={() => handleTest("custom-00000000", newCustom)}
+                  className={btnCls}
+                >
+                  Test
+                </button>
+                <button
+                  type="button"
+                  disabled={!!busy || !newCustom.label.trim() || !newCustom.baseUrl.trim()}
+                  onClick={handleAddCustom}
+                  className={btnCls}
+                >
+                  Přidat providera
                 </button>
               </div>
-            );
-          })}
-        </div>
+              {probeMsg["custom-00000000"] && (
+                <p className="text-[11px] leading-relaxed text-muted">{probeMsg["custom-00000000"]}</p>
+              )}
+            </div>
+          </>
+        )}
       </section>
 
-      {/* Per-action routing */}
       <form onSubmit={handleSaveRouting} className="ow-card space-y-4 border border-line bg-surface">
         <h2 className="flex items-center gap-2 text-sm font-semibold">
           <Route className="h-4 w-4 text-sky-400" /> Který model na co
           <HelpTip text="Každá akce může běžet na jiném modelu. Když primární poskytovatel selže, použije se záloha akce, pak globální záloha. „Automaticky“ nechává výběr na aréně." />
         </h2>
-        {loadError ? (
-          <div className="space-y-2 text-xs">
-            <p className="text-amber-300">Směrování se nepodařilo načíst: {loadError}</p>
-            <button
-              type="button"
-              onClick={load}
-              className="rounded-lg border border-slate-700 px-3 py-1.5 text-slate-300 hover:bg-slate-800"
-            >
-              Zkusit znovu
-            </button>
-          </div>
-        ) : !routing ? (
+        {!routing ? (
           <p className="text-xs text-muted">Načítám směrování modelů…</p>
         ) : (
           <>
@@ -303,7 +562,7 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
                       <span className="text-xs font-semibold">{a.label_cs}</span>
                       {(a.recommended_providers || []).map((id) => (
                         <Badge key={id} tone="accent">
-                          doporučeno: {providerLabel(id)}
+                          doporučeno: {labelOf(id)}
                         </Badge>
                       ))}
                     </div>
@@ -328,6 +587,7 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
                           onChange={(e) => patchAssignment(a.id, { model: e.target.value })}
                           placeholder={modelPlaceholder(cur.provider)}
                           aria-label={`${a.label_cs}: primární model`}
+                          list={`models-${cur.provider}`}
                           className={`mt-1 ${inputCls}`}
                         />
                       </label>
@@ -348,6 +608,7 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
                           onChange={(e) => patchAssignment(a.id, { fallback_model: e.target.value })}
                           placeholder={modelPlaceholder(cur.fallback_provider)}
                           aria-label={`${a.label_cs}: model zálohy`}
+                          list={`models-${cur.fallback_provider}`}
                           className={`mt-1 ${inputCls}`}
                         />
                       </label>
@@ -374,13 +635,14 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
                   onChange={(e) => setGlobalFallback((g) => ({ ...g, model: e.target.value }))}
                   placeholder={modelPlaceholder(globalFallback.provider)}
                   aria-label="Model globální zálohy"
+                  list={`models-${globalFallback.provider}`}
                   className={`mt-1 ${inputCls}`}
                 />
               </label>
             </div>
             <button
               type="submit"
-              disabled={busy}
+              disabled={!!busy}
               className="w-full rounded-lg bg-emerald-500 py-2 text-xs font-semibold text-slate-950 transition hover:bg-emerald-400 disabled:opacity-50"
             >
               Uložit směrování modelů

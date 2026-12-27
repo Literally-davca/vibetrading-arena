@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import asyncio
 import json
+import ipaddress
 import logging
+import re
+import socket
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Callable, Awaitable, Literal
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -50,33 +54,245 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 #: Historical/default provider order (preferred_provider moves to front).
-DEFAULT_PROVIDER_ORDER = ["agy", "anthropic", "openrouter", "nvidia", "groq", "zai"]
+#: Presets without a stored key are skipped with a named reason; local and
+#: custom providers join the chain only when explicitly referenced, so an
+#: unconfigured Ollama on localhost is never probed by every run.
+DEFAULT_PROVIDER_ORDER = [
+    "agy", "anthropic", "openrouter", "nvidia", "groq", "zai",
+    "openai", "gemini", "mistral", "deepseek", "xai", "together",
+    "fireworks", "cerebras",
+]
 
-#: Providers the user can pick in an assignment ("auto" = no explicit pick).
-ROUTING_PROVIDERS = ["auto", *DEFAULT_PROVIDER_ORDER]
+#: Local OpenAI-compatible servers (no key; address is user-configurable).
+LOCAL_PROVIDERS: dict[str, dict[str, str]] = {
+    "ollama": {
+        "label": "Ollama (lokální)",
+        "base_url": "http://localhost:11434/v1",
+        "default_model": "",
+        "key_url": "https://ollama.com/download",
+    },
+    "lmstudio": {
+        "label": "LM Studio (lokální)",
+        "base_url": "http://localhost:1234/v1",
+        "default_model": "",
+        "key_url": "https://lmstudio.ai/download",
+    },
+}
 
-#: OpenAI-compatible chat/completions providers (Bearer api_key).
-#: endpoint/default_model/key_url verified 2026-12-25.
+#: User-defined providers are stored as encrypted credentials under an id
+#: like "custom-1a2b3c4d" (short on purpose: provider columns are
+#: VARCHAR(32) on PostgreSQL).
+CUSTOM_PROVIDER_RE = re.compile(r"^custom-[0-9a-f]{8}$")
+
+
+def is_custom_provider(provider: str) -> bool:
+    return bool(CUSTOM_PROVIDER_RE.match((provider or "").strip().lower()))
+
+
+def is_known_provider(provider: str) -> bool:
+    provider = (provider or "").strip().lower()
+    return (
+        provider in DEFAULT_PROVIDER_ORDER
+        or provider in LOCAL_PROVIDERS
+        or is_custom_provider(provider)
+    )
+
+
+#: Providers the user can pick in an assignment ("auto" = no explicit choice).
+#: Custom ids are validated by pattern, not by this list.
+ROUTING_PROVIDERS = ["auto", *DEFAULT_PROVIDER_ORDER, *LOCAL_PROVIDERS]
+
+#: OpenAI-compatible chat/completions providers (Bearer key, or no key for
+#: local servers). base_url/default_model/key_url verified against the
+#: providers' documentation 2026-12-27; "endpoint" is kept for the three
+#: original providers (tests and older payloads name it).
 OPENAI_COMPATIBLE_PROVIDERS: dict[str, dict[str, str]] = {
     "nvidia": {
         "label": "NVIDIA",
+        "base_url": "https://integrate.api.nvidia.com/v1",
         "endpoint": "https://integrate.api.nvidia.com/v1/chat/completions",
         "default_model": "z-ai/glm-5.3-flash",
         "key_url": "https://build.nvidia.com",
     },
     "groq": {
         "label": "Groq",
+        "base_url": "https://api.groq.com/openai/v1",
         "endpoint": "https://api.groq.com/openai/v1/chat/completions",
         "default_model": "openai/gpt-oss-120b",
         "key_url": "https://console.groq.com/keys",
     },
     "zai": {
         "label": "z.ai",
+        "base_url": "https://api.z.ai/api/paas/v4",
         "endpoint": "https://api.z.ai/api/paas/v4/chat/completions",
         "default_model": "glm-4.7-flash",
         "key_url": "https://z.ai/manage-apikey/apikey-list",
     },
+    "openai": {
+        "label": "OpenAI",
+        "base_url": "https://api.openai.com/v1",
+        "default_model": "gpt-5.4-mini",
+        "key_url": "https://platform.openai.com/api-keys",
+    },
+    "gemini": {
+        "label": "Google Gemini",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "default_model": "gemini-3.5-flash-lite",
+        "key_url": "https://aistudio.google.com/apikey",
+    },
+    "mistral": {
+        "label": "Mistral",
+        "base_url": "https://api.mistral.ai/v1",
+        "default_model": "mistral-small-latest",
+        "key_url": "https://console.mistral.ai/api-keys",
+    },
+    "deepseek": {
+        "label": "DeepSeek",
+        "base_url": "https://api.deepseek.com",
+        "default_model": "deepseek-flash",
+        "key_url": "https://platform.deepseek.com/api_keys",
+    },
+    "xai": {
+        "label": "xAI (Grok)",
+        "base_url": "https://api.x.ai/v1",
+        "default_model": "grok-4.3",
+        "key_url": "https://console.x.ai",
+    },
+    "together": {
+        "label": "Together AI",
+        "base_url": "https://api.together.ai/v1",
+        "default_model": "meta-models/Muse-Glimmer-30B",
+        "key_url": "https://api.together.ai/settings/api-keys",
+    },
+    "fireworks": {
+        "label": "Fireworks AI",
+        "base_url": "https://api.fireworks.ai/inference/v1",
+        "default_model": "accounts/fireworks/models/deepseek-v4p1-flash",
+        "key_url": "https://fireworks.ai/account/api-keys",
+    },
+    "cerebras": {
+        "label": "Cerebras",
+        "base_url": "https://api.cerebras.ai/v1",
+        "default_model": "gpt-oss-120b",
+        "key_url": "https://cloud.cerebras.ai",
+    },
+    **LOCAL_PROVIDERS,
 }
+
+#: Hosts that must never be a model endpoint, even for a user-defined
+#: provider: cloud metadata services. Private/loopback addresses are
+#: allowed for custom/local providers because pointing the arena at the
+#: user's own LAN/localhost model server is the whole point of the
+#: feature, and only the authenticated owner can configure it; metadata
+#: endpoints are never a model server, so they stay blocked, as do
+#: link-local/reserved/multicast/unspecified addresses and redirects.
+_BLOCKED_PROVIDER_HOSTS = {
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+}
+_BLOCKED_PROVIDER_IPS = {
+    "169.254.169.254",  # AWS/Azure/GCP IMDS
+    "169.254.170.2",  # ECS task metadata
+    "100.100.100.200",  # Alibaba metadata
+    "fd00:ec2::254",
+}
+
+
+def _ip_is_blocked(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    mapped = getattr(ip, "ipv4_mapped", None)
+    if mapped is not None:
+        ip = mapped
+    if (
+        str(ip) in _BLOCKED_PROVIDER_IPS
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_unspecified
+    ):
+        return True
+    if ip.is_loopback or ip.is_private:
+        # The owner's own localhost/LAN model server is the point of
+        # local/custom providers. (Python marks ::1 reserved, hence the
+        # early return after the hard blocks above.)
+        return False
+    return bool(ip.is_reserved)
+
+
+def normalize_provider_base_url(raw: str) -> str:
+    """Canonical base URL: no trailing slash, no /chat/completions suffix.
+
+    Users paste whatever the provider docs show — the base, the full
+    chat endpoint, or the models endpoint — all mean the same base.
+    Raises ValueError with a named reason for anything unusable.
+    """
+    url = (raw or "").strip()
+    if not url or any(ch.isspace() for ch in url) or len(url) > 2048:
+        raise ValueError("Adresa API musí být platná URL bez mezer.")
+    parts = urlsplit(url)
+    if parts.scheme.lower() not in ("http", "https"):
+        raise ValueError("Adresa API musí začínat http:// nebo https://.")
+    if parts.username or parts.password:
+        raise ValueError("Adresa API nesmí obsahovat přihlašovací údaje.")
+    if parts.query or parts.fragment:
+        raise ValueError("Adresa API nesmí obsahovat query ani fragment.")
+    host = (parts.hostname or "").rstrip(".").lower()
+    if not host:
+        raise ValueError("Adresa API nemá hostitele.")
+    try:
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("Adresa API má neplatný port.") from exc
+    if host in _BLOCKED_PROVIDER_HOSTS:
+        raise ValueError(f"Hostitel {host} není povolený (metadata služba).")
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None and _ip_is_blocked(ip):
+        raise ValueError(f"Adresa {host} není povolená jako API endpoint.")
+    path = parts.path.rstrip("/")
+    for suffix in ("/chat/completions", "/models"):
+        if path.endswith(suffix):
+            path = path[: -len(suffix)]
+            break
+    netloc = f"[{host}]" if ":" in host else host
+    if port:
+        netloc = f"{netloc}:{port}"
+    return f"{parts.scheme.lower()}://{netloc}{path}"
+
+
+def validate_provider_host_resolves(base_url: str) -> None:
+    """Block DNS names resolving to metadata/link-local addresses.
+
+    Runs right before a call to a user-defined/local endpoint. Private
+    and loopback results are fine (the user's own server); a name that
+    resolves to a metadata or link-local address is not a model server.
+    Resolution failure is left to the HTTP call, which names it better.
+    """
+    host = (urlsplit(base_url).hostname or "").rstrip(".").lower()
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return
+    try:
+        ipaddress.ip_address(host)
+        return  # literal already checked in normalize_provider_base_url
+    except ValueError:
+        pass
+    if host in _BLOCKED_PROVIDER_HOSTS:
+        raise ValueError(f"Hostitel {host} není povolený (metadata služba).")
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except Exception:
+        return
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(str(info[4][0]))
+        except ValueError:
+            continue
+        if _ip_is_blocked(ip):
+            raise ValueError(
+                f"Hostitel {host} se překládá na nepovolenou adresu {ip}."
+            )
+
 
 #: Provider metadata for the settings UI. ``key_url`` is where the user
 #: creates the API key ("" = no API key, e.g. the agy login).
@@ -97,6 +313,8 @@ PROVIDER_METADATA: dict[str, dict[str, str]] = {
             "label": meta["label"],
             "default_model": meta["default_model"],
             "key_url": meta["key_url"],
+            "base_url": meta["base_url"],
+            "kind": "local" if provider in LOCAL_PROVIDERS else "preset",
         }
         for provider, meta in OPENAI_COMPATIBLE_PROVIDERS.items()
     },
@@ -155,7 +373,7 @@ def normalize_model_choice(raw: Any) -> dict[str, str]:
     if not isinstance(raw, dict):
         return {"provider": "auto", "model": ""}
     provider = str(raw.get("provider") or "auto").strip().lower()
-    if provider not in ROUTING_PROVIDERS:
+    if provider != "auto" and not is_known_provider(provider):
         provider = "auto"
     model = str(raw.get("model") or "").strip()[:128]
     return {"provider": provider, "model": model}
@@ -198,7 +416,7 @@ def resolve_routing_chain(
         "fallback": {"provider": "auto", "model": ""},
     }
     preferred = (preferred_provider or "auto").strip().lower()
-    if preferred not in DEFAULT_PROVIDER_ORDER:
+    if preferred != "auto" and not is_known_provider(preferred):
         preferred = "auto"
     preferred_model = (preferred_model or "").strip()[:128]
 
@@ -988,65 +1206,168 @@ class LLMRouter:
             )
             return False, "", f"OpenRouter error: {exc}"
 
+    async def resolve_provider_descriptor(
+        self,
+        db: AsyncSession,
+        user_id: str,
+        provider: str,
+        *,
+        api_key_override: str | None = None,
+        base_url_override: str | None = None,
+        model_override: str | None = None,
+        label_override: str | None = None,
+    ) -> dict[str, Any]:
+        """Everything a call needs for one OpenAI-compatible provider.
+
+        Presets take their base URL from the registry and the key/model
+        from the encrypted credential; local servers need no key and take
+        an optional address/model from their credential; custom providers
+        carry label/address/key/model in their encrypted credential.
+        Overrides (from the settings form, before saving) win over stored
+        values so "list models" and "test" work on unsaved input. The key
+        only ever lives in this dict and the Authorization header.
+        """
+        provider = (provider or "").strip().lower()
+        cred = (
+            await db.execute(
+                select(EncryptedCredential).where(
+                    EncryptedCredential.user_id == user_id,
+                    EncryptedCredential.provider == provider,
+                )
+            )
+        ).scalar_one_or_none()
+        payload = decrypt_secret_dict(cred.encrypted_payload) if cred else {}
+        if is_custom_provider(provider):
+            label = str(payload.get("label") or "Vlastní provider")
+            base_url = str(payload.get("base_url") or "")
+            default_model = ""
+            kind = "custom"
+            key_url = ""
+            configured = cred is not None
+        elif provider in OPENAI_COMPATIBLE_PROVIDERS:
+            meta = OPENAI_COMPATIBLE_PROVIDERS[provider]
+            label = meta["label"]
+            base_url = str(payload.get("base_url") or meta["base_url"])
+            default_model = meta["default_model"]
+            kind = "local" if provider in LOCAL_PROVIDERS else "preset"
+            key_url = meta["key_url"]
+            configured = cred is not None
+        else:
+            return {
+                "provider": provider, "label": provider, "kind": "unknown",
+                "base_url": "", "api_key": "", "model": "",
+                "default_model": "", "key_url": "", "configured": False,
+                "allowed": False,
+                "reason": f"Neznámý provider '{provider}'.",
+            }
+        api_key = str(payload.get("api_key") or "").strip()
+        model = str(payload.get("model") or "").strip() or default_model
+        if label_override:
+            label = label_override.strip()[:64] or label
+        if base_url_override:
+            base_url = base_url_override
+        if api_key_override is not None and api_key_override.strip():
+            api_key = api_key_override.strip()
+        if model_override is not None and model_override.strip():
+            model = model_override.strip()
+        descriptor: dict[str, Any] = {
+            "provider": provider, "label": label, "kind": kind,
+            "base_url": "", "api_key": api_key, "model": model,
+            "default_model": default_model, "key_url": key_url,
+            "configured": configured, "allowed": False, "reason": "",
+        }
+        try:
+            descriptor["base_url"] = normalize_provider_base_url(base_url)
+        except ValueError as exc:
+            descriptor["reason"] = (
+                f"{label}: neplatná adresa API ({exc})"
+                if base_url
+                else f"{label} není nastavený (chybí adresa API)."
+            )
+            return descriptor
+        if kind == "preset" and not api_key:
+            descriptor["reason"] = (
+                f"{label} API key not configured "
+                f"(add it in Settings; create a key at {key_url})"
+            )
+            return descriptor
+        if kind == "custom" and not configured and not base_url_override:
+            descriptor["reason"] = f"{label} není nastavený (chybí adresa API)."
+            return descriptor
+        if not model:
+            # Local/custom servers have no sensible default model; the
+            # user picks one from the model list in Settings.
+            descriptor["reason"] = (
+                f"{label}: není vybraný model "
+                "(Nastavení → Model → Načíst modely)."
+            )
+            return descriptor
+        descriptor["allowed"] = True
+        descriptor["reason"] = "ok"
+        return descriptor
+
     async def check_openai_compatible_allowed(
         self,
         db: AsyncSession,
         user_id: str,
         provider: str,
     ) -> tuple[bool, str, str | None, str]:
-        """(allowed, reason, api_key, model) for nvidia/groq/zai.
+        """(allowed, reason, api_key, model) for OpenAI-compatible providers.
 
-        A missing key is unavailable with a named reason (where to get
-        the key), never a silent zero. The model comes from the stored
-        credential payload when set, else the provider default; an
-        action assignment overrides it at call time.
+        A missing key/model is unavailable with a named reason, never a
+        silent zero. Local servers are allowed without a key.
         """
-        meta = OPENAI_COMPATIBLE_PROVIDERS[provider]
-        cred_res = await db.execute(
-            select(EncryptedCredential).where(
-                EncryptedCredential.user_id == user_id,
-                EncryptedCredential.provider == provider,
-            )
-        )
-        cred = cred_res.scalar_one_or_none()
-        if cred is None:
-            return (
-                False,
-                f"{meta['label']} API key not configured "
-                f"(add it in Settings; create a key at {meta['key_url']})",
-                None,
-                meta["default_model"],
-            )
-        payload = decrypt_secret_dict(cred.encrypted_payload)
-        api_key = str(payload.get("api_key") or "").strip()
-        model = str(payload.get("model") or "").strip() or meta["default_model"]
-        if not api_key:
-            return False, f"Empty {meta['label']} API key", None, model
-        return True, "ok", api_key, model
+        descriptor = await self.resolve_provider_descriptor(db, user_id, provider)
+        if not descriptor["allowed"]:
+            return False, descriptor["reason"], None, descriptor["model"]
+        return True, "ok", descriptor["api_key"] or None, descriptor["model"]
 
     async def _call_openai_compatible(
         self,
         provider: str,
-        api_key: str,
+        api_key: str | None,
         model: str,
         system_prompt: str,
         user_prompt: str,
         log_context: dict[str, Any] | None = None,
+        descriptor: dict[str, Any] | None = None,
+        max_tokens: int = 4000,
     ) -> tuple[bool, str, str]:
-        """One chat/completions call (nvidia/groq/zai).
+        """One chat/completions call (preset, local or custom provider).
 
         Returns (ok, text, concrete_model); on failure (False, "",
         named_reason). HTTP errors and empty content (with the model's
         finish_reason) are named, and the api_key is redacted from every
-        detail/log line — it must never reach the log.
+        detail/log line — it must never reach the log. Redirects are
+        never followed: a model endpoint has no reason to redirect, and
+        following one would re-open the SSRF hole for custom addresses.
         """
-        meta = OPENAI_COMPATIBLE_PROVIDERS[provider]
-        label = meta["label"]
-        model = (model or "").strip() or meta["default_model"]
-        headers = {
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        }
+        if descriptor is None:
+            meta = OPENAI_COMPATIBLE_PROVIDERS.get(provider)
+            if meta is None:
+                return False, "", (
+                    f"Provider '{provider}' není nastavený "
+                    "(chybí adresa API)."
+                )
+            descriptor = {
+                "label": meta["label"], "base_url": meta["base_url"],
+                "kind": "local" if provider in LOCAL_PROVIDERS else "preset",
+                "default_model": meta["default_model"],
+            }
+        label = str(descriptor.get("label") or provider)
+        model = (model or "").strip() or str(descriptor.get("model") or "") \
+            or str(descriptor.get("default_model") or "")
+        if not model:
+            return False, "", f"{label}: není vybraný model."
+        try:
+            base_url = normalize_provider_base_url(str(descriptor.get("base_url") or ""))
+            if descriptor.get("kind") in ("custom", "local"):
+                validate_provider_host_resolves(base_url)
+        except ValueError as exc:
+            return False, "", f"{label}: {exc}"
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
         payload = {
             "model": model,
             "messages": [
@@ -1054,9 +1375,9 @@ class LLMRouter:
                 {"role": "user", "content": user_prompt},
             ],
             "temperature": 0.2,
-            # Same budget as OpenRouter: reasoning models must not burn
-            # the whole answer budget on hidden thinking.
-            "max_tokens": 4000,
+            # Reasoning models must not burn the whole answer budget on
+            # hidden thinking and return empty content.
+            "max_tokens": max_tokens,
         }
         started = time.monotonic()
         context = log_context or {}
@@ -1065,9 +1386,45 @@ class LLMRouter:
             return text.replace(api_key, "<redacted>") if api_key else text
 
         try:
-            async with httpx.AsyncClient(timeout=90.0) as client:
-                resp = await client.post(meta["endpoint"], headers=headers, json=payload)
+            async with httpx.AsyncClient(
+                timeout=90.0, follow_redirects=False
+            ) as client:
+                resp = await client.post(
+                    f"{base_url}/chat/completions", headers=headers, json=payload
+                )
+                # Newer models reject max_tokens (want
+                # max_completion_tokens) or a fixed temperature; the
+                # provider names the parameter, so adapt once per named
+                # parameter instead of failing the whole call.
+                for _ in range(2):
+                    if resp.status_code != 400:
+                        break
+                    detail_low = resp.text[:1000].lower()
+                    adapted = dict(payload)
+                    if "max_tokens" in detail_low and "max_tokens" in adapted:
+                        adapted["max_completion_tokens"] = adapted.pop("max_tokens")
+                    elif "temperature" in detail_low and "temperature" in adapted:
+                        adapted.pop("temperature")
+                    else:
+                        break
+                    payload = adapted
+                    resp = await client.post(
+                        f"{base_url}/chat/completions",
+                        headers=headers, json=payload,
+                    )
                 duration_ms = round((time.monotonic() - started) * 1000)
+                if 300 <= resp.status_code < 400:
+                    detail = (
+                        f"{label} vrátil přesměrování (HTTP {resp.status_code}); "
+                        "zkontroluj adresu API."
+                    )
+                    log_event(
+                        logger, "MODEL_HTTP_RESPONSE", "error",
+                        provider=provider, model=model,
+                        http_status=resp.status_code,
+                        duration_ms=duration_ms, detail=detail, **context,
+                    )
+                    return False, "", detail
                 if resp.status_code >= 400:
                     detail = _redact(resp.text[:500])
                     log_event(
@@ -1136,6 +1493,104 @@ class LLMRouter:
                 **context,
             )
             return False, "", f"{label} error: {detail}"
+
+    async def list_provider_models(
+        self, descriptor: dict[str, Any]
+    ) -> tuple[bool, list[str], str]:
+        """GET {base}/models -> (ok, model_ids, named_error).
+
+        Shapes in the wild: {"data": [{"id": ...}]} (most), a bare list
+        (Together), {"models": [...]} (some gateways). Anything else is
+        a named failure so the UI falls back to manual entry instead of
+        showing an empty dropdown as if the provider had no models.
+        """
+        label = str(descriptor.get("label") or descriptor.get("provider") or "")
+        api_key = str(descriptor.get("api_key") or "")
+        try:
+            base_url = normalize_provider_base_url(str(descriptor.get("base_url") or ""))
+            if descriptor.get("kind") in ("custom", "local"):
+                validate_provider_host_resolves(base_url)
+        except ValueError as exc:
+            return False, [], f"{label}: {exc}"
+        headers = {"Accept": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        def _redact(text: str) -> str:
+            return text.replace(api_key, "<redacted>") if api_key else text
+
+        try:
+            async with httpx.AsyncClient(
+                timeout=30.0, follow_redirects=False
+            ) as client:
+                resp = await client.get(f"{base_url}/models", headers=headers)
+            if 300 <= resp.status_code < 400:
+                return False, [], (
+                    f"{label} vrátil přesměrování (HTTP {resp.status_code}); "
+                    "zkontroluj adresu API."
+                )
+            if resp.status_code >= 400:
+                detail = _redact(resp.text[:300])
+                return False, [], f"{label} HTTP {resp.status_code}: {detail[:200]}"
+            data = resp.json()
+        except Exception as exc:
+            return False, [], f"{label} error: {_redact(str(exc))}"
+        items: Any = None
+        if isinstance(data, list):
+            items = data
+        elif isinstance(data, dict):
+            for key in ("data", "models"):
+                if isinstance(data.get(key), list):
+                    items = data[key]
+                    break
+        if items is None:
+            return False, [], (
+                f"{label} nevrátil seznam modelů v rozpoznatelném tvaru; "
+                "zadej model ručně."
+            )
+        models: list[str] = []
+        for item in items:
+            if isinstance(item, dict):
+                model_id = str(item.get("id") or item.get("key") or item.get("name") or "").strip()
+            else:
+                model_id = str(item or "").strip()
+            if model_id and model_id not in models:
+                models.append(model_id[:128])
+        if not models:
+            return False, [], (
+                f"{label} vrátil prázdný seznam modelů"
+                + (" (běží server a je stažený nějaký model?)."
+                   if descriptor.get("kind") == "local"
+                   else "; zadej model ručně.")
+            )
+        return True, models[:500], ""
+
+    async def test_provider(
+        self, descriptor: dict[str, Any]
+    ) -> dict[str, Any]:
+        """One tiny chat call; named success/failure for the settings UI."""
+        started = time.monotonic()
+        ok, out, model_or_error = await self._call_openai_compatible(
+            str(descriptor.get("provider") or ""),
+            str(descriptor.get("api_key") or "") or None,
+            str(descriptor.get("model") or ""),
+            "You are a connection test. Reply with exactly: OK",
+            "OK",
+            descriptor=descriptor,
+            max_tokens=64,
+        )
+        return {
+            "ok": ok,
+            "provider": descriptor.get("provider"),
+            "label": descriptor.get("label"),
+            "model": model_or_error if ok else str(descriptor.get("model") or ""),
+            "detail": (
+                f"Odpověděl model {model_or_error}."
+                if ok
+                else model_or_error
+            ),
+            "duration_ms": round((time.monotonic() - started) * 1000),
+        }
 
     async def get_model_routing(
         self, db: AsyncSession, user_id: str
@@ -1397,21 +1852,34 @@ class LLMRouter:
             allowed=or_ok,
             reason=or_reason,
         )
-        for _provider in OPENAI_COMPATIBLE_PROVIDERS:
-            _ok, _reason, _key, _model = await self.check_openai_compatible_allowed(
+        # Presets always; local/custom only when referenced (assignment,
+        # global fallback or season preference), so an unconfigured local
+        # server is never probed and a deleted custom provider referenced
+        # by old routing is named instead of crashing the chain.
+        _compat = list(OPENAI_COMPATIBLE_PROVIDERS)
+        for _provider in sorted(referenced):
+            if _provider not in _compat and is_known_provider(_provider) \
+                    and _provider not in ("agy", "anthropic", "openrouter", "auto"):
+                _compat.append(_provider)
+        for _provider in _compat:
+            _descriptor = await self.resolve_provider_descriptor(
                 db, season.user_id, _provider
             )
             provider_info[_provider] = {
-                "allowed": _ok, "reason": _reason, "key": _key, "model": _model,
+                "allowed": _descriptor["allowed"],
+                "reason": _descriptor["reason"],
+                "key": _descriptor["api_key"] or None,
+                "model": _descriptor["model"],
+                "descriptor": _descriptor,
             }
-            if _ok or _provider in referenced:
+            if _descriptor["allowed"] or _provider in referenced:
                 record(
                     "PROVIDER_CHECK",
-                    "ok" if _ok else "warning",
+                    "ok" if _descriptor["allowed"] else "warning",
                     provider=_provider,
-                    allowed=_ok,
-                    reason=_reason,
-                    model=_model if _ok else None,
+                    allowed=_descriptor["allowed"],
+                    reason=_descriptor["reason"],
+                    model=_descriptor["model"] if _descriptor["allowed"] else None,
                 )
 
         def _chain(action: str) -> list[dict[str, str]]:
@@ -1439,7 +1907,7 @@ class LLMRouter:
                 )
             exhausted = "; ".join(
                 f"{name}: {provider_info[name]['reason']}"
-                for name in DEFAULT_PROVIDER_ORDER
+                for name in provider_info
             )
             return await self._defer_run(
                 db, season,
@@ -1551,6 +2019,7 @@ class LLMRouter:
                             effective_model,
                             sys_p,
                             usr_p,
+                            descriptor=info.get("descriptor"),
                             log_context={
                                 "run_id": run_id or None,
                                 "season_id": season.id,
@@ -2014,20 +2483,22 @@ class LLMRouter:
                         model=candidate["model"] or "openrouter/free",
                     )
             else:
-                allowed, reason, key, model_name = (
-                    await self.check_openai_compatible_allowed(db, season.user_id, provider)
+                descriptor = await self.resolve_provider_descriptor(
+                    db, season.user_id, provider
                 )
-                if not allowed or key is None:
-                    reasons.append(f"{provider}: {reason}")
+                if not descriptor["allowed"]:
+                    reasons.append(f"{provider}: {descriptor['reason']}")
                     continue
-                effective = candidate["model"] or model_name
+                effective = candidate["model"] or descriptor["model"]
                 if openai_compatible_fn is not None:
                     ok, out, model = await openai_compatible_fn(
-                        provider, key, effective, system_prompt, user_prompt
+                        provider, descriptor["api_key"] or None, effective,
+                        system_prompt, user_prompt,
                     )
                 else:
                     ok, out, model = await self._call_openai_compatible(
-                        provider, key, effective, system_prompt, user_prompt
+                        provider, descriptor["api_key"] or None, effective,
+                        system_prompt, user_prompt, descriptor=descriptor,
                     )
             if ok:
                 out = _extract_narrative(out)

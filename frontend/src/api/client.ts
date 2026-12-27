@@ -30,6 +30,16 @@ export const PROVIDER_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "nvidia", label: "NVIDIA" },
   { value: "groq", label: "Groq" },
   { value: "zai", label: "z.ai" },
+  { value: "openai", label: "OpenAI" },
+  { value: "gemini", label: "Google Gemini" },
+  { value: "mistral", label: "Mistral" },
+  { value: "deepseek", label: "DeepSeek" },
+  { value: "xai", label: "xAI (Grok)" },
+  { value: "together", label: "Together AI" },
+  { value: "fireworks", label: "Fireworks AI" },
+  { value: "cerebras", label: "Cerebras" },
+  { value: "ollama", label: "Ollama (lokální)" },
+  { value: "lmstudio", label: "LM Studio (lokální)" },
 ];
 
 export const providerLabel = (v?: string | null): string =>
@@ -84,8 +94,11 @@ export interface ModelRouting {
   providers: Array<{
     id: string;
     label: string;
+    kind?: string;
     default_model: string;
     key_url: string;
+    base_url?: string;
+    model?: string;
     configured: boolean;
   }>;
 }

@@ -159,8 +159,9 @@ def _install_fake_httpx(monkeypatch, response: _FakeResponse) -> list[dict]:
     calls: list[dict] = []
 
     class FakeClient:
-        def __init__(self, timeout=None):
+        def __init__(self, timeout=None, follow_redirects=None):
             self.timeout = timeout
+            self.follow_redirects = follow_redirects
 
         async def __aenter__(self):
             return self
@@ -308,6 +309,14 @@ def test_resolve_chain_order_and_dedupe():
         # nvidia/groq/zai already in the chain with the same (empty) model
         # only where the model differs: nvidia:big vs nvidia:"" both stay.
         ("nvidia", "", "default_order"),
+        ("openai", "", "default_order"),
+        ("gemini", "", "default_order"),
+        ("mistral", "", "default_order"),
+        ("deepseek", "", "default_order"),
+        ("xai", "", "default_order"),
+        ("together", "", "default_order"),
+        ("fireworks", "", "default_order"),
+        ("cerebras", "", "default_order"),
     ]
 
 
@@ -315,6 +324,8 @@ def test_resolve_chain_auto_is_historical_order():
     chain = resolve_routing_chain("diary_narrative", None, None)
     assert [c["provider"] for c in chain] == [
         "agy", "anthropic", "openrouter", "nvidia", "groq", "zai",
+        "openai", "gemini", "mistral", "deepseek", "xai", "together",
+        "fireworks", "cerebras",
     ]
     assert all(c["source"] == "default_order" for c in chain)
 
@@ -563,7 +574,11 @@ async def test_model_routing_get_defaults_and_shape(
         "fallback": {"provider": "auto", "model": ""},
     }
     providers = {p["id"]: p for p in body["providers"]}
-    assert list(providers) == ["agy", "anthropic", "openrouter", "nvidia", "groq", "zai"]
+    assert list(providers) == [
+        "agy", "anthropic", "openrouter", "nvidia", "groq", "zai",
+        "openai", "gemini", "mistral", "deepseek", "xai", "together",
+        "fireworks", "cerebras", "ollama", "lmstudio",
+    ]
     assert providers["groq"]["configured"] is True
     assert providers["groq"]["default_model"] == "openai/gpt-oss-120b"
     assert providers["groq"]["key_url"] == "https://console.groq.com/keys"

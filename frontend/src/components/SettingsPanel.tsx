@@ -277,7 +277,7 @@ export function SettingsPanel({
         payload = { api_key: credApiKey, api_secret: credSecret };
       } else if (credProvider === "anthropic") {
         payload = { api_key: credApiKey, model: credAnthropicModel };
-      } else if (["nvidia", "groq", "zai"].includes(credProvider)) {
+      } else if (["nvidia", "groq", "zai", "openai", "gemini", "mistral", "deepseek", "xai", "together", "fireworks", "cerebras"].includes(credProvider)) {
         payload = credModel.trim()
           ? { api_key: credApiKey, model: credModel.trim() }
           : { api_key: credApiKey };
@@ -350,7 +350,7 @@ export function SettingsPanel({
   return (
     <div className="space-y-6">
       {(show("season", "nová sezóna aréna rozpočet délka režim autopilot smazat") ||
-        show("keys", "klíče api připojení anthropic openrouter nvidia groq z.ai trading 212 discord telegram secret")) && (
+        show("keys", "klíče api připojení anthropic openrouter nvidia groq z.ai openai gemini mistral deepseek xai together fireworks cerebras ollama lm studio vlastní provider trading 212 discord telegram secret")) && (
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
         {show("season", "nová sezóna aréna rozpočet délka režim autopilot smazat") && (
         <>
@@ -474,7 +474,7 @@ export function SettingsPanel({
         </form>
         </>
         )}
-        {show("keys", "klíče api připojení anthropic openrouter nvidia groq z.ai trading 212 discord telegram secret") && (
+        {show("keys", "klíče api připojení anthropic openrouter nvidia groq z.ai openai gemini mistral deepseek xai together fireworks cerebras ollama lm studio vlastní provider trading 212 discord telegram secret") && (
         <>
         <form onSubmit={handleSaveCredential} className="ow-card bg-slate-900 border border-slate-800 rounded-xl p-5 space-y-4">
           <div className="flex items-center justify-between">
@@ -522,6 +522,14 @@ export function SettingsPanel({
                   { value: "nvidia", label: "NVIDIA API klíč" },
                   { value: "groq", label: "Groq API klíč" },
                   { value: "zai", label: "z.ai API klíč" },
+                  { value: "openai", label: "OpenAI API klíč" },
+                  { value: "gemini", label: "Google Gemini API klíč" },
+                  { value: "mistral", label: "Mistral API klíč" },
+                  { value: "deepseek", label: "DeepSeek API klíč" },
+                  { value: "xai", label: "xAI API klíč" },
+                  { value: "together", label: "Together AI API klíč" },
+                  { value: "fireworks", label: "Fireworks AI API klíč" },
+                  { value: "cerebras", label: "Cerebras API klíč" },
                   { value: "t212_demo", label: "Trading 212 Demo API klíč" },
                   { value: "t212_live", label: "Trading 212 Live API klíč" },
                   { value: "discord", label: "Discord Webhook URL" },
@@ -575,7 +583,7 @@ export function SettingsPanel({
                 />
               </label>
             )}
-            {["nvidia", "groq", "zai"].includes(credProvider) && (
+            {["nvidia", "groq", "zai", "openai", "gemini", "mistral", "deepseek", "xai", "together", "fireworks", "cerebras"].includes(credProvider) && (
               <label className="block">
                 <span className="text-slate-400">Model (volitelné, prázdné = výchozí)</span>
                 <input
@@ -913,7 +921,7 @@ export function SettingsPanel({
       )}
 
       {/* 4. Quotas & agy PTY Login */}
-      {show("model", "model kvóty agy antigravity openrouter nvidia groq z.ai směrování routing klíče limity rezerva přihlášení devil deník post-mortem záloha fallback") && (
+      {show("model", "model kvóty agy antigravity openrouter nvidia groq z.ai openai gemini mistral deepseek xai together fireworks cerebras ollama lm studio vlastní provider směrování routing klíče limity rezerva přihlášení devil deník post-mortem záloha fallback") && (
         <ModelRoutingPanel setStatusMsg={setStatusMsg} />
       )}
       {show("model", "model kvóty agy antigravity openrouter limity rezerva přihlášení") && (

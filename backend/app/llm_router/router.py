@@ -590,12 +590,18 @@ class AgentDecisionSchema(BaseModel):
     def _upper_action(cls, v: Any) -> Any:
         return v.strip().upper() if isinstance(v, str) else v
 
-    @field_validator("t212_ticker", "yf_ticker", mode="before")
+    @field_validator("yf_ticker", mode="before")
     @classmethod
-    def _clean_ticker(cls, v: Any) -> Any:
-        # Snapshots/tracked tickers are keyed by upper-case tickers; a model
-        # answering "amzn" means the same instrument, not a new one.
+    def _clean_yf_ticker(cls, v: Any) -> Any:
+        # Snapshots/tracked yf_tickers are keyed in uppercase; "amzn" -> "AMZN".
         return "" if v is None else str(v).strip().upper()
+
+    @field_validator("t212_ticker", mode="before")
+    @classmethod
+    def _clean_t212_ticker(cls, v: Any) -> Any:
+        # Trading 212 tickers are case-sensitive (e.g. VWCEd_EQ, SXR8d_EQ, AZNl_EQ);
+        # never uppercase them or every EU/UK BUY/SELL will fail Grounding Gate.
+        return "" if v is None else str(v).strip()
 
     @field_validator("invalidation_reason", "journal_summary", mode="before")
     @classmethod
@@ -922,10 +928,13 @@ def validate_grounding(
         if not decision.yf_ticker or decision.yf_ticker not in snapshots_by_yf:
             return False, None, f"Ticker '{decision.yf_ticker}' not present in authoritative snapshot"
         held = held_t212 or set()
-        is_held_sell = decision.action == "SELL" and decision.t212_ticker in held
+        held_by_lower = {h.lower(): h for h in held}
+        is_held_sell = decision.action == "SELL" and decision.t212_ticker.lower() in held_by_lower
+        bl_t212_upper = {b.upper() for b in (blacklist_t212 or set())}
+        bl_yf_upper = {b.upper() for b in (blacklist_yf or set())}
         if decision.action == "BUY" and (
-            decision.t212_ticker in (blacklist_t212 or set())
-            or decision.yf_ticker in (blacklist_yf or set())
+            decision.t212_ticker.upper() in bl_t212_upper
+            or decision.yf_ticker.upper() in bl_yf_upper
         ):
             return (
                 False,
@@ -942,16 +951,23 @@ def validate_grounding(
                     "add it via tickers_to_track first and buy in a later run",
                 )
             if expected_t212 is None:
-                expected_t212 = snapshots_by_yf[decision.yf_ticker].get("t212_ticker")
+                expected_t212 = (
+                    snapshots_by_yf[decision.yf_ticker].get("t212_ticker")
+                    or held_by_lower.get(decision.t212_ticker.lower())
+                )
         else:
             expected_t212 = snapshots_by_yf[decision.yf_ticker].get("t212_ticker")
-        if expected_t212 and decision.t212_ticker != expected_t212:
-            return (
-                False,
-                None,
-                f"t212_ticker mismatch for {decision.yf_ticker}: decision orders "
-                f"'{decision.t212_ticker or '(empty)'}' but tracked instrument is '{expected_t212}'",
-            )
+        if expected_t212:
+            if decision.t212_ticker.lower() == expected_t212.lower():
+                # Canonicalize case (e.g. VWCED_EQ -> VWCEd_EQ) for the exact same instrument
+                decision.t212_ticker = expected_t212
+            else:
+                return (
+                    False,
+                    None,
+                    f"t212_ticker mismatch for {decision.yf_ticker}: decision orders "
+                    f"'{decision.t212_ticker or '(empty)'}' but tracked instrument is '{expected_t212}'",
+                )
         if decision.entry_price is None:
             return False, None, "entry_price is required for BUY/SELL decisions"
 

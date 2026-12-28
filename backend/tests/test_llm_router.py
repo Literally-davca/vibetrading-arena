@@ -223,3 +223,55 @@ async def test_router_anthropic_provider_fallback_and_credential_schema(db_sessi
     assert res.provider == "anthropic"
     assert res.model_used == "claude-sonnet-4-5-20250929"
     assert res.decision is not None and res.decision.action == "HOLD"
+
+
+def test_validate_grounding_preserves_mixed_case_t212_ticker():
+    from app.llm_router.router import validate_grounding
+
+    snaps = {"VWCE.DE": {"yf_ticker": "VWCE.DE", "t212_ticker": "VWCEd_EQ", "price": "135.50"}}
+    wl = {"VWCE.DE": "VWCEd_EQ"}
+
+    # 1. Exact mixed-case T212 ticker MUST NOT be uppercased into VWCED_EQ
+    raw_exact = json.dumps({
+        "action": "BUY",
+        "t212_ticker": "VWCEd_EQ",
+        "yf_ticker": "vwce.de",
+        "amount_czk": 400,
+        "entry_price": 135.50,
+    })
+    ok, dec, notes = validate_grounding(raw_exact, snaps, whitelist_by_yf=wl)
+    assert ok is True, notes
+    assert dec is not None
+    assert dec.t212_ticker == "VWCEd_EQ"
+    assert dec.yf_ticker == "VWCE.DE"
+
+    # 2. Uppercased model output ("VWCED_EQ") for matching yf_ticker canonicalizes to "VWCEd_EQ"
+    raw_upper = json.dumps({
+        "action": "BUY",
+        "t212_ticker": "VWCED_EQ",
+        "yf_ticker": "VWCE.DE",
+        "amount_czk": 400,
+        "entry_price": 135.50,
+    })
+    ok2, dec2, notes2 = validate_grounding(raw_upper, snaps, whitelist_by_yf=wl)
+    assert ok2 is True, notes2
+    assert dec2 is not None and dec2.t212_ticker == "VWCEd_EQ"
+
+    # 3. Different instrument still hard-fails
+    raw_wrong = json.dumps({
+        "action": "BUY",
+        "t212_ticker": "SXR8d_EQ",
+        "yf_ticker": "VWCE.DE",
+        "amount_czk": 400,
+        "entry_price": 135.50,
+    })
+    ok3, _, notes3 = validate_grounding(raw_wrong, snaps, whitelist_by_yf=wl)
+    assert ok3 is False
+    assert "t212_ticker mismatch" in notes3
+
+    # 4. Blacklist check works case-insensitively on mixed-case t212_ticker
+    ok4, _, notes4 = validate_grounding(
+        raw_exact, snaps, whitelist_by_yf=wl, blacklist_t212={"VWCED_EQ"}
+    )
+    assert ok4 is False
+    assert "blacklist" in notes4

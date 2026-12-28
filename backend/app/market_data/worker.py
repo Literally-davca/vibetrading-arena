@@ -16,7 +16,16 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
-from app.db.models import ArenaSeason, MarketCache, Monitor, SeasonStatus, WhitelistInstrument, utcnow
+from app.db.models import (
+    ArenaSeason,
+    BlacklistInstrument,
+    MarketCache,
+    Monitor,
+    SeasonStatus,
+    VirtualPosition,
+    WhitelistInstrument,
+    utcnow,
+)
 from app.notifications.dispatcher import send_notification
 from app.strategy import append_price_history
 from app.security.ssrf import safe_get_sync
@@ -296,8 +305,14 @@ async def fetch_and_cache_batch(
     db: AsyncSession,
     tickers: list[str],
     refresh_daily: bool = False,
+    probe: bool = False,
 ) -> dict[str, MarketCache]:
-    """Non-blocking global yfinance batch fetch with backoff & DB cache upsert."""
+    """Non-blocking global yfinance batch fetch with backoff & DB cache upsert.
+
+    ``probe`` is for verifying one candidate ticker before tracking it: a
+    probe that finds no price must not feed the global failure backoff,
+    otherwise three hallucinated symbols would block market data for all.
+    """
     now = utcnow()
     backoff_until = _market_worker_state.get("backoff_until")
     if backoff_until is not None and now < backoff_until:
@@ -326,6 +341,9 @@ async def fetch_and_cache_batch(
         _market_worker_state["consecutive_failures"] = 0
         _market_worker_state["backoff_until"] = None
     except Exception as exc:
+        if probe:
+            logger.info("yfinance probe found no price for %s: %s", ",".join(tickers), exc)
+            return {}
         failures = _market_worker_state["consecutive_failures"] + 1
         _market_worker_state["consecutive_failures"] = failures
         if failures >= 3:
@@ -409,11 +427,61 @@ async def get_fx_rate_to_czk(db: AsyncSession, currency: str) -> Decimal:
 
 
 async def collect_active_global_tickers(db: AsyncSession) -> list[str]:
-    """Coalesce all active tickers across all users (whitelist + active monitors)."""
-    wl_res = await db.execute(select(WhitelistInstrument.yf_ticker).distinct())
-    mon_res = await db.execute(
-        select(Monitor.yf_ticker).where(Monitor.is_active.is_(True)).distinct()
-    )
-    tickers = set(wl_res.scalars().all()) | set(mon_res.scalars().all())
+    """Coalesce active tickers across users within the data-source budget.
+
+    Priority when the budget truncates: held positions first (SL/TP and
+    trailing must never lose prices, even for a blacklisted ticker), then
+    tracked tickers that are not blacklisted in their arena, then active
+    monitors. Blacklisted tickers are not priced for watching.
+    """
+    position_yf = [
+        t for t in (
+            await db.execute(
+                select(VirtualPosition.yf_ticker)
+                .where(VirtualPosition.quantity > 0)
+                .distinct()
+            )
+        ).scalars().all() if t
+    ]
+    blacklisted_pairs = {
+        (season_id, (yf or "").upper())
+        for season_id, yf in (
+            await db.execute(
+                select(BlacklistInstrument.season_id, BlacklistInstrument.yf_ticker)
+            )
+        ).all()
+    }
+    tracked_yf = [
+        yf for season_id, yf in (
+            await db.execute(
+                select(WhitelistInstrument.season_id, WhitelistInstrument.yf_ticker)
+            )
+        ).all()
+        if yf and (season_id, yf.upper()) not in blacklisted_pairs
+    ]
+    monitor_yf = [
+        yf for season_id, yf, condition in (
+            await db.execute(
+                select(Monitor.season_id, Monitor.yf_ticker, Monitor.condition)
+                .where(Monitor.is_active.is_(True))
+            )
+        ).all()
+        if yf and (
+            condition in ("auto_sl", "auto_tp")
+            or (season_id, yf.upper()) not in blacklisted_pairs
+        )
+    ]
+    ordered: list[str] = []
+    for group in (position_yf, tracked_yf, monitor_yf):
+        for ticker in sorted(set(group)):
+            if ticker not in ordered:
+                ordered.append(ticker)
     settings = get_settings()
-    return sorted(tickers)[: settings.global_yfinance_max_tickers]
+    if len(ordered) > settings.global_yfinance_max_tickers:
+        logger.warning(
+            "market data budget: %d tickers wanted, pricing first %d "
+            "(positions first); dropped: %s",
+            len(ordered), settings.global_yfinance_max_tickers,
+            ",".join(ordered[settings.global_yfinance_max_tickers:]),
+        )
+    return ordered[: settings.global_yfinance_max_tickers]

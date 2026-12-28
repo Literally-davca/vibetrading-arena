@@ -15,11 +15,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
 from app.db.models import (
+    ArenaSeason,
     MarketCache,
     Monitor,
     OrderAuditLog,
     PendingOrder,
     ScheduledWakeup,
+    VirtualPosition,
     WhitelistInstrument,
     utcnow,
 )
@@ -27,6 +29,12 @@ from app.db.session import get_db
 from app.observability import log_event
 from app.rate_limiter.admission import AdmissionController
 from app.t212_guard.guard import T212Guard
+from app.ticker_policy import (
+    add_blacklist_entry,
+    add_tracked_ticker,
+    blacklist_keys,
+    season_blacklist,
+)
 
 router = APIRouter(prefix="/api/mcp", tags=["mcp"])
 logger = logging.getLogger(__name__)
@@ -160,6 +168,17 @@ async def _call_mcp_tool(
         if tickers:
             q = q.where(MarketCache.yf_ticker.in_(tickers))
         res = await db.execute(q)
+        _bl_t212, _bl_yf = blacklist_keys(await season_blacklist(db, season_id))
+        _held_yf = {
+            t for t in (
+                await db.execute(
+                    select(VirtualPosition.yf_ticker).where(
+                        VirtualPosition.season_id == season_id,
+                        VirtualPosition.quantity > 0,
+                    )
+                )
+            ).scalars().all() if t
+        }
         rows = [
             {
                 "yf_ticker": r.yf_ticker,
@@ -174,6 +193,7 @@ async def _call_mcp_tool(
                 "fetched_at": r.fetched_at.isoformat(),
             }
             for r in res.scalars().all()
+            if r.yf_ticker.upper() not in _bl_yf or r.yf_ticker in _held_yf
         ]
         return {"ok": True, "data": rows}
 
@@ -252,7 +272,7 @@ async def _call_mcp_tool(
         if poll_tier not in ("fast", "normal", "slow"):
             return {"ok": False, "error_code": "400", "detail": "poll_tier must be fast|normal|slow"}
 
-        # Ticker must be on the season whitelist (matched by yf or t212 ticker).
+        # Ticker must be tracked by the arena and not blacklisted.
         wl_res = await db.execute(
             select(WhitelistInstrument).where(WhitelistInstrument.season_id == season_id)
         )
@@ -264,7 +284,14 @@ async def _call_mcp_tool(
             return {
                 "ok": False,
                 "error_code": "403",
-                "detail": f"Ticker {yf_ticker} is NOT on the season whitelist",
+                "detail": f"Ticker {yf_ticker} aréna nesleduje; přidej ho přes track_ticker",
+            }
+        _bl_t212, _bl_yf = blacklist_keys(await season_blacklist(db, season_id))
+        if wl.t212_ticker in _bl_t212 or wl.yf_ticker.upper() in _bl_yf:
+            return {
+                "ok": False,
+                "error_code": "403",
+                "detail": f"Ticker {yf_ticker} je na blacklistu arény; sledování je zakázané",
             }
         yf_ticker = wl.yf_ticker
 
@@ -377,6 +404,53 @@ async def _call_mcp_tool(
             "run_at_utc": run_at.isoformat(),
             "focus": focus,
         }
+
+    if req.tool in ("track_ticker", "add_blacklist", "list_tracked_and_blacklist"):
+        season = (
+            await db.execute(select(ArenaSeason).where(ArenaSeason.id == season_id))
+        ).scalar_one_or_none()
+        if season is None:
+            return {"ok": False, "error_code": "404", "detail": "Season not found"}
+        if req.tool == "list_tracked_and_blacklist":
+            tracked = (
+                await db.execute(
+                    select(WhitelistInstrument).where(
+                        WhitelistInstrument.season_id == season_id
+                    )
+                )
+            ).scalars().all()
+            entries = await season_blacklist(db, season_id)
+            return {"ok": True, "data": {
+                "tracked": [
+                    {"t212_ticker": w.t212_ticker, "yf_ticker": w.yf_ticker,
+                     "added_by": getattr(w, "added_by", "user")}
+                    for w in tracked
+                ],
+                "blacklist": [
+                    {"t212_ticker": e.t212_ticker, "yf_ticker": e.yf_ticker,
+                     "reason": e.reason, "added_by": e.added_by}
+                    for e in entries
+                ],
+            }}
+        ticker = str(args.get("ticker") or args.get("t212_ticker") or args.get("yf_ticker") or "")
+        reason = str(args.get("reason") or "")
+        if dry_run:
+            return {"ok": True, "dry_run": True, "tool": req.tool, "ticker": ticker}
+        if req.tool == "track_ticker":
+            result = await add_tracked_ticker(
+                db, season, ticker, added_by="agent", reason=reason
+            )
+        else:
+            # Agent may only ADD to the blacklist, with a reason. There is
+            # deliberately no remove_blacklist tool.
+            result = await add_blacklist_entry(
+                db, season, ticker, reason=reason, added_by="agent"
+            )
+        if result.ok:
+            await db.commit()
+        else:
+            await db.rollback()
+        return {"ok": result.ok, **result.as_dict()}
 
     if req.tool == "buy_czk":
         if dry_run:

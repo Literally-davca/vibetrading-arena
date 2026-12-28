@@ -38,7 +38,7 @@ import { cs } from "./i18n/cs";
 type PageKey = "hud" | "agents" | "monitors" | "history" | "settings";
 type HistoryTab = "diary" | "thinking" | "evaluations";
 export type SettingsSection =
-  | "risk" | "model" | "notifications" | "benchmark" | "whitelist" | "keys" | "prompts" | "season";
+  | "risk" | "model" | "notifications" | "benchmark" | "tracked" | "keys" | "prompts" | "season";
 type ThemePref = "system" | "light" | "dark";
 type Density = "comfortable" | "compact";
 
@@ -47,7 +47,7 @@ const SETTINGS_SECTIONS: Array<[SettingsSection, string]> = [
   ["model", "Model a kvóty"],
   ["notifications", "Upozornění"],
   ["benchmark", "Benchmark"],
-  ["whitelist", "Povolené akcie"],
+  ["tracked", "Sledované tickery"],
   ["keys", "Klíče a připojení"],
   ["prompts", "Prompty"],
   ["season", "Nová sezóna"],
@@ -73,9 +73,12 @@ function parseHash(): { page: PageKey; history: HistoryTab; settings: SettingsSe
     return {
       page: "settings",
       history: "thinking",
-      settings: (SETTINGS_SECTIONS.some(([k]) => k === parts[1])
-        ? parts[1]
-        : "risk") as SettingsSection,
+      // Back-compat: the old whitelist section is now "Sledované tickery".
+      settings: (parts[1] === "whitelist"
+        ? "tracked"
+        : SETTINGS_SECTIONS.some(([k]) => k === parts[1])
+          ? parts[1]
+          : "risk") as SettingsSection,
     };
   if (head === "agents" || head === "monitors")
     return { page: head, history: "thinking", settings: "risk" };
@@ -1886,7 +1889,7 @@ export default function App() {
                 <input
                   value={settingsSearch}
                   onChange={(e) => setSettingsSearch(e.target.value)}
-                  placeholder="Hledat v nastavení (riziko, klíč, whitelist…)"
+                  placeholder="Hledat v nastavení (riziko, klíč, sledované tickery, blacklist…)"
                   aria-label="Hledat v nastavení"
                   className="w-full rounded-full border border-line bg-surface py-2 pl-9 pr-3 text-sm text-ink"
                 />

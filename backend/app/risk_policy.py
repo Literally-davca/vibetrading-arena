@@ -146,7 +146,7 @@ PROFILES: dict[str, RiskProfile] = {
         suggested_position_pct="40–75 % equity na pozici",
         devil_strictness_cs=(
             "Přísnost review: AGRESIVNÍ. Schval BUY, pokud nemá kritickou vadu "
-            "(vymyšlená data, porušení limitů/whitelistu, chybějící stop-loss, "
+            "(vymyšlená data, porušení limitů/blacklistu, chybějící stop-loss, "
             "riziko přesahující zbývající rozpočet na ztrátu). Běžné tržní "
             "riziko, volatilita ani možnost poklesu nejsou důvod k zamítnutí; "
             "uživatel výslovně povolil riskovat do výše rozpočtu na ztrátu. Tvrdý "

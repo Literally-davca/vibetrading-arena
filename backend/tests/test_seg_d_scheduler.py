@@ -90,11 +90,11 @@ def test_grounding_rejects_t212_ticker_mismatch():
     ok, _, notes = validate_grounding(_decision_json(t212_ticker=""), snapshots)
     assert ok is False and "t212_ticker mismatch" in notes
 
-    # yf_ticker not on the whitelist at all.
+    # yf_ticker not tracked at all.
     ok, _, notes = validate_grounding(
         _decision_json(), snapshots, whitelist_by_yf={"MSFT": "MSFT_US_EQ"}
     )
-    assert ok is False and "not on the season whitelist" in notes
+    assert ok is False and "not tracked by this arena" in notes
 
     ok, decision, _ = validate_grounding(
         _decision_json(), snapshots, whitelist_by_yf={"AAPL": "AAPL_US_EQ"}

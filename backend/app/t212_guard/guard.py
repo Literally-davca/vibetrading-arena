@@ -22,6 +22,7 @@ from app.db.models import (
     PollTier,
     SeasonStatus,
     VirtualCashBalance,
+    BlacklistInstrument,
     VirtualPosition,
     WhitelistInstrument,
     utcnow,
@@ -388,7 +389,23 @@ class T212Guard:
             await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
             return GuardResult(False, "403", msg)
 
-        # 2. Hard Whitelist check
+        # 2. Blacklist + tracked check (patch 3: anything not blacklisted
+        # may be bought once tracked and priced; untracked never buys).
+        bl_res = await db.execute(
+            select(BlacklistInstrument).where(
+                BlacklistInstrument.season_id == season.id,
+                BlacklistInstrument.t212_ticker == t212_ticker,
+            )
+        )
+        blacklisted = bl_res.scalar_one_or_none()
+        if blacklisted is not None:
+            msg = (
+                f"Ticker {t212_ticker} je na blacklistu arény"
+                + (f" (důvod: {blacklisted.reason})" if blacklisted.reason else "")
+                + "; nákup je zakázaný"
+            )
+            await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
+            return GuardResult(False, "403", msg)
         wl_res = await db.execute(
             select(WhitelistInstrument).where(
                 WhitelistInstrument.season_id == season.id,
@@ -397,7 +414,10 @@ class T212Guard:
         )
         instrument = wl_res.scalar_one_or_none()
         if instrument is None:
-            msg = f"Ticker {t212_ticker} is NOT on the season whitelist"
+            msg = (
+                f"Ticker {t212_ticker} aréna nesleduje; nejdřív ho přidej do "
+                "sledovaných (ověří se katalog T212 a cenová data)"
+            )
             await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
             return GuardResult(False, "403", msg)
 
@@ -1025,9 +1045,33 @@ class T212Guard:
         )
         instrument = wl_res.scalar_one_or_none()
         if instrument is None:
-            msg = f"Ticker {t212_ticker} is NOT on the season whitelist"
-            await self._audit(db, season, action_label, "403", msg, t212_ticker, client_cycle_id)
-            return GuardResult(False, "403", msg)
+            # Held position must always stay sellable (blacklist or removed
+            # tracking never traps a position; SL/TP protection depends on
+            # it). Metadata falls back to the position row.
+            held_pos = (
+                await db.execute(
+                    select(VirtualPosition).where(
+                        VirtualPosition.season_id == season.id,
+                        VirtualPosition.t212_ticker == t212_ticker,
+                        VirtualPosition.quantity > 0,
+                    )
+                )
+            ).scalar_one_or_none()
+            if held_pos is None:
+                msg = f"Ticker {t212_ticker} aréna nesleduje a nemá v něm pozici"
+                await self._audit(db, season, action_label, "403", msg, t212_ticker, client_cycle_id)
+                return GuardResult(False, "403", msg)
+            instrument = WhitelistInstrument(
+                season_id=season.id,
+                t212_ticker=t212_ticker,
+                yf_ticker=held_pos.yf_ticker,
+                display_name=t212_ticker,
+                currency=held_pos.currency,
+                sector="Unknown",
+                quantity_precision=6,
+                unlocked_user_shares=Decimal("0"),
+                is_ticker_halted=False,
+            )
 
         if instrument.is_ticker_halted:
             msg = f"Ticker {t212_ticker} is halted: {instrument.halt_reason}"
@@ -1139,7 +1183,7 @@ class T212Guard:
                             title=f"Nesoulad pozice: {t212_ticker}",
                             message=(
                                 f"Na účtu T212 je jen {real_qty} ks, ale bot má v knize {sell_qty} ks. "
-                                "Ticker byl zastaven pro ruční srovnání; zbytek whitelistu běží dál."
+                                "Ticker byl zastaven pro ruční srovnání; zbytek sledovaných běží dál."
                             ),
                         )
                         await db.commit()

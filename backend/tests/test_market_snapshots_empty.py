@@ -42,18 +42,35 @@ def test_fetch_batch_survives_info_failure(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_empty_whitelist_names_the_cause(db_session, seeded_season):
+async def test_empty_tracked_lets_agent_propose_tickers(db_session, seeded_season, monkeypatch):
+    """Patch 3: with no tracked tickers the model still runs (HOLD + it may
+    add tickers via tickers_to_track); the cause is named empty_tracked."""
     _user, season = seeded_season
     await db_session.execute(delete(WhitelistInstrument))
     await db_session.execute(delete(MarketCache))
     await db_session.commit()
+    captured: dict = {}
+
+    class FakeRouter:
+        async def execute_agent_decision(self, **kwargs):
+            captured.update(kwargs)
+            from app.llm_router.router import AgentDecisionSchema, RouterRunResult
+
+            return RouterRunResult(
+                ok=True, provider="fake", model_used="fake",
+                decision=AgentDecisionSchema(
+                    action="HOLD", journal_summary="přidám tickery",
+                    tickers_to_track=[{"ticker": "NVDA", "reason": "AI"}],
+                ),
+                grounding_status="passed", grounding_notes="", raw_outputs=[],
+                events=kwargs.get("event_sink") or [],
+            )
+
+    monkeypatch.setattr(scheduler_engine, "LLMRouter", FakeRouter)
     out = await run_agent_cycle(db_session, season, dry_run=True, trigger_reason="dry_run")
     assert out["ok"] is True
-    assert out["model_used"] == "no-market-data"
-    run = (await db_session.execute(select(AgentRun))).scalar_one()
-    assert "Whitelist sezóny je prázdný" in run.summary
-    reasons = [e.get("reason") for e in run.events]
-    assert "empty_whitelist" in reasons
+    assert captured["market_data_issue"]["reason"] == "empty_tracked"
+    assert captured["snapshots_by_yf"] == {}
 
 
 @pytest.mark.asyncio
@@ -64,7 +81,7 @@ async def test_cache_miss_fetches_on_demand(db_session, seeded_season, monkeypat
 
     fetched: list[list[str]] = []
 
-    async def fake_fetch(db, tickers, refresh_daily=False):
+    async def fake_fetch(db, tickers, refresh_daily=False, probe=False):
         fetched.append(list(tickers))
         row = MarketCache(yf_ticker="AAPL", price=Decimal("210.00"), currency="USD")
         db.add(row)

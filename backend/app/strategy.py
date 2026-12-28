@@ -15,10 +15,10 @@ from typing import Any
 STRATEGIES: dict[str, dict[str, str]] = {
     "balanced": {
         "label_cs": "Vyvážená",
-        "description_cs": "Dosavadní chování: nejlepší příležitost napříč whitelistem.",
+        "description_cs": "Dosavadní chování: nejlepší příležitost napříč sledovanými tickery.",
         "prompt_cs": (
             "STRATEGIE AGENTA: vyvážená. Hledej nejlepší příležitost napříč "
-            "whitelistem bez omezení na jeden typ setupu."
+            "sledovanými tickery bez omezení na jeden typ setupu."
         ),
     },
     "dip_buy": {
@@ -26,7 +26,7 @@ STRATEGIES: dict[str, dict[str, str]] = {
         "description_cs": "Nakupovat prudké poklesy kvalitních titulů, když panika přehání.",
         "prompt_cs": (
             "STRATEGIE AGENTA: kupovat poklesy (mean reversion). Primárně hledej "
-            "kvalitní whitelist tituly po prudkém poklesu (snapshot, RSI, vzdálenost "
+            "kvalitní sledované tituly po prudkém poklesu (snapshot, RSI, vzdálenost "
             "od SMA), kde pokles vypadá jako přehnaná reakce, ne rozbitá teze. "
             "Nekupuj jen proto, že cena spadla: vyžaduj důvod, proč se má vrátit, "
             "a stop-loss pod nedávným minimem. Průrazy nahoru nech jiným agentům; "

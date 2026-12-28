@@ -194,11 +194,8 @@ def suggest_yfinance_ticker(t212_ticker: str, short_name: str = "", currency: st
 def starter_whitelist_entries() -> list[dict[str, str]]:
     """Default trading universe for a new season.
 
-    A season created with an empty whitelist can never trade: market
-    snapshots are built only from whitelist tickers, so every agent cycle
-    deterministically HOLDs with ``empty_market_snapshots``. Seeding the
-    starter set makes a new season work out of the box; the user can
-    remove/replace entries in Settings.
+    Starter tracked set for a new season so snapshots exist immediately.
+    Anything not blacklisted may be added later by the user or the agent.
     """
     entries = []
     for item in STARTER_CATALOG[:9]:  # seed set only; catalog search offers the rest
@@ -218,8 +215,10 @@ def starter_whitelist_entries() -> list[dict[str, str]]:
 async def sync_t212_catalog(db: AsyncSession, client: Trading212Client | None = None, force: bool = False) -> int:
     """Sync T212 /equity/metadata/instruments into DB cache (max 1x per 24h unless forced)."""
     now = utcnow()
-    if not force:
-        latest_res = await db.execute(select(T212InstrumentCache).limit(1))
+    if not force and client is not None:
+        latest_res = await db.execute(
+            select(T212InstrumentCache).where(T212InstrumentCache.source == "t212").limit(1)
+        )
         existing = latest_res.scalar_one_or_none()
         if existing is not None:
             upd = existing.updated_at
@@ -274,6 +273,7 @@ async def sync_t212_catalog(db: AsyncSession, client: Trading212Client | None = 
                 currency=cur,
                 instrument_type=item["type"],
                 suggested_yf_ticker=yf_sym,
+                source="t212" if client is not None else "starter",
                 updated_at=now,
             )
             db.add(row)
@@ -282,8 +282,26 @@ async def sync_t212_catalog(db: AsyncSession, client: Trading212Client | None = 
             row.name = item["name"]
             row.currency = cur
             row.suggested_yf_ticker = yf_sym
+            if client is not None:
+                row.source = "t212"
+                row.isin = item["isin"]
+                row.instrument_type = item["type"]
             row.updated_at = now
         count += 1
+
+    if client is not None:
+        # A real sync is authoritative: instruments T212 no longer lists
+        # (delisted) must not keep verifying as available. Starter rows are
+        # left alone; they are only a pre-key seed.
+        seen = {i["t212_ticker"] for i in items}
+        stale = (
+            await db.execute(
+                select(T212InstrumentCache).where(T212InstrumentCache.source == "t212")
+            )
+        ).scalars().all()
+        for row in stale:
+            if row.t212_ticker not in seen:
+                await db.delete(row)
 
     await db.commit()
     return count
@@ -338,6 +356,7 @@ async def search_t212_catalog(db: AsyncSession, query: str, limit: int = 20) -> 
             "currency": r.currency,
             "instrument_type": r.instrument_type,
             "suggested_yf_ticker": r.suggested_yf_ticker,
+            "source": r.source,
         }
         for r in rows
     ]

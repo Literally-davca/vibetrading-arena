@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from decimal import Decimal
 
-from app.db.models import ArenaSeason, PromptVersion, SurvivalJournal
+from app.db.models import ArenaSeason, BlacklistInstrument, PromptVersion, SurvivalJournal, WhitelistInstrument
 from app.risk_policy import LossBudgetState, risk_context_cs
 from app.strategy import strategy_prompt_cs
 
@@ -25,7 +25,7 @@ BEZPEČNOSTNÍ PRAVIDLA:
 
 DEFAULT_BOOTSTRAP_PROMPT_V1 = """DAY 0 BOOTSTRAP — ZAHÁJENÍ NOVÉ SEZÓNY ARÉNY.
 Toto je první úvodní běh nové sezóny. Tvým úkolem je:
-1. Projít dodaný HUD, whitelist, risk limity, zbývající rozpočet kvót a market snapshoty všech povolených tickerů.
+1. Projít dodaný HUD, sledované tickery a blacklist, risk limity, zbývající rozpočet kvót a market snapshoty sledovaných tickerů. Co není na blacklistu, smíš si přidat do sledování.
 2. Navrhnout úvodní 0-tokenové cenové hlídače (`monitors_to_upsert`) s rozumným `poll_tier` (preferuj `normal`/`slow`, šetři sloty pod 80 % limitu), `cooldown_minutes` a `expires_in_hours`.
 3. Naplánovat klíčová probuzení (`wakeups_to_schedule`) např. po otevření US trhu. U každé další kontroly můžeš uvést `focus` — hlavní zaměření, na které se má příští běh primárně soustředit. Focus není omezení práce: příští běh dál musí zkontrolovat celé portfolio, pozice, rizika a limity.
 4. Zapsat srozumitelnou Day 0 strategii do `journal_summary` (tržní režim, top sledované tituly, proč držíš hotovost nebo otevíráš první pozici).
@@ -160,6 +160,38 @@ async def build_hygienic_context(
             "doporučená velikost pozice podle volatility (klidnější titul = větší) a "
             "liquidity_warning varuje před nízkým objemem. Rozhodnutí je tvoje a "
             "tvrdé limity hlídá guard; když doporučení porušíš, stručně zdůvodni proč."
+        ),
+        "",
+    ])
+    tracked_rows = (
+        await db.execute(
+            select(WhitelistInstrument).where(WhitelistInstrument.season_id == season.id)
+        )
+    ).scalars().all()
+    blacklist_rows = (
+        await db.execute(
+            select(BlacklistInstrument).where(BlacklistInstrument.season_id == season.id)
+        )
+    ).scalars().all()
+    parts.extend([
+        "=== SLEDOVANÉ TICKERY A BLACKLIST ===",
+        (
+            "Co není na blacklistu, smíš sledovat i koupit. Nový ticker si přidej "
+            "přes tickers_to_track (ověří se katalog Trading 212 a cenová data; "
+            "koupit půjde až v dalším běhu ze snapshotu). Do blacklistu smíš "
+            "ticker jen přidat s krátkým důvodem přes blacklist_to_add; odebírat "
+            "z něj smí jen uživatel. Blacklistovaný ticker nesleduj ani nekupuj; "
+            "držená pozice na blacklistu se smí jen prodat a její SL/TP běží dál."
+        ),
+        "Sledované: " + json.dumps(
+            [{"t212_ticker": w.t212_ticker, "yf_ticker": w.yf_ticker,
+              "added_by": getattr(w, "added_by", "user")} for w in tracked_rows],
+            ensure_ascii=False,
+        ),
+        "Blacklist: " + json.dumps(
+            [{"t212_ticker": e.t212_ticker, "yf_ticker": e.yf_ticker,
+              "reason": e.reason, "added_by": e.added_by} for e in blacklist_rows],
+            ensure_ascii=False,
         ),
         "",
     ])

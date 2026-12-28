@@ -160,7 +160,7 @@ class ArenaSeason(Base):
     preferred_model: Mapped[str] = mapped_column(String(128), default="", server_default="")
     # Strategy agent: balanced | dip_buy | breakout (see app.strategy).
     strategy: Mapped[str] = mapped_column(String(32), default="balanced", server_default="balanced")
-    # Sharp-move scanner: wake the agent when a whitelist ticker moves
+    # Sharp-move scanner: wake the agent when a tracked ticker moves
     # scanner_threshold_pct within 15 minutes (0-token, no model call).
     scanner_enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     scanner_threshold_pct: Mapped[Decimal] = mapped_column(Numeric(8, 4), default=Decimal("2.0"), server_default="2.0")
@@ -181,6 +181,7 @@ class ArenaSeason(Base):
 
     user: Mapped["User"] = relationship(back_populates="seasons")
     whitelist: Mapped[list["WhitelistInstrument"]] = relationship(back_populates="season", cascade="all, delete-orphan")
+    blacklist: Mapped[list["BlacklistInstrument"]] = relationship(back_populates="season", cascade="all, delete-orphan")
     cash_balances: Mapped[list["VirtualCashBalance"]] = relationship(back_populates="season", cascade="all, delete-orphan")
     positions: Mapped[list["VirtualPosition"]] = relationship(back_populates="season", cascade="all, delete-orphan")
 
@@ -200,8 +201,35 @@ class WhitelistInstrument(Base):
     unlocked_user_shares: Mapped[Decimal] = mapped_column(Numeric(18, 8), default=Decimal("0"))
     is_ticker_halted: Mapped[bool] = mapped_column(Boolean, default=False)
     halt_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Tracked-instrument provenance (patch 3): the table keeps its historic
+    # name, but rows are no longer an allowlist — they are the tickers this
+    # arena tracks. Anything not on the season blacklist may be added.
+    added_by: Mapped[str] = mapped_column(String(16), default="user", server_default="user")
+    add_reason: Mapped[str] = mapped_column(Text, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     season: Mapped["ArenaSeason"] = relationship(back_populates="whitelist")
+
+
+class BlacklistInstrument(Base):
+    """Per-arena blacklist (patch 3). Blocks tracking and buying everywhere
+    (snapshots, scanner, strategies, MCP). The user manages it; the agent may
+    only ADD entries with a short reason, never remove them. A held position
+    keeps SL/TP protection and may still be sold."""
+
+    __tablename__ = "blacklist_instruments"
+    __table_args__ = (UniqueConstraint("season_id", "t212_ticker", name="uq_season_blacklist_t212"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    season_id: Mapped[str] = mapped_column(ForeignKey("arena_seasons.id", ondelete="CASCADE"), index=True)
+    t212_ticker: Mapped[str] = mapped_column(String(64))
+    yf_ticker: Mapped[str] = mapped_column(String(64), default="", index=True)
+    display_name: Mapped[str] = mapped_column(String(128), default="")
+    reason: Mapped[str] = mapped_column(Text, default="")
+    added_by: Mapped[str] = mapped_column(String(16), default="user", server_default="user")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    season: Mapped["ArenaSeason"] = relationship(back_populates="blacklist")
 
 
 class VirtualCashBalance(Base):
@@ -373,6 +401,8 @@ class T212InstrumentCache(Base):
     currency: Mapped[str] = mapped_column(String(12), default="USD")
     instrument_type: Mapped[str] = mapped_column(String(32), default="STOCK")
     suggested_yf_ticker: Mapped[str] = mapped_column(String(64), default="")
+    # starter = built-in seed (not proof of tradability), t212 = real sync.
+    source: Mapped[str] = mapped_column(String(16), default="starter", server_default="starter")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

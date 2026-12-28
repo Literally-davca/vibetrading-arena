@@ -219,7 +219,7 @@ export function InsightsPanel({
         }
       );
       setStatusMsg(
-        `Konkurenční agent „${created.season_name}“ vytvořen (stejný rozpočet a whitelist).`
+        `Konkurenční agent „${created.season_name}“ vytvořen (stejný rozpočet a sledované tickery).`
       );
       await onRefreshCore();
       await loadComparison();
@@ -574,7 +574,7 @@ export function InsightsPanel({
         </form>
         <p className="text-[11px] text-slate-500">
           {STRATEGY_OPTIONS.find((o) => o.value === cloneStrategy)?.description} Nový agent
-          dostane stejný rozpočet, délku, rozpočet na ztrátu i whitelist; liší se model,
+          dostane stejný rozpočet, délku, rozpočet na ztrátu i sledované tickery; liší se model,
           rizikovost a strategie.
         </p>
       </section>

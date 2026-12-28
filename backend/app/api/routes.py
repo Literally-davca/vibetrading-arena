@@ -38,6 +38,7 @@ from app.db.models import (
     User,
     UserModelRouting,
     VirtualCashBalance,
+    BlacklistInstrument,
     VirtualPosition,
     WhitelistInstrument,
     utcnow,
@@ -83,6 +84,12 @@ from app.t212_guard.catalog import (
     sync_t212_exchanges,
 )
 from app.t212_guard.guard import T212Guard
+from app.ticker_policy import (
+    add_blacklist_entry,
+    add_tracked_ticker,
+    blacklist_keys,
+    season_blacklist,
+)
 from app.t212_guard.reconciler import check_live_position_discrepancies, reconcile_pending_orders
 
 import logging
@@ -198,6 +205,16 @@ class WhitelistAddRequest(BaseModel):
         if len(v) != 3 or not v.isalpha():
             raise ValueError("currency must be a 3-letter code")
         return v
+
+
+class TrackedAddRequest(BaseModel):
+    ticker: str = Field(min_length=1, max_length=64)
+    reason: str = Field(default="", max_length=500)
+
+
+class BlacklistAddRequest(BaseModel):
+    ticker: str = Field(min_length=1, max_length=64)
+    reason: str = Field(min_length=1, max_length=500)
 
 
 class _ApiKeyPayload(BaseModel):
@@ -495,7 +512,7 @@ async def create_season(
     db: AsyncSession = Depends(get_db),
 ):
     # Up to MAX_AGENTS_PER_USER live agents (active/paused seasons) per
-    # user, so agents can compete with the same budget/whitelist but a
+    # user, so agents can compete with the same budget/tracked tickers but a
     # different model/risk. Rollover completes the old season first, so it
     # does not trip this limit; cash/positions move, never copy.
     live_count = int(
@@ -563,11 +580,13 @@ async def create_season(
             reserved_amount=Decimal("0"),
         )
     )
-    # Seed a starter whitelist: snapshots (and therefore any trade) are
-    # built only from whitelist tickers, so an empty whitelist means the
-    # agent HOLDs forever with empty_market_snapshots. Editable in Settings.
+    # Seed starter tracked tickers so a new arena has snapshots at once.
+    # Anything not blacklisted may be added later by user or agent.
     for entry in starter_whitelist_entries():
-        db.add(WhitelistInstrument(season_id=season.id, **entry))
+        db.add(WhitelistInstrument(
+            season_id=season.id, added_by="starter",
+            add_reason="Startovní sada sledovaných tickerů.", **entry,
+        ))
     await db.commit()
     await db.refresh(season)
     return await build_season_hud(db, season)
@@ -770,7 +789,7 @@ async def delete_season(
         OrderAuditLog,
     ):
         await db.execute(sa_delete(model).where(model.season_id == season.id))
-    # Whitelist/cash/positions cascade via ORM relationships.
+    # Tracked/blacklist/cash/positions cascade via ORM relationships.
     await db.delete(season)
     await db.commit()
     return {"status": "deleted", "id": season_id}
@@ -1082,9 +1101,104 @@ async def list_whitelist(
             "unlocked_user_shares": str(w.unlocked_user_shares),
             "is_ticker_halted": w.is_ticker_halted,
             "halt_reason": w.halt_reason,
+            "added_by": getattr(w, "added_by", "user") or "user",
+            "add_reason": getattr(w, "add_reason", "") or "",
+            "created_at": w.created_at.isoformat() if getattr(w, "created_at", None) else None,
         }
         for w in res.scalars().all()
     ]
+
+
+@router.get("/seasons/{season_id}/tracked")
+async def list_tracked(
+    season_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await list_whitelist(season_id, user=user, db=db)
+
+
+@router.post("/seasons/{season_id}/tracked")
+async def add_tracked(
+    season_id: str,
+    req: TrackedAddRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Add a tracked ticker after T212 catalog + price verification."""
+    season = await _get_user_season(db, user, season_id)
+    result = await add_tracked_ticker(
+        db, season, req.ticker, added_by="user", reason=req.reason
+    )
+    if not result.ok:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail=result.detail)
+    await db.commit()
+    return result.as_dict()
+
+
+@router.get("/seasons/{season_id}/blacklist")
+async def list_blacklist(
+    season_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    season = await _get_user_season(db, user, season_id)
+    entries = await season_blacklist(db, season.id)
+    return [
+        {
+            "id": e.id,
+            "t212_ticker": e.t212_ticker,
+            "yf_ticker": e.yf_ticker,
+            "display_name": e.display_name,
+            "reason": e.reason,
+            "added_by": e.added_by,
+            "created_at": e.created_at.isoformat() if e.created_at else None,
+        }
+        for e in entries
+    ]
+
+
+@router.post("/seasons/{season_id}/blacklist")
+async def add_blacklist(
+    season_id: str,
+    req: BlacklistAddRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    season = await _get_user_season(db, user, season_id)
+    result = await add_blacklist_entry(
+        db, season, req.ticker, reason=req.reason, added_by="user"
+    )
+    if not result.ok:
+        await db.rollback()
+        raise HTTPException(status_code=422, detail=result.detail)
+    await db.commit()
+    return result.as_dict()
+
+
+@router.delete("/seasons/{season_id}/blacklist/{entry_id}")
+async def delete_blacklist(
+    season_id: str,
+    entry_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Only the user removes blacklist entries; the agent has no such path."""
+    season = await _get_user_season(db, user, season_id)
+    entry = (
+        await db.execute(
+            select(BlacklistInstrument).where(
+                BlacklistInstrument.id == entry_id,
+                BlacklistInstrument.season_id == season.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Blacklist entry not found")
+    await db.delete(entry)
+    await db.commit()
+    return {"status": "deleted", "id": entry_id}
 
 
 @router.post("/seasons/{season_id}/whitelist")
@@ -1095,6 +1209,12 @@ async def add_whitelist_instrument(
     db: AsyncSession = Depends(get_db),
 ):
     season = await _get_user_season(db, user, season_id)
+    bl_t212, bl_yf = blacklist_keys(await season_blacklist(db, season.id))
+    if req.t212_ticker.upper() in bl_t212 or req.yf_ticker.upper() in bl_yf:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Ticker '{req.t212_ticker}' je na blacklistu arény; sledování je zakázané.",
+        )
     existing = (
         await db.execute(
             select(WhitelistInstrument).where(
@@ -1106,7 +1226,7 @@ async def add_whitelist_instrument(
     if existing is not None:
         raise HTTPException(
             status_code=409,
-            detail=f"Ticker '{req.t212_ticker}' is already on the whitelist for this season",
+            detail=f"Ticker '{req.t212_ticker}' už aréna sleduje",
         )
     inst = WhitelistInstrument(
         season_id=season.id,
@@ -1129,10 +1249,7 @@ async def add_starter_whitelist(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Add the starter instrument set (for seasons created before seeding).
-
-    Idempotent: instruments already on the whitelist are skipped.
-    """
+    """Add the starter tracked set. Idempotent; blacklisted tickers are skipped."""
     season = await _get_user_season(db, user, season_id)
     existing = {
         w.t212_ticker
@@ -1142,11 +1259,17 @@ async def add_starter_whitelist(
             )
         ).scalars().all()
     }
+    bl_t212, bl_yf = blacklist_keys(await season_blacklist(db, season.id))
     added = []
     for entry in starter_whitelist_entries():
         if entry["t212_ticker"] in existing:
             continue
-        db.add(WhitelistInstrument(season_id=season.id, **entry))
+        if entry["t212_ticker"].upper() in bl_t212 or entry["yf_ticker"].upper() in bl_yf:
+            continue
+        db.add(WhitelistInstrument(
+            season_id=season.id, added_by="starter",
+            add_reason="Startovní sada sledovaných tickerů.", **entry,
+        ))
         added.append(entry["t212_ticker"])
     await db.commit()
     # Warm the cache now so the next agent cycle has snapshots immediately
@@ -1172,7 +1295,21 @@ async def delete_whitelist_instrument(
     )
     inst = res.scalar_one_or_none()
     if inst is None:
-        raise HTTPException(status_code=404, detail="Whitelist instrument not found")
+        raise HTTPException(status_code=404, detail="Tracked instrument not found")
+    held = (
+        await db.execute(
+            select(VirtualPosition).where(
+                VirtualPosition.season_id == season.id,
+                VirtualPosition.t212_ticker == inst.t212_ticker,
+                VirtualPosition.quantity > 0,
+            )
+        )
+    ).scalar_one_or_none()
+    if held is not None or inst.unlocked_user_shares:
+        raise HTTPException(
+            status_code=409,
+            detail="Ticker má otevřenou pozici nebo odemčené akcie; sledování nejde odebrat, dokud pozice běží (SL/TP ochrana).",
+        )
     await db.delete(inst)
     await db.commit()
     return {"status": "deleted", "id": instrument_id}
@@ -1194,7 +1331,7 @@ async def unhalt_whitelist_instrument(
     )
     inst = res.scalar_one_or_none()
     if inst is None:
-        raise HTTPException(status_code=404, detail="Whitelist instrument not found")
+        raise HTTPException(status_code=404, detail="Tracked instrument not found")
     inst.is_ticker_halted = False
     inst.halt_reason = None
     await db.commit()
@@ -2310,7 +2447,7 @@ async def clone_agent(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Competing agent: same budget, duration, loss budget and whitelist as
+    """Competing agent: same budget, duration, loss budget, tracked tickers and blacklist as
     the source season; only name/model/risk differ. Max 3 live per user."""
     source = await _get_user_season(db, user, season_id)
     live_count = int(
@@ -2412,8 +2549,19 @@ async def clone_agent(
                 # Unlocked user shares belong to the source agent only;
                 # copying them would let two agents sell the same shares.
                 unlocked_user_shares=Decimal("0"),
+                added_by=getattr(w, "added_by", "user") or "user",
+                add_reason=getattr(w, "add_reason", "") or "",
             )
         )
+    for entry in await season_blacklist(db, source.id):
+        db.add(BlacklistInstrument(
+            season_id=clone.id,
+            t212_ticker=entry.t212_ticker,
+            yf_ticker=entry.yf_ticker,
+            display_name=entry.display_name,
+            reason=entry.reason,
+            added_by=entry.added_by,
+        ))
     await db.commit()
     await db.refresh(clone)
     return await build_season_hud(db, clone)

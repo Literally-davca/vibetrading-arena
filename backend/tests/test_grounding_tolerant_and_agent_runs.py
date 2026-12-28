@@ -9,6 +9,7 @@ from sqlalchemy import delete
 
 from app.db.models import AgentRun, MarketCache, QuotaUsageLog, WhitelistInstrument
 from app.llm_router.router import LLMRouter, validate_grounding
+from app.scheduler import engine as scheduler_engine
 from app.scheduler.engine import run_agent_cycle
 
 # Exact shape from David's 2026-12-23 log (attempt 2): nested decision,
@@ -83,14 +84,28 @@ async def test_empty_snapshots_hold_without_calling_provider(db_session, seeded_
 
 
 @pytest.mark.asyncio
-async def test_agent_run_trace_persisted_for_dry_run(db_session, seeded_season):
+async def test_agent_run_trace_persisted_for_dry_run(db_session, seeded_season, monkeypatch):
     _user, season = seeded_season
-    # David's log: no whitelist/cache rows -> MARKET SNAPSHOTS was []
+    # No tracked/cache rows -> MARKET SNAPSHOTS was []; patch 3 lets the
+    # model run anyway so it can propose tickers_to_track.
     await db_session.execute(delete(WhitelistInstrument))
     await db_session.execute(delete(MarketCache))
     await db_session.commit()
+
+    class FakeRouter:
+        async def execute_agent_decision(self, **kwargs):
+            from app.llm_router.router import AgentDecisionSchema, RouterRunResult
+
+            return RouterRunResult(
+                ok=True, provider="fake", model_used="fake",
+                decision=AgentDecisionSchema(action="HOLD", journal_summary="hold"),
+                grounding_status="passed", grounding_notes="", raw_outputs=[],
+                events=kwargs.get("event_sink") or [],
+            )
+
+    monkeypatch.setattr(scheduler_engine, "LLMRouter", FakeRouter)
     out = await run_agent_cycle(db_session, season, dry_run=True, trigger_reason="dry_run")
-    assert out["ok"] is True  # empty whitelist/cache -> deterministic HOLD
+    assert out["ok"] is True
     runs = list((await db_session.execute(select(AgentRun))).scalars().all())
     assert len(runs) == 1
     run = runs[0]

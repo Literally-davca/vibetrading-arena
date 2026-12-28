@@ -30,6 +30,8 @@ from app.db.models import (
     ScheduledWakeup,
     TradeThesis,
     UserModelRouting,
+    BlacklistInstrument,
+    VirtualPosition,
     WhitelistInstrument,
     utcnow,
 )
@@ -463,8 +465,9 @@ def get_season_run_lock(user_id: str, season_id: str) -> asyncio.Lock:
 
 
 DECISION_JSON_CONTRACT = """VÝSTUPNÍ JSON — PŘESNÝ TVAR (žádné další klíče, žádné vnořené decision, žádný markdown):
-{"action":"HOLD","t212_ticker":"","yf_ticker":"","amount_czk":null,"sell_quantity":null,"entry_price":null,"stop_loss":null,"take_profit":null,"horizon_days":7,"confidence":0.5,"bull_case":["..."],"bear_case":["..."],"invalidation_reason":"...","journal_summary":"...","monitors_to_upsert":[],"wakeups_to_schedule":[]}
+{"action":"HOLD","t212_ticker":"","yf_ticker":"","amount_czk":null,"sell_quantity":null,"entry_price":null,"stop_loss":null,"take_profit":null,"horizon_days":7,"confidence":0.5,"bull_case":["..."],"bear_case":["..."],"invalidation_reason":"...","journal_summary":"...","monitors_to_upsert":[],"wakeups_to_schedule":[],"tickers_to_track":[],"blacklist_to_add":[]}
 action je vždy na nejvyšší úrovni. bull_case a bear_case jsou vždy pole stringů, nikdy jeden string. Buď stručný, ať JSON není useknutý. Když MARKET SNAPSHOTS chybí, vrať action HOLD.
+Sledované tickery: co není na blacklistu arény, smíš si sám přidat do sledování přes tickers_to_track, například [{"ticker":"NVDA","reason":"proč ho sledovat"}] (max 5 za běh). Ticker se ověří v katalogu Trading 212 a cenových datech; koupit ho půjde až v dalším běhu, kdy bude v MARKET SNAPSHOTS. Blacklist: přes blacklist_to_add smíš ticker jen PŘIDAT, vždy s krátkým důvodem, například [{"ticker":"XYZ","reason":"neověřená firma, pochybné výkazy"}]; z blacklistu nikdy nic neodebíráš, to smí jen uživatel. Blacklistovaný ticker nesleduj ani nekupuj.
 Další kontrolu plánuj jen jako objekt v wakeups_to_schedule, například:
 {"run_at_utc":"2026-12-23T14:30:00Z","focus":"Zkontrolovat, zda AAPL po otevření US trhu drží nad SMA20 a zda se změnilo riziko pozice.","context_note":"Po otevření US trhu","priority":"routine"}
 focus je volitelné hlavní zaměření příští kontroly. Příští běh se na něj zaměří primárně, ale stále musí zkontrolovat celé portfolio a rizika; focus tedy není jediný úkol. Neplánuj kontrolu do minulosti."""
@@ -576,6 +579,11 @@ class AgentDecisionSchema(BaseModel):
     journal_summary: str = ""
     monitors_to_upsert: list[dict[str, Any]] = Field(default_factory=list)
     wakeups_to_schedule: list[WakeupScheduleRequest] = Field(default_factory=list)
+    # Patch 3: agent adds own tracked tickers / blacklist entries (reason
+    # required for blacklist, enforced at execution). Tolerant shapes:
+    # "NVDA", {"ticker": "NVDA", "reason": "..."}, aliases below.
+    tickers_to_track: list[dict[str, Any]] = Field(default_factory=list)
+    blacklist_to_add: list[dict[str, Any]] = Field(default_factory=list)
 
     @field_validator("action", mode="before")
     @classmethod
@@ -585,7 +593,7 @@ class AgentDecisionSchema(BaseModel):
     @field_validator("t212_ticker", "yf_ticker", mode="before")
     @classmethod
     def _clean_ticker(cls, v: Any) -> Any:
-        # Snapshots/whitelist are keyed by upper-case tickers; a model
+        # Snapshots/tracked tickers are keyed by upper-case tickers; a model
         # answering "amzn" means the same instrument, not a new one.
         return "" if v is None else str(v).strip().upper()
 
@@ -635,6 +643,38 @@ class AgentDecisionSchema(BaseModel):
                     coerced.append(str(item))
             return [item for item in coerced if item.strip()]
         return v
+
+    @field_validator("tickers_to_track", "blacklist_to_add", mode="before")
+    @classmethod
+    def _coerce_ticker_proposals(cls, v: Any) -> Any:
+        if v is None:
+            return []
+        if isinstance(v, (str, dict)):
+            v = [v]
+        if not isinstance(v, list):
+            return v
+        coerced: list[dict[str, Any]] = []
+        for item in v:
+            if item is None:
+                continue
+            if isinstance(item, str):
+                if item.strip():
+                    coerced.append({"ticker": item.strip().upper(), "reason": ""})
+                continue
+            if isinstance(item, dict):
+                ticker = ""
+                for alias in ("ticker", "t212_ticker", "yf_ticker", "symbol", "name"):
+                    if item.get(alias):
+                        ticker = str(item[alias]).strip().upper()
+                        break
+                reason = ""
+                for alias in ("reason", "why", "note", "důvod", "duvod"):
+                    if item.get(alias):
+                        reason = str(item[alias]).strip()[:500]
+                        break
+                if ticker:
+                    coerced.append({"ticker": ticker, "reason": reason})
+        return coerced[:10]
 
     @field_validator("monitors_to_upsert", mode="before")
     @classmethod
@@ -854,14 +894,20 @@ def validate_grounding(
     snapshots_by_yf: dict[str, dict[str, Any]],
     tolerance_pct: Decimal = Decimal("0.5"),
     whitelist_by_yf: dict[str, str] | None = None,
+    blacklist_t212: set[str] | None = None,
+    blacklist_yf: set[str] | None = None,
+    held_t212: set[str] | None = None,
 ) -> tuple[bool, AgentDecisionSchema | None, str]:
     """Validate JSON schema, t212_ticker identity and quoted entry_price.
 
-    For BUY/SELL the decision's t212_ticker must be exactly the whitelist
+    For BUY the decision's t212_ticker must be exactly the tracked
     instrument mapped to its yf_ticker (``whitelist_by_yf`` from the DB, or
-    the snapshot's own t212_ticker when no mapping is supplied). A mismatch
-    — e.g. quoting AAPL's price while ordering a different instrument — is a
-    hard grounding failure. entry_price must match the snapshot within ±0.5%.
+    the snapshot's own t212_ticker when no mapping is supplied) and must
+    not be on the arena blacklist. SELL of a held position stays allowed
+    even when blacklisted (protection/exit), with identity still checked
+    against the snapshot. A mismatch — e.g. quoting AAPL's price while
+    ordering a different instrument — is a hard grounding failure.
+    entry_price must match the snapshot within ±0.5%.
     """
     try:
         parsed = json.loads(_extract_json_object(raw_json_str))
@@ -875,14 +921,28 @@ def validate_grounding(
     if decision.action in ("BUY", "SELL"):
         if not decision.yf_ticker or decision.yf_ticker not in snapshots_by_yf:
             return False, None, f"Ticker '{decision.yf_ticker}' not present in authoritative snapshot"
+        held = held_t212 or set()
+        is_held_sell = decision.action == "SELL" and decision.t212_ticker in held
+        if decision.action == "BUY" and (
+            decision.t212_ticker in (blacklist_t212 or set())
+            or decision.yf_ticker in (blacklist_yf or set())
+        ):
+            return (
+                False,
+                None,
+                f"Ticker '{decision.yf_ticker}' is on the arena blacklist; buying is blocked",
+            )
         if whitelist_by_yf is not None:
             expected_t212 = whitelist_by_yf.get(decision.yf_ticker)
-            if expected_t212 is None:
+            if expected_t212 is None and not is_held_sell:
                 return (
                     False,
                     None,
-                    f"Ticker '{decision.yf_ticker}' is not on the season whitelist",
+                    f"Ticker '{decision.yf_ticker}' is not tracked by this arena; "
+                    "add it via tickers_to_track first and buy in a later run",
                 )
+            if expected_t212 is None:
+                expected_t212 = snapshots_by_yf[decision.yf_ticker].get("t212_ticker")
         else:
             expected_t212 = snapshots_by_yf[decision.yf_ticker].get("t212_ticker")
         if expected_t212 and decision.t212_ticker != expected_t212:
@@ -890,7 +950,7 @@ def validate_grounding(
                 False,
                 None,
                 f"t212_ticker mismatch for {decision.yf_ticker}: decision orders "
-                f"'{decision.t212_ticker or '(empty)'}' but whitelist instrument is '{expected_t212}'",
+                f"'{decision.t212_ticker or '(empty)'}' but tracked instrument is '{expected_t212}'",
             )
         if decision.entry_price is None:
             return False, None, "entry_price is required for BUY/SELL decisions"
@@ -1713,26 +1773,26 @@ class LLMRouter:
             system_prompt=text_fingerprint(system_prompt),
             context_prompt=text_fingerprint(context_prompt),
         )
-        if not snapshots_by_yf:
+        _empty_issue = (market_data_issue or {}).get("reason")
+        if not snapshots_by_yf and _empty_issue not in ("empty_whitelist", "empty_tracked"):
             # No authoritative prices -> nothing to ground a trade on. HOLD
             # deterministically instead of burning provider quota and then
             # hard-failing on the model's (correct) refusal to invent data.
-            # Name the actual cause: an empty whitelist and a failed price
+            # Name the actual cause: no tracked tickers and a failed price
             # fetch need different fixes, and "no-market-data" alone sent
             # the user hunting through logs.
             issue = market_data_issue or {}
             issue_reason = str(issue.get("reason") or "empty_market_snapshots")
             issue_tickers = [str(t) for t in (issue.get("tickers") or [])]
-            if issue_reason == "empty_whitelist":
+            if issue_reason in ("empty_whitelist", "empty_tracked"):
                 summary = (
-                    "Whitelist sezóny je prázdný, takže nejsou žádné tickery, pro které "
-                    "by šlo stáhnout ceny — držím hotovost (HOLD) bez volání modelu. "
-                    "Přidej instrumenty v Nastavení → Hard Whitelist (nebo startovní sadu)."
+                    "Aréna nesleduje žádné tickery, takže nejsou ceny — držím "
+                    "hotovost (HOLD) bez volání modelu."
                 )
-                bear = "Bez whitelistu agent nemá povolený žádný instrument k obchodování."
+                bear = "Bez sledovaných tickerů agent nemá co obchodovat."
             elif issue_reason == "fetch_failed":
                 summary = (
-                    f"yfinance nevrátil cenu pro {', '.join(issue_tickers) or 'whitelist tickery'} "
+                    f"yfinance nevrátil cenu pro {', '.join(issue_tickers) or 'sledované tickery'} "
                     "— držím hotovost (HOLD) bez volání modelu. Zkontroluj yf tickery "
                     "v Nastavení (Test ceny) a logy backendu."
                 )
@@ -1933,6 +1993,23 @@ class LLMRouter:
             select(WhitelistInstrument).where(WhitelistInstrument.season_id == season.id)
         )
         whitelist_by_yf = {w.yf_ticker: w.t212_ticker for w in wl_res.scalars().all()}
+        _bl_rows = (
+            await db.execute(
+                select(BlacklistInstrument).where(BlacklistInstrument.season_id == season.id)
+            )
+        ).scalars().all()
+        blacklist_t212 = {e.t212_ticker.upper() for e in _bl_rows if e.t212_ticker}
+        blacklist_yf = {e.yf_ticker.upper() for e in _bl_rows if e.yf_ticker}
+        held_t212 = {
+            t for t in (
+                await db.execute(
+                    select(VirtualPosition.t212_ticker).where(
+                        VirtualPosition.season_id == season.id,
+                        VirtualPosition.quantity > 0,
+                    )
+                )
+            ).scalars().all() if t
+        }
 
         async def _invoke_one(
             candidate: dict[str, str],
@@ -2153,7 +2230,7 @@ class LLMRouter:
                 events=events,
             )
 
-        valid, decision, notes = validate_grounding(out1, snapshots_by_yf, whitelist_by_yf=whitelist_by_yf)
+        valid, decision, notes = validate_grounding(out1, snapshots_by_yf, whitelist_by_yf=whitelist_by_yf, blacklist_t212=blacklist_t212, blacklist_yf=blacklist_yf, held_t212=held_t212)
         record(
             "GROUNDING_VALIDATED",
             "ok" if valid else "warning",
@@ -2186,7 +2263,7 @@ class LLMRouter:
                 provider = provider2
             if model_used2:
                 model_used = model_used2
-            valid2, decision2, notes2 = validate_grounding(out2, snapshots_by_yf, whitelist_by_yf=whitelist_by_yf) if ok2 else (False, None, "Retry call failed")
+            valid2, decision2, notes2 = validate_grounding(out2, snapshots_by_yf, whitelist_by_yf=whitelist_by_yf, blacklist_t212=blacklist_t212, blacklist_yf=blacklist_yf, held_t212=held_t212) if ok2 else (False, None, "Retry call failed")
             record(
                 "GROUNDING_VALIDATED",
                 "ok" if valid2 else "error",

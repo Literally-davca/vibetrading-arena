@@ -17,6 +17,7 @@ from app.db.models import (
     AccountMode,
     AgentRun,
     ArenaSeason,
+    BlacklistInstrument,
     MarketCache,
     Monitor,
     Notification,
@@ -62,6 +63,14 @@ from app.strategy import (
     volatility_pct,
 )
 from app.t212_guard.guard import T212Guard, detect_overnight_split_gap
+from app.ticker_policy import (
+    MAX_BLACKLIST_PROPOSALS_PER_CYCLE,
+    MAX_TRACK_PROPOSALS_PER_CYCLE,
+    add_blacklist_entry,
+    add_tracked_ticker,
+    blacklist_keys,
+    season_blacklist,
+)
 from app.t212_guard.reconciler import reconcile_pending_orders
 
 logger = logging.getLogger(__name__)
@@ -695,23 +704,47 @@ async def _run_agent_cycle_inner(
     wl_res = await db.execute(
         select(WhitelistInstrument).where(WhitelistInstrument.season_id == season.id)
     )
-    wl_items = list(wl_res.scalars().all())
+    wl_items_all = list(wl_res.scalars().all())
+    blacklist_entries = await season_blacklist(db, season.id)
+    bl_t212, bl_yf = blacklist_keys(blacklist_entries)
+    held_positions = list(
+        (
+            await db.execute(
+                select(VirtualPosition).where(
+                    VirtualPosition.season_id == season.id,
+                    VirtualPosition.quantity > 0,
+                )
+            )
+        ).scalars().all()
+    )
+    held_t212 = {pos.t212_ticker for pos in held_positions}
+    # Blacklist blocks watching/buying; a held position stays visible for
+    # protection and selling, flagged in its snapshot.
+    wl_items = [
+        w for w in wl_items_all
+        if w.t212_ticker not in bl_t212 and w.yf_ticker.upper() not in bl_yf
+    ]
     yf_tickers = [w.yf_ticker for w in wl_items]
+    for pos in held_positions:
+        if pos.yf_ticker and pos.yf_ticker not in yf_tickers:
+            yf_tickers.append(pos.yf_ticker)
 
     wl_t212_by_yf = {w.yf_ticker: w.t212_ticker for w in wl_items}
+    for pos in held_positions:
+        wl_t212_by_yf.setdefault(pos.yf_ticker, pos.t212_ticker)
     snapshots: list[dict[str, Any]] = []
     snapshots_by_yf: dict[str, dict[str, Any]] = {}
     market_data_issue: dict[str, Any] | None = None
     if not yf_tickers:
         # The usual cause of empty_market_snapshots: the season has no
-        # whitelist, so there is nothing to fetch prices for. Say so
+        # tracked tickers, so there is nothing to fetch prices for. Say so
         # explicitly instead of a generic "no market data".
-        market_data_issue = {"reason": "empty_whitelist", "tickers": []}
+        market_data_issue = {"reason": "empty_tracked", "tickers": []}
         record(
             "MARKET_DATA_UNAVAILABLE",
             "warning",
-            reason="empty_whitelist",
-            detail="Season whitelist is empty; add instruments in Settings (or the starter set).",
+            reason="empty_tracked",
+            detail="Arena tracks no tickers; the agent may add some via tickers_to_track.",
         )
     else:
         cached = {
@@ -730,7 +763,7 @@ async def _run_agent_cycle_inner(
                 "warning",
                 reason="cache_miss",
                 tickers=missing,
-                detail="Whitelist tickers missing from market cache; fetching now.",
+                detail="Tracked tickers missing from market cache; fetching now.",
             )
             try:
                 await fetch_and_cache_batch(db, missing, refresh_daily=True)
@@ -776,6 +809,9 @@ async def _run_agent_cycle_inner(
                     else None
                 ),
                 "news": mc.sanitized_news_json or [],
+                "held_position": wl_t212_by_yf.get(mc.yf_ticker, "") in held_t212,
+                "blacklisted": wl_t212_by_yf.get(mc.yf_ticker, "") in bl_t212
+                or mc.yf_ticker.upper() in bl_yf,
             }
             snapshots.append(snap)
             snapshots_by_yf[mc.yf_ticker] = snap
@@ -787,7 +823,7 @@ async def _run_agent_cycle_inner(
                 "warning" if snapshots_by_yf else "error",
                 reason="fetch_failed",
                 tickers=still_missing,
-                detail="yfinance returned no price for these whitelist tickers.",
+                detail="yfinance returned no price for these tracked tickers (chybí cenová data).",
             )
 
     if season.rss_feeds:
@@ -808,7 +844,8 @@ async def _run_agent_cycle_inner(
     record(
         "AGENT_CONTEXT_BUILT",
         prompt_version=pv.version_tag,
-        whitelist_tickers=yf_tickers,
+        tracked_tickers=yf_tickers,
+        blacklist_tickers=sorted(bl_t212),
         snapshot_tickers=sorted(snapshots_by_yf),
         snapshot_count=len(snapshots_by_yf),
         rss_snapshot=any(s.get("yf_ticker") == "MACRO_RSS" for s in snapshots),
@@ -899,6 +936,63 @@ async def _run_agent_cycle_inner(
             devil_approved=approved if dec.action == "BUY" else None,
         )
 
+        # Patch 3 proposals, applied BEFORE any trade in this decision:
+        # blacklist first (a BUY of a just-blacklisted ticker is blocked),
+        # then tracked additions (buyable from the next run, when they
+        # appear in snapshots). Rejections are named in events/UI.
+        ticker_proposal_results: list[dict[str, Any]] = []
+        for proposal in (dec.blacklist_to_add or [])[:MAX_BLACKLIST_PROPOSALS_PER_CYCLE]:
+            res_bl = await add_blacklist_entry(
+                db, season, str(proposal.get("ticker") or ""),
+                reason=str(proposal.get("reason") or ""), added_by="agent",
+            )
+            ticker_proposal_results.append({"kind": "blacklist", **res_bl.as_dict()})
+            record(
+                "BLACKLIST_PROPOSAL",
+                "ok" if res_bl.ok else "rejected",
+                ticker=proposal.get("ticker"), t212_ticker=res_bl.t212_ticker or None,
+                yf_ticker=res_bl.yf_ticker or None, detail=res_bl.detail,
+                reason=str(proposal.get("reason") or "") or None,
+            )
+            if not res_bl.ok:
+                db.add(OrderAuditLog(
+                    user_id=season.user_id, season_id=season.id, action="BLACKLIST",
+                    t212_ticker=str(proposal.get("ticker") or "")[:64],
+                    status_code="BLACKLIST_REJECTED", detail=res_bl.detail,
+                ))
+        if len(dec.blacklist_to_add or []) > MAX_BLACKLIST_PROPOSALS_PER_CYCLE:
+            record("BLACKLIST_PROPOSAL_REJECTED", "warning",
+                   detail=f"Limit {MAX_BLACKLIST_PROPOSALS_PER_CYCLE} blacklist návrhů na běh.")
+        for proposal in (dec.tickers_to_track or [])[:MAX_TRACK_PROPOSALS_PER_CYCLE]:
+            res_tr = await add_tracked_ticker(
+                db, season, str(proposal.get("ticker") or ""),
+                added_by="agent", reason=str(proposal.get("reason") or ""),
+            )
+            ticker_proposal_results.append({"kind": "track", **res_tr.as_dict()})
+            record(
+                "TRACK_TICKER_PROPOSAL",
+                "ok" if res_tr.ok else "rejected",
+                ticker=proposal.get("ticker"), t212_ticker=res_tr.t212_ticker or None,
+                yf_ticker=res_tr.yf_ticker or None, detail=res_tr.detail,
+                candidates=res_tr.candidates or None,
+            )
+            if not res_tr.ok:
+                db.add(OrderAuditLog(
+                    user_id=season.user_id, season_id=season.id, action="TRACK_TICKER",
+                    t212_ticker=str(proposal.get("ticker") or "")[:64],
+                    status_code="TRACK_REJECTED", detail=res_tr.detail,
+                ))
+        if len(dec.tickers_to_track or []) > MAX_TRACK_PROPOSALS_PER_CYCLE:
+            record("TRACK_TICKER_PROPOSAL_REJECTED", "warning",
+                   detail=f"Limit {MAX_TRACK_PROPOSALS_PER_CYCLE} nových sledovaných tickerů na běh (rate limit dat).")
+        await db.flush()
+        # Refresh tracked map for monitor proposals below.
+        wl_items = list(
+            (await db.execute(
+                select(WhitelistInstrument).where(WhitelistInstrument.season_id == season.id)
+            )).scalars().all()
+        )
+
         guard = T212Guard()
         if dec.action == "BUY" and approved and dec.amount_czk and dec.t212_ticker:
             record(
@@ -978,10 +1072,25 @@ async def _run_agent_cycle_inner(
 
         # Persist agent-proposed monitors & wakeups strictly through AdmissionController
         wl_by_yf = {w.yf_ticker: w.t212_ticker for w in wl_items}
+        _bl_now = await season_blacklist(db, season.id)
+        _bl_t212_now, _bl_yf_now = blacklist_keys(_bl_now)
         for mon_req in dec.monitors_to_upsert or []:
-            yf_tk = str(mon_req.get("ticker") or mon_req.get("yf_ticker") or "")
+            yf_tk = str(mon_req.get("ticker") or mon_req.get("yf_ticker") or "").strip().upper()
             if not yf_tk:
                 record("MONITOR_PROPOSAL_REJECTED", "warning", detail="missing ticker")
+                continue
+            condition_req = str(mon_req.get("condition", "price_below")).strip().lower()
+            if condition_req not in ("price_above", "price_below"):
+                record("MONITOR_PROPOSAL_REJECTED", "warning", yf_ticker=yf_tk,
+                       detail=f"Agent smí navrhovat jen cenové hlídače, ne '{condition_req}'.")
+                continue
+            if yf_tk in _bl_yf_now or wl_by_yf.get(yf_tk, "") in _bl_t212_now:
+                record("MONITOR_PROPOSAL_REJECTED", "warning", yf_ticker=yf_tk,
+                       detail="Ticker je na blacklistu arény; sledování je zakázané.")
+                continue
+            if yf_tk not in wl_by_yf:
+                record("MONITOR_PROPOSAL_REJECTED", "warning", yf_ticker=yf_tk,
+                       detail="Ticker aréna nesleduje; nejdřív ho přidej přes tickers_to_track.")
                 continue
             tier = str(mon_req.get("poll_tier", PollTier.NORMAL.value))
             try:
@@ -990,7 +1099,7 @@ async def _run_agent_cycle_inner(
                     season_id=season.id,
                     t212_ticker=wl_by_yf.get(yf_tk, yf_tk),
                     yf_ticker=yf_tk,
-                    condition=str(mon_req.get("condition", "price_below")),
+                    condition=condition_req,
                     threshold=Decimal(str(mon_req.get("threshold", "0"))),
                     poll_tier=tier,
                     cooldown_minutes=max(5, int(mon_req.get("cooldown_minutes", 60))),
@@ -1397,12 +1506,26 @@ async def evaluate_zero_token_monitors(db: AsyncSession) -> list[dict[str, Any]]
                 )
             ).scalars().all()
         )
+        _bl_entries = await season_blacklist(db, season.id)
+        _bl_t212, _bl_yf = blacklist_keys(_bl_entries)
+        _pos_yf = [
+            t for t in (
+                await db.execute(
+                    select(VirtualPosition.yf_ticker).where(
+                        VirtualPosition.season_id == season.id,
+                        VirtualPosition.quantity > 0,
+                    )
+                )
+            ).scalars().all() if t
+        ]
         cache = {
             mc.yf_ticker: mc
             for mc in (
                 await db.execute(
                     select(MarketCache).where(
-                        MarketCache.yf_ticker.in_([w.yf_ticker for w in wl] or [""])
+                        MarketCache.yf_ticker.in_(
+                            [w.yf_ticker for w in wl] + _pos_yf or [""]
+                        )
                     )
                 )
             ).scalars().all()
@@ -1411,6 +1534,8 @@ async def evaluate_zero_token_monitors(db: AsyncSession) -> list[dict[str, Any]]
             threshold_pct = Decimal(str(getattr(season, "scanner_threshold_pct", "2.0") or "2.0"))
             cooldown = int(getattr(season, "scanner_cooldown_minutes", 60) or 60)
             for w in wl:
+                if w.t212_ticker in _bl_t212 or w.yf_ticker.upper() in _bl_yf:
+                    continue  # blacklist platí i pro skener: vůbec neukazovat
                 mc = cache.get(w.yf_ticker)
                 if mc is None or not mc.is_regular_market_hours:
                     continue
@@ -1590,7 +1715,7 @@ async def rollover_to_next_season(
     lessons: list[str],
     next_duration_days: int | None = None,
 ) -> ArenaSeason:
-    """Create Season N+1 inheriting duration_days (unless overridden), whitelist, cash/positions, and post-mortem lessons.
+    """Create Season N+1 inheriting duration_days (unless overridden), tracked tickers, blacklist, cash/positions, and post-mortem lessons.
 
     Cash, positions and unlocked user shares are MOVED, never copied: the
     previous season must not keep spendable/sellable balances that also exist
@@ -1662,7 +1787,7 @@ async def rollover_to_next_season(
             prev_auto_thresholds[(mon.t212_ticker, mon.condition)] = Decimal(mon.threshold)
         mon.is_active = False
 
-    # Copy whitelist; unlocked user shares move with the positions (or are
+    # Copy tracked tickers + blacklist; unlocked user shares move with the positions (or are
     # dropped on a paper reset) so they can never be sold twice.
     wl_res = await db.execute(
         select(WhitelistInstrument).where(WhitelistInstrument.season_id == prev_season.id)
@@ -1680,10 +1805,21 @@ async def rollover_to_next_season(
                 unlocked_user_shares=Decimal("0") if reset_cash else w.unlocked_user_shares,
                 is_ticker_halted=w.is_ticker_halted,
                 halt_reason=w.halt_reason,
+                added_by=getattr(w, "added_by", "user") or "user",
+                add_reason=getattr(w, "add_reason", "") or "",
             )
         )
         if not reset_cash:
             w.unlocked_user_shares = Decimal("0")
+    for entry in await season_blacklist(db, prev_season.id):
+        db.add(BlacklistInstrument(
+            season_id=new_season.id,
+            t212_ticker=entry.t212_ticker,
+            yf_ticker=entry.yf_ticker,
+            display_name=entry.display_name,
+            reason=entry.reason,
+            added_by=entry.added_by,
+        ))
 
     if reset_cash:
         db.add(
@@ -1744,7 +1880,7 @@ async def rollover_to_next_season(
             season_id=new_season.id,
             run_at_utc=now,
             priority="routine",
-            focus="Day 0 bootstrap nové sezóny: projít portfolio, whitelist, rizika a navrhnout hlídače i další kontroly.",
+            focus="Day 0 bootstrap nové sezóny: projít portfolio, sledované tickery a blacklist, rizika a navrhnout hlídače i další kontroly.",
             context_note="Auto-Bootstrap Day 0 (Autopilot rollover)",
             status="pending",
         )
@@ -2164,7 +2300,7 @@ class ArenaScheduler:
             }
         )
         focus = merge_wakeup_focus(due) or (
-            "Day 0 bootstrap: projít portfolio, whitelist, rizika a navrhnout hlídače i další kontroly."
+            "Day 0 bootstrap: projít portfolio, sledované tickery a blacklist, rizika a navrhnout hlídače i další kontroly."
         )
         if wakeup is not None:
             wakeup.focus = focus

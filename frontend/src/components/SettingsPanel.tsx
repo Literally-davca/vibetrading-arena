@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
+  Ban,
   CheckCircle2,
+  Eye,
   KeyRound,
   Plus,
   RefreshCw,
@@ -12,6 +14,27 @@ import {
 import { apiFetch, confirmAction, SeasonHud, STRATEGY_OPTIONS } from "../api/client";
 import { ModelRoutingPanel } from "./ModelRoutingPanel";
 import { CustomSelect, HelpTip } from "./ui";
+
+const ADDED_BY_LABELS: Record<string, string> = {
+  agent: "Přidal agent",
+  user: "Přidal jsi ty",
+  manual: "Přidal jsi ty",
+  owner: "Přidal jsi ty",
+  starter: "Startovní sada",
+  system: "Startovní sada",
+  seed: "Startovní sada",
+};
+
+function addedByLabel(value: unknown): string {
+  if (typeof value !== "string" || !value) return "Původ neuveden";
+  return ADDED_BY_LABELS[value.toLowerCase()] ?? value;
+}
+
+function fmtAddedAt(value: unknown): string | null {
+  if (typeof value !== "string" || !value) return null;
+  const d = new Date(value);
+  return Number.isNaN(d.getTime()) ? value : d.toLocaleString("cs-CZ");
+}
 
 interface SettingsPanelProps {
   activeSeason: SeasonHud | null;
@@ -81,11 +104,17 @@ export function SettingsPanel({
     activeSeason?.trailing_activation_pct,
   ]);
 
-  // Whitelist & T212 catalog
-  const [whitelist, setWhitelist] = useState<any[]>([]);
+  // Tracked tickers, blacklist & T212 catalog
+  const [tracked, setTracked] = useState<any[]>([]);
+  const [blacklist, setBlacklist] = useState<any[]>([]);
+  const [tickersError, setTickersError] = useState<string>("");
   const [catalogQuery, setCatalogQuery] = useState("");
   const [catalogResults, setCatalogResults] = useState<any[]>([]);
   const [testPriceResult, setTestPriceResult] = useState<string>("");
+  const [freeTicker, setFreeTicker] = useState("");
+  const [freeReason, setFreeReason] = useState("");
+  const [blacklistTicker, setBlacklistTicker] = useState("");
+  const [blacklistReason, setBlacklistReason] = useState("");
 
   // Credentials status & form
   const [credStatus, setCredStatus] = useState<Record<string, { configured: boolean; updated_at: string | null }>>({});
@@ -139,13 +168,31 @@ export function SettingsPanel({
       if (pvs.length > 0 && !newSysPrompt) {
         setNewSysPrompt(pvs[0].system_prompt);
       }
-      if (activeSeason) {
-        const wl = await apiFetch<any[]>(`/api/seasons/${activeSeason.season_id}/whitelist`);
-        setWhitelist(wl);
-      }
     } catch {
       // ignore
     }
+    if (activeSeason) {
+      await loadTickers(activeSeason.season_id);
+    }
+  }
+
+  async function loadTickers(seasonId: string) {
+    const [trackedRes, blacklistRes] = await Promise.allSettled([
+      apiFetch<any[]>(`/api/seasons/${seasonId}/tracked`),
+      apiFetch<any[]>(`/api/seasons/${seasonId}/blacklist`),
+    ]);
+    const errors: string[] = [];
+    if (trackedRes.status === "fulfilled") {
+      setTracked(Array.isArray(trackedRes.value) ? trackedRes.value : []);
+    } else {
+      errors.push(`Sledované tickery se nepodařilo načíst: ${trackedRes.reason?.message ?? trackedRes.reason}`);
+    }
+    if (blacklistRes.status === "fulfilled") {
+      setBlacklist(Array.isArray(blacklistRes.value) ? blacklistRes.value : []);
+    } else {
+      errors.push(`Blacklist se nepodařilo načíst: ${blacklistRes.reason?.message ?? blacklistRes.reason}`);
+    }
+    setTickersError(errors.join(" "));
   }
 
   useEffect(() => {
@@ -225,22 +272,73 @@ export function SettingsPanel({
     }
   }
 
-  async function handleAddFromCatalog(item: any) {
-    if (!activeSeason) return;
+  async function handleAddTracked(ticker: string, reason?: string) {
+    if (!activeSeason) return false;
+    const clean = ticker.trim().toUpperCase();
+    if (!clean) {
+      setStatusMsg("Zadej ticker, který chceš sledovat.");
+      return false;
+    }
     setBusy(true);
     try {
-      await apiFetch(`/api/seasons/${activeSeason.season_id}/whitelist`, {
+      // Backend verifies the ticker against the T212 catalog and a live
+      // price; its Czech error detail is shown as-is.
+      await apiFetch(`/api/seasons/${activeSeason.season_id}/tracked`, {
         method: "POST",
         body: JSON.stringify({
-          t212_ticker: item.t212_ticker,
-          yf_ticker: item.suggested_yf_ticker,
-          display_name: item.name,
-          currency: item.currency,
-          sector: item.instrument_type || "Unknown",
+          ticker: clean,
+          ...(reason?.trim() ? { reason: reason.trim() } : {}),
         }),
       });
-      await loadSettingsData();
-      setStatusMsg(`Přidán ${item.t212_ticker} (${item.suggested_yf_ticker}) na whitelist.`);
+      await loadTickers(activeSeason.season_id);
+      setStatusMsg(`Ticker ${clean} přidán mezi sledované.`);
+      return true;
+    } catch (err: any) {
+      setStatusMsg(err.message);
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAddFreeTicker(e: React.FormEvent) {
+    e.preventDefault();
+    if (await handleAddTracked(freeTicker, freeReason)) {
+      setFreeTicker("");
+      setFreeReason("");
+    }
+  }
+
+  async function handleAddBlacklist(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeSeason) return;
+    const ticker = blacklistTicker.trim().toUpperCase();
+    const reason = blacklistReason.trim();
+    if (!ticker) {
+      setStatusMsg("Zadej ticker, který chceš dát na blacklist.");
+      return;
+    }
+    if (!reason) {
+      setStatusMsg("U blacklistu je důvod povinný — napiš, proč má být ticker zakázaný.");
+      return;
+    }
+    if (
+      !confirmAction(
+        `Dát ${ticker} na blacklist této arény? Agent ho nebude smět sledovat ani koupit.`
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await apiFetch(`/api/seasons/${activeSeason.season_id}/blacklist`, {
+        method: "POST",
+        body: JSON.stringify({ ticker, reason }),
+      });
+      setBlacklistTicker("");
+      setBlacklistReason("");
+      await loadTickers(activeSeason.season_id);
+      setStatusMsg(`Ticker ${ticker} je na blacklistu — agent ho nesmí sledovat ani koupit.`);
     } catch (err: any) {
       setStatusMsg(err.message);
     } finally {
@@ -678,7 +776,7 @@ export function SettingsPanel({
                   className="rounded border-slate-600"
                 />
                 <span className="font-medium text-slate-200">Skener prudkých pohybů</span>
-                <HelpTip text="Když akcie z whitelistu prudce poskočí nebo spadne o práh, agent se probudí mimo plán a podívá se na ni. Cooldown brání opakovanému buzení kvůli téže akci." />
+                <HelpTip text="Když některý sledovaný ticker prudce poskočí nebo spadne o práh, agent se probudí mimo plán a podívá se na něj. Cooldown brání opakovanému buzení kvůli témuž tickeru." />
               </label>
               <div className="grid grid-cols-2 gap-2">
                 <label className="block">
@@ -756,13 +854,18 @@ export function SettingsPanel({
         </form>
       )}
 
-      {/* 3. Whitelist & T212 Catalog */}
-      {activeSeason && show("whitelist", "whitelist povolené akcie tickery katalog trading 212") && (
-        <section className="ow-card space-y-4 border border-line bg-surface">
+      {/* 3. Tracked tickers, blacklist & T212 catalog */}
+      {activeSeason &&
+        show(
+          "tracked",
+          "sledované tickery blacklist zakázané akcie katalog trading 212 přidat ticker whitelist povolené"
+        ) && (
+        <section className="ow-card space-y-5 border border-line bg-surface">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="flex items-center gap-1 text-sm font-semibold">
-              Povolené akcie ({activeSeason.season_name})
-              <HelpTip text="Agent smí obchodovat jen akcie z tohoto seznamu. Prázdný seznam znamená, že nemá pro co stáhnout ceny a každá kontrola skončí držením hotovosti." />
+              <Eye className="h-4 w-4 text-emerald-400" />
+              Sledované tickery ({activeSeason.season_name})
+              <HelpTip text="Sledované tickery jsou ty, pro které agent stahuje ceny a uvažuje o nákupu. Nejde o povolení: co není na blacklistu, je povolené, a agent si může sledované tickery přidávat sám. Blacklist naopak sledování i nákup blokuje." />
             </h2>
             <button
               onClick={async () => {
@@ -784,21 +887,53 @@ export function SettingsPanel({
             </button>
           </div>
 
+          {/* Rules */}
+          <div className="space-y-1.5 rounded-xl border border-line bg-inset p-3 text-xs text-slate-300">
+            <div className="font-semibold text-slate-200">Jak to funguje</div>
+            <ul className="list-disc space-y-1 pl-4 text-slate-400">
+              <li>
+                <span className="text-slate-200">Co není na blacklistu, je povolené.</span>{" "}
+                Agent si může sám přidat libovolný ticker z katalogu Trading 212 mezi sledované
+                a pak ho sledovat i koupit; u každého je vidět, kdo ho přidal a proč.
+              </li>
+              <li>
+                Sledované tickery jsou ty, pro které agent stahuje ceny a uvažuje o nákupu.
+                Odebrání ze sledovaných není zákaz — agent si ticker může přidat znovu.
+              </li>
+              <li>
+                <span className="text-slate-200">Blacklist blokuje sledování i nákup.</span>{" "}
+                Ticker na blacklistu agent nesmí sledovat ani koupit.
+              </li>
+              <li>
+                Agent může do blacklistu <span className="text-slate-200">jen přidávat, vždy
+                s důvodem</span>; odebírat z blacklistu můžeš jen ty.
+              </li>
+            </ul>
+          </div>
+
+          {tickersError && (
+            <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+              {tickersError}
+            </div>
+          )}
+
           {testPriceResult && (
             <div className="text-xs font-mono bg-slate-950 border border-slate-800 rounded px-3 py-2 text-emerald-300">
               {testPriceResult}
             </div>
           )}
 
-          {/* Current Whitelist */}
+          {/* Currently tracked */}
           <div className="space-y-2">
-            <div className="text-xs text-slate-400">Povolené akcie v této sezóně:</div>
-            {whitelist.length === 0 ? (
+            <div className="text-xs font-medium text-slate-300">
+              Právě sledované ({tracked.length}):
+            </div>
+            {tracked.length === 0 ? (
               <div className="space-y-2">
                 <div className="text-xs text-amber-300">
-                  Seznam je prázdný — agent nemá žádné akcie, pro které by stáhl ceny,
-                  takže každá kontrola skončí HOLD (no-market-data). Vyber akcie z katalogu
-                  níže, nebo přidej startovní sadu.
+                  Agent zatím nic nesleduje, takže nemá pro co stáhnout ceny. Může si tickery
+                  přidat sám, nebo mu nějaký přidej ty z katalogu či volným vstupem níže,
+                  případně přidej startovní sadu.
                 </div>
                 <button
                   disabled={busy}
@@ -809,9 +944,9 @@ export function SettingsPanel({
                         `/api/seasons/${activeSeason.season_id}/whitelist/starter`,
                         { method: "POST" }
                       );
-                      await loadSettingsData();
+                      await loadTickers(activeSeason.season_id);
                       setStatusMsg(
-                        `Startovní whitelist přidán (${res.added.length} instrumentů, ceny pro ${res.priced.length}).`
+                        `Startovní sada přidána mezi sledované (${res.added.length} instrumentů, ceny pro ${res.priced.length}).`
                       );
                     } catch (err: any) {
                       setStatusMsg(err.message);
@@ -827,22 +962,43 @@ export function SettingsPanel({
               </div>
             ) : (
               <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                {whitelist.map((w) => (
+                {tracked.map((w) => (
                   <div
                     key={w.id}
-                    className={`bg-slate-950 border rounded-lg px-3 py-2 flex items-center justify-between text-xs ${
+                    className={`bg-slate-950 border rounded-lg px-3 py-2 text-xs ${
                       w.is_ticker_halted ? "border-rose-500/50" : "border-slate-800"
                     }`}
                   >
-                    <div>
-                      <div className="font-mono font-semibold">
-                        {w.t212_ticker} → <span className="text-emerald-400">{w.yf_ticker}</span> ({w.currency})
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-mono font-semibold">
+                          {w.t212_ticker} → <span className="text-emerald-400">{w.yf_ticker}</span>
+                          {w.currency ? ` (${w.currency})` : ""}
+                        </div>
+                        {(w.display_name || w.name) && (
+                          <div className="truncate text-[11px] text-slate-400">
+                            {w.display_name || w.name}
+                          </div>
+                        )}
                       </div>
-                      {w.is_ticker_halted && (
-                        <div className="text-[11px] text-rose-400">ZASTAVENO: {w.halt_reason}</div>
-                      )}
+                      <span className="shrink-0 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-300">
+                        {addedByLabel(w.added_by)}
+                      </span>
                     </div>
-                    <div className="flex items-center gap-1.5">
+                    {(w.add_reason || w.reason) && (
+                      <div className="mt-1 text-[11px] text-slate-400">
+                        Důvod: <span className="text-slate-300">{w.add_reason || w.reason}</span>
+                      </div>
+                    )}
+                    {fmtAddedAt(w.created_at) && (
+                      <div className="text-[11px] text-slate-500">
+                        Přidáno {fmtAddedAt(w.created_at)}
+                      </div>
+                    )}
+                    {w.is_ticker_halted && (
+                      <div className="text-[11px] text-rose-400">ZASTAVENO: {w.halt_reason}</div>
+                    )}
+                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
                       <button
                         onClick={() => handleTestYfPrice(w.yf_ticker)}
                         className="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px]"
@@ -852,11 +1008,16 @@ export function SettingsPanel({
                       {w.is_ticker_halted && (
                         <button
                           onClick={async () => {
-                            await apiFetch(`/api/seasons/${activeSeason.season_id}/whitelist/${w.id}/unhalt`, {
-                              method: "POST",
-                            });
-                            await loadSettingsData();
-                            setStatusMsg(`Ticker ${w.t212_ticker} odblokován.`);
+                            try {
+                              await apiFetch(
+                                `/api/seasons/${activeSeason.season_id}/whitelist/${w.id}/unhalt`,
+                                { method: "POST" }
+                              );
+                              await loadTickers(activeSeason.season_id);
+                              setStatusMsg(`Ticker ${w.t212_ticker} odblokován.`);
+                            } catch (err: any) {
+                              setStatusMsg(err.message);
+                            }
                           }}
                           className="px-2 py-1 rounded bg-amber-500/20 text-amber-300 text-[11px]"
                         >
@@ -864,16 +1025,40 @@ export function SettingsPanel({
                         </button>
                       )}
                       <button
+                        onClick={() => {
+                          setBlacklistTicker(w.t212_ticker);
+                          setStatusMsg(
+                            `Ticker ${w.t212_ticker} je předvyplněný v blacklistu níže — doplň důvod a potvrď.`
+                          );
+                        }}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-500/10 border border-rose-500/30 text-rose-300 hover:bg-rose-500/20 text-[11px]"
+                      >
+                        <Ban className="w-3 h-3" />
+                        Na blacklist
+                      </button>
+                      <button
                         onClick={async () => {
-                          if (!confirmAction(`Odebrat ${w.t212_ticker} z whitelistu této sezóny?`)) {
+                          if (
+                            !confirmAction(
+                              `Přestat sledovat ${w.t212_ticker} v této aréně? Není to zákaz — agent si ho může přidat znovu. Pro zákaz ho dej na blacklist.`
+                            )
+                          ) {
                             return;
                           }
-                          await apiFetch(`/api/seasons/${activeSeason.season_id}/whitelist/${w.id}`, {
-                            method: "DELETE",
-                          });
-                          await loadSettingsData();
+                          try {
+                            await apiFetch(
+                              `/api/seasons/${activeSeason.season_id}/whitelist/${w.id}`,
+                              { method: "DELETE" }
+                            );
+                            await loadTickers(activeSeason.season_id);
+                            setStatusMsg(`Ticker ${w.t212_ticker} už agent nesleduje.`);
+                          } catch (err: any) {
+                            setStatusMsg(err.message);
+                          }
                         }}
-                        className="p-1 text-slate-500 hover:text-rose-400"
+                        className="ml-auto p-1 text-slate-500 hover:text-rose-400"
+                        title={`Přestat sledovat ${w.t212_ticker}`}
+                        aria-label={`Přestat sledovat ${w.t212_ticker}`}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -884,38 +1069,199 @@ export function SettingsPanel({
             )}
           </div>
 
-          {/* Search Catalog */}
-          <div className="pt-2 space-y-2">
+          {/* Add tracked: free ticker input */}
+          <form onSubmit={handleAddFreeTicker} className="space-y-2 border-t border-line pt-4">
+            <div className="text-xs font-medium text-slate-300">Přidat sledovaný ticker</div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                value={freeTicker}
+                onChange={(e) => setFreeTicker(e.target.value)}
+                placeholder="Ticker (např. AAPL nebo AAPL_US_EQ)"
+                aria-label="Ticker ke sledování"
+                className="min-w-48 flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono uppercase"
+              />
+              <input
+                value={freeReason}
+                onChange={(e) => setFreeReason(e.target.value)}
+                placeholder="Důvod (volitelný)"
+                aria-label="Důvod přidání sledovaného tickeru"
+                className="min-w-48 flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs"
+              />
+              <button
+                type="submit"
+                disabled={busy || !freeTicker.trim()}
+                className="inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25 text-xs disabled:opacity-50"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Sledovat
+              </button>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Server ticker ověří v katalogu Trading 212 a zkontroluje, že pro něj existuje
+              cena. Ticker na blacklistu přidat nepůjde.
+            </p>
+          </form>
+
+          {/* Add tracked: search catalog */}
+          <div className="space-y-2">
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />
               <input
                 value={catalogQuery}
                 onChange={(e) => handleSearchCatalog(e.target.value)}
-                placeholder="Hledat akcie (např. AAPL, NVDA, VWCE, SAP)…"
+                placeholder="Hledat v katalogu Trading 212 (např. AAPL, NVDA, VWCE, SAP)…"
+                aria-label="Hledat v katalogu Trading 212"
                 className="w-full bg-slate-950 border border-slate-700 rounded-lg pl-8 pr-3 py-2 text-xs"
               />
             </div>
             <div className="max-h-48 overflow-y-auto divide-y divide-slate-800/60 bg-slate-950 border border-slate-800 rounded-lg">
-              {catalogResults.map((c) => (
-                <div key={c.t212_ticker} className="px-3 py-2 flex items-center justify-between text-xs">
-                  <div>
-                    <span className="font-mono font-semibold text-slate-200">{c.t212_ticker}</span>{" "}
-                    <span className="text-slate-400">({c.name})</span>
-                    <span className="ml-2 text-[11px] text-emerald-400 font-mono">
-                      yf: {c.suggested_yf_ticker} · {c.currency}
-                    </span>
-                  </div>
-                  <button
-                    onClick={() => handleAddFromCatalog(c)}
-                    disabled={busy}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25"
-                  >
-                    <Plus className="w-3 h-3" />
-                    Přidat
-                  </button>
+              {catalogResults.length === 0 ? (
+                <div className="px-3 py-2 text-xs text-slate-500">
+                  Katalog nic nenašel. Zkus jiný dotaz, nebo nejdřív načti katalog Trading 212.
                 </div>
-              ))}
+              ) : (
+                catalogResults.map((c) => {
+                  const alreadyTracked = tracked.some((w) => w.t212_ticker === c.t212_ticker);
+                  const blacklisted = blacklist.some((b) => b.t212_ticker === c.t212_ticker);
+                  return (
+                    <div key={c.t212_ticker} className="px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                      <div className="min-w-0">
+                        <span className="font-mono font-semibold text-slate-200">{c.t212_ticker}</span>{" "}
+                        <span className="text-slate-400">({c.name})</span>
+                        <span className="ml-2 text-[11px] text-emerald-400 font-mono">
+                          yf: {c.suggested_yf_ticker} · {c.currency}
+                        </span>
+                        {blacklisted && (
+                          <span className="ml-2 text-[11px] font-medium text-rose-400">
+                            na blacklistu
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        onClick={() => handleAddTracked(c.t212_ticker)}
+                        disabled={busy || alreadyTracked || blacklisted}
+                        className="inline-flex shrink-0 items-center gap-1 px-2.5 py-1 rounded bg-emerald-500/15 border border-emerald-500/40 text-emerald-300 hover:bg-emerald-500/25 disabled:opacity-50"
+                      >
+                        <Plus className="w-3 h-3" />
+                        {alreadyTracked ? "Sledováno" : "Sledovat"}
+                      </button>
+                    </div>
+                  );
+                })
+              )}
             </div>
+          </div>
+
+          {/* Blacklist */}
+          <div className="space-y-3 border-t border-line pt-4">
+            <h3 className="flex items-center gap-1.5 text-sm font-semibold">
+              <Ban className="h-4 w-4 text-rose-400" />
+              Blacklist ({blacklist.length})
+              <HelpTip text="Ticker na blacklistu agent nesmí sledovat ani koupit. Agent do blacklistu může jen přidávat, vždy s důvodem — odebírat z něj můžeš jen ty. Po odebrání může agent ticker znovu sledovat a koupit." />
+            </h3>
+            {blacklist.length === 0 ? (
+              <div className="text-xs text-slate-400">
+                Blacklist je prázdný — nic není zakázané a agent si může sledovat libovolný
+                ticker z katalogu Trading 212.
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {blacklist.map((b) => (
+                  <div
+                    key={b.id}
+                    className="rounded-lg border border-rose-500/30 bg-slate-950 px-3 py-2 text-xs"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-mono font-semibold text-rose-700 dark:text-rose-200">
+                          {b.t212_ticker}
+                          {b.yf_ticker ? (
+                            <span className="text-slate-400"> → {b.yf_ticker}</span>
+                          ) : null}
+                        </div>
+                        {b.display_name && (
+                          <div className="truncate text-[11px] text-slate-400">{b.display_name}</div>
+                        )}
+                      </div>
+                      <span className="shrink-0 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-[10px] text-slate-300">
+                        {addedByLabel(b.added_by)}
+                      </span>
+                    </div>
+                    <div className="mt-1 text-[11px] text-slate-400">
+                      Důvod: <span className="text-slate-200">{b.reason || "neuveden"}</span>
+                    </div>
+                    {fmtAddedAt(b.created_at) && (
+                      <div className="text-[11px] text-slate-500">
+                        Přidáno {fmtAddedAt(b.created_at)}
+                      </div>
+                    )}
+                    <button
+                      disabled={busy}
+                      onClick={async () => {
+                        if (
+                          !confirmAction(
+                            `Odebrat ${b.t212_ticker} z blacklistu? Agent ho pak bude smět znovu sledovat i koupit.`
+                          )
+                        ) {
+                          return;
+                        }
+                        setBusy(true);
+                        try {
+                          await apiFetch(
+                            `/api/seasons/${activeSeason.season_id}/blacklist/${b.id}`,
+                            { method: "DELETE" }
+                          );
+                          await loadTickers(activeSeason.season_id);
+                          setStatusMsg(
+                            `Ticker ${b.t212_ticker} odebrán z blacklistu — agent ho smí znovu sledovat i koupit.`
+                          );
+                        } catch (err: any) {
+                          setStatusMsg(err.message);
+                        } finally {
+                          setBusy(false);
+                        }
+                      }}
+                      className="mt-2 inline-flex items-center gap-1 rounded border border-slate-600 bg-slate-800 px-2 py-1 text-[11px] text-slate-200 hover:bg-slate-700 disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                      Odebrat z blacklistu
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <form onSubmit={handleAddBlacklist} className="space-y-2">
+              <div className="text-xs font-medium text-slate-300">Zakázat ticker</div>
+              <div className="flex flex-wrap gap-2">
+                <input
+                  value={blacklistTicker}
+                  onChange={(e) => setBlacklistTicker(e.target.value)}
+                  placeholder="Ticker (např. TSLA nebo TSLA_US_EQ)"
+                  aria-label="Ticker na blacklist"
+                  className="min-w-48 flex-1 bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs font-mono uppercase"
+                />
+                <input
+                  value={blacklistReason}
+                  onChange={(e) => setBlacklistReason(e.target.value)}
+                  placeholder="Důvod zákazu (povinný)"
+                  aria-label="Důvod zákazu tickeru"
+                  className="min-w-48 flex-[2] bg-slate-950 border border-slate-700 rounded-lg px-3 py-2 text-xs"
+                />
+                <button
+                  type="submit"
+                  disabled={busy || !blacklistTicker.trim() || !blacklistReason.trim()}
+                  className="inline-flex items-center gap-1 px-3 py-2 rounded-lg bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25 text-xs disabled:opacity-50"
+                >
+                  <Ban className="w-3.5 h-3.5" />
+                  Na blacklist
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                Důvod je povinný a zůstane u záznamu vidět — stejně jako u zákazů, které přidá
+                agent. Odebrat záznam z blacklistu můžeš jen ty.
+              </p>
+            </form>
           </div>
         </section>
       )}

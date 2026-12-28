@@ -444,7 +444,7 @@ async def check_live_position_discrepancies(
                     title=f"Nesoulad pozice při synchronizaci: {pos.t212_ticker}",
                     message=(
                         f"Na T212 je {real_qty} ks vs. {pos.quantity} ks v knize bota. "
-                        "Ticker pozastaven, zbytek whitelistu v Autopilotu běží dál."
+                        "Ticker pozastaven, zbytek sledovaných v Autopilotu běží dál."
                     ),
                 )
 

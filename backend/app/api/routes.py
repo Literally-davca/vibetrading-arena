@@ -31,6 +31,7 @@ from app.db.models import (
     PromptVersion,
     QuotaPolicy,
     ScheduledWakeup,
+    SeasonFinalEvaluation,
     SeasonStatus,
     SurvivalJournal,
     ThesisEvaluation,
@@ -50,6 +51,12 @@ from app.evaluator.nightly import (
     generate_post_mortem_lessons,
 )
 from app.evaluator.replay import run_historical_replay
+from app.final_evaluation import (
+    evaluation_dict,
+    evaluation_markdown,
+    finish_season,
+    get_final_evaluation,
+)
 from app.insights import BENCHMARK_CHOICES, build_diary, build_history, normalize_range
 from app.llm_router.router import (
     DEFAULT_PROVIDER_ORDER,
@@ -768,6 +775,94 @@ async def emergency_pause(
     return {"season_id": season.id, "status": season.status}
 
 
+class FinishSeasonRequest(BaseModel):
+    confirm: bool = False
+    reason: str = Field(default="", max_length=500)
+
+
+@router.post("/seasons/{season_id}/finish")
+async def finish_season_early(
+    season_id: str,
+    req: FinishSeasonRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """End the agent early and store its structured final evaluation.
+
+    Positions and cash stay untouched; the agent simply stops trading.
+    The same evaluation is created automatically at period end.
+    """
+    season = await _get_user_season(db, user, season_id)
+    existing = await get_final_evaluation(db, season.id)
+    if existing is not None:
+        return {"season_id": season.id, "status": season.status,
+                "evaluation": evaluation_dict(existing)}
+    if not req.confirm:
+        raise HTTPException(
+            status_code=400,
+            detail="Předčasné ukončení vyžaduje potvrzení (confirm=true).",
+        )
+    if season.status not in (
+        SeasonStatus.ACTIVE.value,
+        SeasonStatus.PAUSED.value,
+        SeasonStatus.KILL_SWITCHED.value,
+    ):
+        raise HTTPException(
+            status_code=409, detail=f"Cannot finish a {season.status} season"
+        )
+    evaluation = await finish_season(
+        db, season, trigger="early", reason=req.reason.strip()
+    )
+    await db.commit()
+    return {"season_id": season.id, "status": season.status,
+            "evaluation": evaluation_dict(evaluation)}
+
+
+@router.get("/seasons/{season_id}/final-evaluation")
+async def get_season_final_evaluation(
+    season_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    season = await _get_user_season(db, user, season_id)
+    evaluation = await get_final_evaluation(db, season.id)
+    return {
+        "season_id": season.id,
+        "status": season.status,
+        "evaluation": evaluation_dict(evaluation) if evaluation else None,
+    }
+
+
+@router.get("/seasons/{season_id}/final-evaluation/export")
+async def export_final_evaluation(
+    season_id: str,
+    format: str = Query(default="md", pattern="^(md|json)$"),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    season = await _get_user_season(db, user, season_id)
+    evaluation = await get_final_evaluation(db, season.id)
+    if evaluation is None:
+        raise HTTPException(status_code=404, detail="Závěrečné vyhodnocení zatím neexistuje.")
+    if format == "json":
+        import json as _json
+
+        return PlainTextResponse(
+            content=_json.dumps(evaluation_dict(evaluation), ensure_ascii=False, indent=2),
+            media_type="application/json; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="season_{season.season_number}_final_evaluation.json"'
+            },
+        )
+    return PlainTextResponse(
+        content=evaluation_markdown(season, evaluation),
+        media_type="text/markdown; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="season_{season.season_number}_final_evaluation.md"'
+        },
+    )
+
+
 @router.delete("/seasons/{season_id}")
 async def delete_season(
     season_id: str,
@@ -787,6 +882,7 @@ async def delete_season(
         PendingOrder,
         SurvivalJournal,
         OrderAuditLog,
+        SeasonFinalEvaluation,
     ):
         await db.execute(sa_delete(model).where(model.season_id == season.id))
     # Tracked/blacklist/cash/positions cascade via ORM relationships.

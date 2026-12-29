@@ -1,0 +1,645 @@
+"""End-of-season evaluation: early finish and period end share one path.
+
+The report is built from concrete records first (agent runs, theses,
+evaluations, order audit, positions, cash) and only then enriched by one
+model call routed through the existing ``post_mortem`` action. When the
+model is unavailable the deterministic report still stands and the reason
+is named. Recommendations are split into prompt changes and system
+changes so the owner can act on each separately.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+from datetime import timezone
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import (
+    AgentRun,
+    ArenaSeason,
+    Monitor,
+    OrderAuditLog,
+    ScheduledWakeup,
+    SeasonFinalEvaluation,
+    SeasonStatus,
+    SurvivalJournal,
+    ThesisEvaluation,
+    TradeThesis,
+    VirtualCashBalance,
+    VirtualPosition,
+    utcnow,
+)
+from app.evaluator.nightly import generate_post_mortem_lessons
+from app.observability import log_event
+
+import logging
+
+logger = logging.getLogger(__name__)
+
+REPORT_SECTIONS = (
+    "summary",
+    "what_worked",
+    "mistakes",
+    "missed_opportunities",
+    "system_problems",
+    "prompt_recommendations",
+    "system_recommendations",
+)
+
+
+def _f(value: Any) -> float:
+    try:
+        return float(Decimal(str(value)))
+    except Exception:
+        return 0.0
+
+
+def _counter_dict(counter: Counter) -> dict[str, int]:
+    return {str(k): int(v) for k, v in counter.most_common()}
+
+
+async def collect_metrics(db: AsyncSession, season: ArenaSeason) -> dict[str, Any]:
+    runs = list(
+        (
+            await db.execute(
+                select(AgentRun)
+                .where(AgentRun.season_id == season.id)
+                .order_by(AgentRun.created_at.asc())
+            )
+        ).scalars().all()
+    )
+    theses_rows = list(
+        (
+            await db.execute(
+                select(TradeThesis, ThesisEvaluation)
+                .outerjoin(ThesisEvaluation, ThesisEvaluation.thesis_id == TradeThesis.id)
+                .where(TradeThesis.season_id == season.id)
+                .order_by(TradeThesis.created_at.asc())
+            )
+        ).all()
+    )
+    orders = list(
+        (
+            await db.execute(
+                select(OrderAuditLog)
+                .where(OrderAuditLog.season_id == season.id)
+                .order_by(OrderAuditLog.created_at.asc())
+            )
+        ).scalars().all()
+    )
+    positions = list(
+        (
+            await db.execute(
+                select(VirtualPosition).where(
+                    VirtualPosition.season_id == season.id,
+                    VirtualPosition.quantity > 0,
+                )
+            )
+        ).scalars().all()
+    )
+    cash = list(
+        (
+            await db.execute(
+                select(VirtualCashBalance).where(
+                    VirtualCashBalance.season_id == season.id
+                )
+            )
+        ).scalars().all()
+    )
+
+    live_runs = [r for r in runs if not r.dry_run]
+    hard_fails = [r for r in live_runs if (r.grounding_status or "") == "hard_fail"]
+    # Aggregate hard-fail reasons so repeated identical failures read as
+    # one named cause with a count, not N generic failures.
+    reason_counter: Counter = Counter()
+    for r in hard_fails:
+        note = (r.grounding_notes or r.error or "bez uvedeného důvodu").strip()
+        reason_counter[note[:200]] += 1
+
+    durations = [r.duration_ms for r in live_runs if r.duration_ms]
+    actions = Counter(
+        str((r.decision or {}).get("action") or "NONE").upper() for r in live_runs
+    )
+
+    outcomes = Counter(
+        ev.triple_barrier_outcome if ev else "OPEN" for _, ev in theses_rows
+    )
+    evaluated = [(th, ev) for th, ev in theses_rows if ev is not None]
+    returns = [_f(ev.realized_return_pct) for _, ev in evaluated]
+    alphas = [_f(ev.alpha_vs_benchmark_pct) for _, ev in evaluated]
+    briers = [_f(ev.brier_score) for _, ev in evaluated if ev.brier_score is not None]
+    maes = [_f(ev.mae_pct) for _, ev in evaluated]
+    high_conf_losses = [
+        {
+            "ticker": th.yf_ticker or th.t212_ticker,
+            "confidence": _f(th.confidence),
+            "return_pct": _f(ev.realized_return_pct),
+            "date": th.created_at.isoformat() if th.created_at else "",
+        }
+        for th, ev in evaluated
+        if ev.triple_barrier_outcome == "SL" and _f(th.confidence) >= 0.75
+    ]
+    best = max(evaluated, key=lambda p: _f(p[1].realized_return_pct), default=None)
+    worst = min(evaluated, key=lambda p: _f(p[1].realized_return_pct), default=None)
+
+    def _trade_ref(pair) -> dict[str, Any] | None:
+        if pair is None:
+            return None
+        th, ev = pair
+        return {
+            "ticker": th.yf_ticker or th.t212_ticker,
+            "action": th.action,
+            "confidence": _f(th.confidence),
+            "outcome": ev.triple_barrier_outcome,
+            "return_pct": _f(ev.realized_return_pct),
+            "alpha_pct": _f(ev.alpha_vs_benchmark_pct),
+            "date": th.created_at.isoformat() if th.created_at else "",
+            "provider": th.provider,
+            "model": th.model_used,
+            "strategy": th.strategy,
+        }
+
+    order_status = Counter(o.status_code for o in orders)
+    rejected = [
+        {
+            "action": o.action,
+            "ticker": o.t212_ticker or "",
+            "status_code": o.status_code,
+            "detail": (o.detail or "")[:200],
+            "date": o.created_at.isoformat() if o.created_at else "",
+        }
+        for o in orders
+        if str(o.status_code) not in ("200", "OK", "ok")
+    ]
+
+    started = season.started_at
+    if started is not None and started.tzinfo is None:
+        started = started.replace(tzinfo=timezone.utc)
+    now = utcnow()
+    days_run = max(0, (now - started).days) if started else 0
+
+    return {
+        "season": {
+            "name": season.name,
+            "number": season.season_number,
+            "mode": season.mode,
+            "strategy": season.strategy,
+            "duration_days": season.duration_days,
+            "days_run": days_run,
+            "started_at": started.isoformat() if started else "",
+            "planned_ends_at": season.ends_at.isoformat() if season.ends_at else "",
+            "initial_budget_czk": _f(season.initial_budget_czk),
+            "loss_budget_czk": _f(season.loss_budget_czk)
+            if season.loss_budget_czk is not None
+            else None,
+            "target_benchmark": season.target_benchmark,
+        },
+        "runs": {
+            "total": len(runs),
+            "live": len(live_runs),
+            "dry": len(runs) - len(live_runs),
+            "ok": sum(1 for r in live_runs if r.ok),
+            "deferred": sum(1 for r in live_runs if r.deferred),
+            "hard_fail": len(hard_fails),
+            "hard_fail_reasons": [
+                {"reason": reason, "count": count}
+                for reason, count in reason_counter.most_common(10)
+            ],
+            "actions": _counter_dict(actions),
+            "providers": _counter_dict(Counter(r.provider or "?" for r in live_runs)),
+            "models": _counter_dict(Counter(r.model_used or "?" for r in live_runs)),
+            "prompt_versions": _counter_dict(
+                Counter(r.prompt_version_tag or "?" for r in live_runs)
+            ),
+            "avg_duration_ms": int(sum(durations) / len(durations)) if durations else None,
+            "errors": _counter_dict(
+                Counter((r.error or "")[:160] for r in live_runs if r.error)
+            ),
+        },
+        "theses": {
+            "total": len(theses_rows),
+            "executed": sum(1 for th, _ in theses_rows if th.executed),
+            "by_action": _counter_dict(Counter(th.action for th, _ in theses_rows)),
+            "outcomes": _counter_dict(outcomes),
+            "avg_return_pct": round(sum(returns) / len(returns), 4) if returns else None,
+            "avg_alpha_pct": round(sum(alphas) / len(alphas), 4) if alphas else None,
+            "avg_brier": round(sum(briers) / len(briers), 4) if briers else None,
+            "avg_mae_pct": round(sum(maes) / len(maes), 4) if maes else None,
+            "high_confidence_losses": high_conf_losses,
+            "best": _trade_ref(best),
+            "worst": _trade_ref(worst),
+            "strategies": _counter_dict(Counter(th.strategy for th, _ in theses_rows)),
+        },
+        "orders": {
+            "total": len(orders),
+            "by_status": _counter_dict(order_status),
+            "by_action": _counter_dict(Counter(o.action for o in orders)),
+            "fx_fees_czk": round(sum(_f(o.fx_fee_czk) for o in orders), 2),
+            "rejected": rejected[:20],
+        },
+        "open_positions": [
+            {
+                "ticker": p.yf_ticker or p.t212_ticker,
+                "quantity": _f(p.quantity),
+                "avg_entry_price": _f(p.avg_entry_price),
+                "currency": p.currency,
+                "stop_loss": _f(p.stop_loss) if p.stop_loss is not None else None,
+                "take_profit": _f(p.take_profit) if p.take_profit is not None else None,
+                "strategy": p.strategy,
+            }
+            for p in positions
+        ],
+        "cash": [
+            {"currency": c.currency, "amount": _f(c.amount), "reserved": _f(c.reserved_amount)}
+            for c in cash
+        ],
+        "lessons": [str(x) for x in (season.post_mortem_lessons or [])],
+    }
+
+
+def deterministic_report(metrics: dict[str, Any], trigger: str) -> dict[str, Any]:
+    """Sectioned findings derived only from the numbers, no model needed."""
+    runs = metrics["runs"]
+    theses = metrics["theses"]
+    orders = metrics["orders"]
+    season = metrics["season"]
+
+    what_worked: list[str] = []
+    mistakes: list[str] = []
+    missed: list[str] = []
+    system_problems: list[str] = []
+    prompt_recs: list[str] = []
+    system_recs: list[str] = []
+
+    tp = theses["outcomes"].get("TP", 0)
+    sl = theses["outcomes"].get("SL", 0)
+    if tp:
+        what_worked.append(f"{tp} tezí dosáhlo take-profitu (TP) proti {sl} stop-lossům (SL).")
+    if theses["best"]:
+        b = theses["best"]
+        what_worked.append(
+            f"Nejlepší obchod: {b['ticker']} {b['return_pct']:+.2f} % "
+            f"(alpha {b['alpha_pct']:+.2f} %, jistota {b['confidence']:.2f})."
+        )
+    if runs["live"] and runs["hard_fail"] == 0:
+        what_worked.append(
+            f"Všech {runs['live']} živých běhů prošlo Grounding Gate bez hard failu."
+        )
+
+    for loss in theses["high_confidence_losses"]:
+        mistakes.append(
+            f"Ztráta s vysokou jistotou: {loss['ticker']} jistota "
+            f"{loss['confidence']:.2f}, výnos {loss['return_pct']:+.2f} %."
+        )
+    if theses["worst"] and theses["worst"]["return_pct"] < 0:
+        w = theses["worst"]
+        mistakes.append(
+            f"Nejhorší obchod: {w['ticker']} {w['return_pct']:+.2f} % "
+            f"(výsledek {w['outcome']}, jistota {w['confidence']:.2f})."
+        )
+    if theses["avg_brier"] is not None and theses["avg_brier"] > 0.25:
+        mistakes.append(
+            f"Kalibrace jistoty je slabá: průměrné Brier skóre {theses['avg_brier']:.3f} "
+            "(0 je dokonalé, 0,25 odpovídá hádání)."
+        )
+        prompt_recs.append(
+            "Do promptu přidat kalibrační pokyn: jistotu nad 0,75 používat jen "
+            "s konkrétním katalyzátorem a pojmenovaným rizikem v bear case."
+        )
+
+    holds = runs["actions"].get("HOLD", 0)
+    buys = runs["actions"].get("BUY", 0)
+    if runs["live"] >= 10 and buys == 0:
+        missed.append(
+            f"Agent za {runs['live']} živých běhů ani jednou nekoupil "
+            f"({holds}× HOLD) — kapitál ležel ladem."
+        )
+        prompt_recs.append(
+            "V promptu zdůraznit měkký tlak: hotovost nevydělává, HOLD musí mít "
+            "konkrétní důvod vázaný na data, ne obecnou opatrnost."
+        )
+    elif runs["live"] and holds / max(runs["live"], 1) > 0.9:
+        missed.append(
+            f"HOLD tvořil {holds} z {runs['live']} rozhodnutí — zkontrolovat, "
+            "jestli práh pro nákup není příliš přísný."
+        )
+
+    for item in runs["hard_fail_reasons"]:
+        system_problems.append(
+            f"Grounding Gate hard fail {item['count']}×: {item['reason']}"
+        )
+    if runs["hard_fail"]:
+        system_recs.append(
+            "Opravit příčiny hard failů výše v parseru/gate a přidat regresní "
+            "testy přesně těchto tvarů odpovědí z produkce."
+        )
+        prompt_recs.append(
+            "V promptu zopakovat přesný tvar rozhodnutí a pravidlo, že ticker "
+            "a cena musí sedět se snapshotem, jinak HOLD."
+        )
+    if runs["deferred"]:
+        system_problems.append(
+            f"{runs['deferred']} běhů bylo odloženo (kvóty/dostupnost providera)."
+        )
+        system_recs.append(
+            "Zkontrolovat kvóty a fallback řetěz modelů, aby odložení "
+            "neblokovala kontroly v tržních hodinách."
+        )
+    for err, count in list(runs["errors"].items())[:5]:
+        if err:
+            system_problems.append(f"Chyba běhu {count}×: {err}")
+    for rej in orders["rejected"][:10]:
+        system_problems.append(
+            f"Odmítnutá objednávka {rej['action']} {rej['ticker']}: "
+            f"{rej['status_code']} {rej['detail']}".strip()
+        )
+    if orders["fx_fees_czk"] > 0:
+        system_problems.append(
+            f"FX poplatky celkem {orders['fx_fees_czk']:.2f} Kč."
+        )
+
+    if metrics["open_positions"]:
+        tickers = ", ".join(p["ticker"] for p in metrics["open_positions"])
+        system_problems.append(
+            f"Po ukončení zůstávají otevřené pozice ({tickers}); agent už je "
+            "neřídí, SL/TP hlídače sezóny neběží — rozhodnout ručně."
+        )
+
+    summary = (
+        f"Sezóna {season['name']} (#{season['number']}) "
+        + ("ukončena předčasně" if trigger == "early" else "dokončena na konci období")
+        + f" po {season['days_run']} dnech z plánovaných {season['duration_days']}. "
+        f"Živých běhů {runs['live']}, tezí {theses['total']} "
+        f"(TP {tp}, SL {sl}), objednávek {orders['total']}, "
+        f"hard failů {runs['hard_fail']}."
+    )
+    if theses["avg_return_pct"] is not None:
+        summary += (
+            f" Průměrný výnos vyhodnocených tezí {theses['avg_return_pct']:+.2f} %, "
+            f"alpha vůči benchmarku {theses['avg_alpha_pct']:+.2f} %."
+        )
+
+    return {
+        "summary": summary,
+        "what_worked": what_worked,
+        "mistakes": mistakes,
+        "missed_opportunities": missed,
+        "system_problems": system_problems,
+        "prompt_recommendations": prompt_recs,
+        "system_recommendations": system_recs,
+        "source": "deterministic",
+    }
+
+
+def parse_model_report(text: str) -> dict[str, Any] | None:
+    """Tolerant parse of the model's JSON report; shape only, not substance."""
+    if not text or not text.strip():
+        return None
+    cleaned = re.sub(r"```(?:json)?", "", text).strip()
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        data = json.loads(cleaned[start : end + 1])
+    except (json.JSONDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    # Unwrap a nested report object the model sometimes adds.
+    for key in ("report", "evaluation", "final_evaluation"):
+        if isinstance(data.get(key), dict):
+            data = data[key]
+            break
+    out: dict[str, Any] = {}
+    for section in REPORT_SECTIONS:
+        value = data.get(section)
+        if section == "summary":
+            out[section] = str(value).strip() if value else ""
+        elif isinstance(value, list):
+            out[section] = [str(v).strip() for v in value if str(v).strip()][:12]
+        elif isinstance(value, str) and value.strip():
+            out[section] = [value.strip()]
+        else:
+            out[section] = []
+    if not out["summary"] and not any(out[s] for s in REPORT_SECTIONS[1:]):
+        return None
+    out["source"] = "model"
+    return out
+
+
+def merge_reports(base: dict[str, Any], model: dict[str, Any] | None) -> dict[str, Any]:
+    """Deterministic findings stay; model text enriches each section."""
+    if not model:
+        return base
+    merged = dict(base)
+    if model.get("summary"):
+        merged["summary"] = model["summary"]
+        merged["deterministic_summary"] = base["summary"]
+    for section in REPORT_SECTIONS[1:]:
+        seen = list(base.get(section) or [])
+        for item in model.get(section) or []:
+            if item not in seen:
+                seen.append(item)
+        merged[section] = seen
+    merged["source"] = "deterministic+model"
+    return merged
+
+
+async def _model_reflection(
+    db: AsyncSession, season: ArenaSeason, metrics: dict[str, Any], router: Any | None
+) -> tuple[dict[str, Any] | None, str, str, str]:
+    """One post_mortem-routed model call. Returns (report, provider, model, error)."""
+    if router is None:
+        from app.llm_router.router import LLMRouter
+
+        router = LLMRouter()
+    system_prompt = (
+        "Jsi obchodní agent arény po skončení sezóny. Hodnotíš vlastní akce "
+        "výhradně podle dodaných dat, nic si nevymýšlej. Odpověz pouze JSON "
+        "objektem s klíči: summary (string), what_worked, mistakes, "
+        "missed_opportunities, system_problems, prompt_recommendations, "
+        "system_recommendations (vše seznamy krátkých českých vět). "
+        "prompt_recommendations jsou konkrétní úpravy systémového promptu, "
+        "system_recommendations konkrétní úpravy systému/kódu. Každé tvrzení "
+        "opři o číslo z dat."
+    )
+    user_prompt = (
+        "Data sezóny (JSON):\n"
+        + json.dumps(metrics, ensure_ascii=False)[:24000]
+        + "\n\nVyhodnoť: co se povedlo, co jsi udělal špatně, co jsi mohl "
+        "zlepšit, jaké byly systémové problémy a co konkrétně změnit příště "
+        "v promptech a co v systému."
+    )
+    try:
+        ok, text, provider, model = await router.generate_text(
+            db, season, system_prompt, user_prompt, call_kind="post_mortem"
+        )
+    except Exception as exc:  # provider failure must not block finishing
+        return None, "", "", f"{type(exc).__name__}: {exc}"
+    if not ok:
+        return None, provider or "", model or "", model or "model call failed"
+    parsed = parse_model_report(text)
+    if parsed is None:
+        return None, provider or "", model or "", "model returned unparseable report"
+    return parsed, provider or "", model or "", ""
+
+
+async def get_final_evaluation(
+    db: AsyncSession, season_id: str
+) -> SeasonFinalEvaluation | None:
+    return (
+        await db.execute(
+            select(SeasonFinalEvaluation).where(
+                SeasonFinalEvaluation.season_id == season_id
+            )
+        )
+    ).scalars().first()
+
+
+async def finish_season(
+    db: AsyncSession,
+    season: ArenaSeason,
+    *,
+    trigger: str,
+    reason: str = "",
+    router: Any | None = None,
+    use_model: bool = True,
+) -> SeasonFinalEvaluation:
+    """Finish a season now and store its structured evaluation. Idempotent.
+
+    Positions and cash are left untouched; pending wakeups are cancelled
+    and the season stops trading. Rollover stays the caller's decision.
+    """
+    existing = await get_final_evaluation(db, season.id)
+    if existing is not None:
+        return existing
+
+    season.status = SeasonStatus.COMPLETED.value
+    wakeups = list(
+        (
+            await db.execute(
+                select(ScheduledWakeup).where(
+                    ScheduledWakeup.season_id == season.id,
+                    ScheduledWakeup.status.in_(["pending", "deferred", "running"]),
+                )
+            )
+        ).scalars().all()
+    )
+    for wakeup in wakeups:
+        wakeup.status = "cancelled"
+
+    lessons = await generate_post_mortem_lessons(db, season)
+    season.post_mortem_lessons = lessons
+
+    metrics = await collect_metrics(db, season)
+    report = deterministic_report(metrics, trigger)
+    provider = model_used = model_error = ""
+    if use_model:
+        model_report, provider, model_used, model_error = await _model_reflection(
+            db, season, metrics, router
+        )
+        report = merge_reports(report, model_report)
+    else:
+        model_error = "model reflection disabled for this finish"
+
+    evaluation = SeasonFinalEvaluation(
+        season_id=season.id,
+        user_id=season.user_id,
+        trigger=trigger,
+        status="completed" if not model_error else "completed_without_model",
+        reason=reason,
+        metrics=metrics,
+        report=report,
+        provider=provider,
+        model_used=model_used,
+        model_error=model_error,
+    )
+    db.add(evaluation)
+    db.add(
+        SurvivalJournal(
+            season_id=season.id,
+            entry_type="final_evaluation",
+            summary=report["summary"],
+            hud_snapshot={"trigger": trigger},
+        )
+    )
+    await db.flush()
+    log_event(
+        logger,
+        "SEASON_FINISHED",
+        "ok",
+        season_id=season.id,
+        user_id=season.user_id,
+        trigger=trigger,
+        evaluation_id=evaluation.id,
+        evaluation_status=evaluation.status,
+        provider=provider,
+        model=model_used,
+        model_error=model_error,
+        cancelled_wakeups=len(wakeups),
+    )
+    return evaluation
+
+
+def evaluation_dict(evaluation: SeasonFinalEvaluation) -> dict[str, Any]:
+    return {
+        "id": evaluation.id,
+        "season_id": evaluation.season_id,
+        "trigger": evaluation.trigger,
+        "status": evaluation.status,
+        "reason": evaluation.reason,
+        "metrics": evaluation.metrics or {},
+        "report": evaluation.report or {},
+        "provider": evaluation.provider,
+        "model_used": evaluation.model_used,
+        "model_error": evaluation.model_error,
+        "created_at": evaluation.created_at.isoformat() if evaluation.created_at else None,
+    }
+
+
+def evaluation_markdown(season: ArenaSeason, evaluation: SeasonFinalEvaluation) -> str:
+    m = evaluation.metrics or {}
+    r = evaluation.report or {}
+    runs, theses, orders = m.get("runs", {}), m.get("theses", {}), m.get("orders", {})
+    lines = [
+        f"# Závěrečné vyhodnocení agenta — {season.name} (#{season.season_number})",
+        "",
+        f"- **Ukončení:** {'předčasně' if evaluation.trigger == 'early' else 'konec období'}"
+        f" · {evaluation.created_at.isoformat() if evaluation.created_at else ''}",
+    ]
+    if evaluation.reason:
+        lines.append(f"- **Důvod:** {evaluation.reason}")
+    lines += [
+        f"- **Běhy:** {runs.get('live', 0)} živých, hard fail {runs.get('hard_fail', 0)}, "
+        f"odloženo {runs.get('deferred', 0)}",
+        f"- **Teze:** {theses.get('total', 0)} (výsledky {theses.get('outcomes', {})})",
+        f"- **Objednávky:** {orders.get('total', 0)}, FX poplatky "
+        f"{orders.get('fx_fees_czk', 0)} Kč",
+        "",
+        "## Souhrn",
+        "",
+        str(r.get("summary", "")),
+    ]
+    headings = {
+        "what_worked": "Co se povedlo",
+        "mistakes": "Co agent udělal špatně",
+        "missed_opportunities": "Promarněné příležitosti / co zlepšit",
+        "system_problems": "Systémové problémy",
+        "prompt_recommendations": "Doporučení pro systémové prompty",
+        "system_recommendations": "Doporučení pro systém",
+    }
+    for key, heading in headings.items():
+        lines += ["", f"## {heading}", ""]
+        items = r.get(key) or []
+        lines += [f"- {item}" for item in items] or ["- (nic)"]
+    if evaluation.model_error:
+        lines += ["", f"_Reflexe modelu nedostupná: {evaluation.model_error}_"]
+    elif evaluation.provider:
+        lines += ["", f"_Reflexe modelu: {evaluation.provider}/{evaluation.model_used}_"]
+    return "\n".join(lines) + "\n"

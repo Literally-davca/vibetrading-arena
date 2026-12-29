@@ -10,6 +10,7 @@ import {
   Brain,
   CheckCircle2,
   Download,
+  Flag,
   Info,
   LogOut,
   Monitor,
@@ -30,6 +31,7 @@ import {
 } from "lucide-react";
 import { apiFetch, confirmAction, SeasonHud, strategyLabel } from "./api/client";
 import { AgentThinking } from "./components/AgentThinking";
+import { FinalEvaluationPanel } from "./components/FinalEvaluation";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { ArenaSettingsExtras, InsightsPanel } from "./components/InsightsPanel";
 import { CustomSelect, DetailContent, DetailDrawer, HelpTip, Section } from "./components/ui";
@@ -400,6 +402,39 @@ export default function App() {
         { method: "POST" }
       );
       await loadCore();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleFinishEarly() {
+    if (!activeSeason) return;
+    if (
+      !confirmAction(
+        `Předčasně ukončit agenta v sezóně "${activeSeason.season_name}"? ` +
+          `Agent přestane obchodovat a vytvoří závěrečné vyhodnocení svých akcí, ` +
+          `chyb, systémových problémů a doporučení pro prompty a systém. ` +
+          `Otevřené pozice a hotovost zůstanou beze změny, ukončení nejde vrátit.`
+      )
+    ) {
+      return;
+    }
+    setBusy(true);
+    setStatusMsg("Ukončuju agenta a vytvářím závěrečné vyhodnocení…");
+    try {
+      const res = await apiFetch<any>(
+        `/api/seasons/${activeSeason.season_id}/finish`,
+        { method: "POST", body: JSON.stringify({ confirm: true }) }
+      );
+      setStatusMsg(
+        res.evaluation?.model_error
+          ? `Agent ukončen. Vyhodnocení uloženo bez reflexe modelu: ${res.evaluation.model_error}`
+          : "Agent ukončen. Závěrečné vyhodnocení najdeš v Historie → Vyhodnocení."
+      );
+      await loadCore();
+      setRoute({ page: "history", history: "evaluations" });
+    } catch (err: any) {
+      setStatusMsg(err.message);
     } finally {
       setBusy(false);
     }
@@ -1108,6 +1143,16 @@ export default function App() {
                     )}
                     {activeSeason.status === "paused" ? cs.actions.resumeSeason : cs.actions.emergencyPause}
                   </button>
+                  {activeSeason.status !== "completed" && (
+                    <button
+                      onClick={handleFinishEarly}
+                      disabled={busy}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/40 bg-surface px-3.5 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/15"
+                      title="Ukončit agenta a vytvořit závěrečné vyhodnocení"
+                    >
+                      <Flag className="h-3.5 w-3.5" /> Ukončit agenta
+                    </button>
+                  )}
                   <button
                     onClick={handleDryRun}
                     disabled={busy}
@@ -1703,6 +1748,7 @@ export default function App() {
         {/* TAB 4: EVALUATIONS & EXPORT */}
         {page === "history" && historyTab === "evaluations" && activeSeason && (
           <div className="space-y-4">
+            <FinalEvaluationPanel seasonId={activeSeason.season_id} />
             <div className="flex flex-wrap gap-2">
               <button
                 onClick={async () => {

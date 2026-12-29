@@ -39,6 +39,7 @@ from app.evaluator.nightly import (
     record_closed_trade_post_mortem,
     run_nightly_evaluation_and_retention,
 )
+from app.final_evaluation import finish_season
 from app.llm_router.router import LLMRouter, RouterRunResult
 from app.market_data.worker import collect_active_global_tickers, fetch_and_cache_batch, fetch_rss_headlines
 from app.mcp_server.server import issue_scoped_mcp_token
@@ -1660,43 +1661,19 @@ async def check_season_lifecycle_and_autopilot(db: AsyncSession) -> list[str]:
         if now < ends:
             continue
 
-        # Close current season. Persisted wakeups for a completed season
-        # must not resurrect after a restart or rollover.
-        season.status = SeasonStatus.COMPLETED.value
-        stale_wakeups = list(
-            (
-                await db.execute(
-                    select(ScheduledWakeup).where(
-                        ScheduledWakeup.season_id == season.id,
-                        ScheduledWakeup.status.in_(["pending", "deferred", "running"]),
-                    )
-                )
-            )
-            .scalars()
-            .all()
-        )
-        for wakeup in stale_wakeups:
-            wakeup.status = "cancelled"
-        if stale_wakeups:
-            log_event(
-                logger,
-                "SEASON_WAKEUPS_CANCELLED",
-                "warning",
-                season_id=season.id,
-                user_id=season.user_id,
-                count=len(stale_wakeups),
-                wakeup_ids=[w.id for w in stale_wakeups],
-                reason="season completed",
-            )
-        lessons = await generate_post_mortem_lessons(db, season)
-        season.post_mortem_lessons = lessons
+        # Same finish path as the early-finish button: structured final
+        # evaluation from concrete data plus model reflection, wakeups
+        # cancelled so they cannot resurrect after a restart or rollover.
+        evaluation = await finish_season(db, season, trigger="period_end")
+        lessons = list(season.post_mortem_lessons or [])
         await send_notification(
             db,
             user_id=season.user_id,
             level="info",
             title=f"Sezóna #{season.season_number} dokončena ({season.name})",
             message=(
-                f"Sezóna ({season.duration_days} dní) byla uzavřena a post-mortem ponaučení uloženo."
+                f"Sezóna ({season.duration_days} dní) byla uzavřena a závěrečné "
+                "vyhodnocení agenta uloženo (Historie → Vyhodnocení)."
                 + (" Autopilot automaticky spouští další sezónu." if season.autopilot_enabled else "")
             ),
         )

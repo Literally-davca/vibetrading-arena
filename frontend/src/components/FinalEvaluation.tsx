@@ -1,0 +1,133 @@
+import React, { useEffect, useState } from "react";
+import { Download, Flag } from "lucide-react";
+import { apiFetch } from "../api/client";
+
+const SECTIONS: Array<[string, string]> = [
+  ["what_worked", "Co se povedlo"],
+  ["mistakes", "Co agent udělal špatně"],
+  ["missed_opportunities", "Promarněné příležitosti / co zlepšit"],
+  ["system_problems", "Systémové problémy"],
+  ["prompt_recommendations", "Doporučení pro systémové prompty"],
+  ["system_recommendations", "Doporučení pro systém"],
+];
+
+export function FinalEvaluationPanel({ seasonId }: { seasonId: string }) {
+  const [data, setData] = useState<any>(null);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let alive = true;
+    apiFetch<any>(`/api/seasons/${seasonId}/final-evaluation`)
+      .then((res) => alive && setData(res))
+      .catch((err: any) => alive && setError(err.message));
+    return () => {
+      alive = false;
+    };
+  }, [seasonId]);
+
+  if (error) return <p className="text-xs text-rose-300">{error}</p>;
+  const evaluation = data?.evaluation;
+  if (!evaluation) {
+    return (
+      <section className="ow-card border border-line bg-surface p-4">
+        <h2 className="flex items-center gap-1.5 text-sm font-semibold">
+          <Flag className="h-4 w-4" /> Závěrečné vyhodnocení agenta
+        </h2>
+        <p className="mt-1 text-xs text-muted">
+          Zatím neexistuje. Vznikne při předčasném ukončení agenta tlačítkem
+          na Přehledu, nebo automaticky na konci období.
+        </p>
+      </section>
+    );
+  }
+
+  const m = evaluation.metrics || {};
+  const r = evaluation.report || {};
+  const runs = m.runs || {};
+  const theses = m.theses || {};
+  const orders = m.orders || {};
+  const stats: Array<[string, string]> = [
+    ["Živé běhy", String(runs.live ?? 0)],
+    ["Hard faily", String(runs.hard_fail ?? 0)],
+    ["Odložené běhy", String(runs.deferred ?? 0)],
+    ["Teze", String(theses.total ?? 0)],
+    ["TP / SL", `${theses.outcomes?.TP ?? 0} / ${theses.outcomes?.SL ?? 0}`],
+    [
+      "Prům. výnos tezí",
+      theses.avg_return_pct != null ? `${theses.avg_return_pct} %` : "—",
+    ],
+    [
+      "Alpha vs benchmark",
+      theses.avg_alpha_pct != null ? `${theses.avg_alpha_pct} %` : "—",
+    ],
+    ["Objednávky", String(orders.total ?? 0)],
+    ["FX poplatky", `${orders.fx_fees_czk ?? 0} Kč`],
+    ["Otevřené pozice", String((m.open_positions || []).length)],
+  ];
+
+  return (
+    <section className="ow-card space-y-4 border border-line bg-surface p-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <h2 className="flex items-center gap-1.5 text-sm font-semibold">
+          <Flag className="h-4 w-4" /> Závěrečné vyhodnocení agenta
+        </h2>
+        <span className="rounded-full border border-line bg-chip px-2 py-0.5 text-[11px] text-muted">
+          {evaluation.trigger === "early" ? "předčasné ukončení" : "konec období"}
+          {evaluation.created_at &&
+            ` · ${new Date(evaluation.created_at).toLocaleString("cs-CZ")}`}
+        </span>
+        <span className="ml-auto flex gap-1.5">
+          <a
+            href={`/api/seasons/${seasonId}/final-evaluation/export?format=md`}
+            className="inline-flex items-center gap-1 rounded-lg border border-line bg-chip px-2.5 py-1.5 text-xs"
+          >
+            <Download className="h-3.5 w-3.5" /> Markdown
+          </a>
+          <a
+            href={`/api/seasons/${seasonId}/final-evaluation/export?format=json`}
+            className="inline-flex items-center gap-1 rounded-lg border border-line bg-chip px-2.5 py-1.5 text-xs"
+          >
+            <Download className="h-3.5 w-3.5" /> JSON
+          </a>
+        </span>
+      </div>
+
+      {evaluation.reason && (
+        <p className="text-xs text-muted">Důvod ukončení: {evaluation.reason}</p>
+      )}
+      <p className="text-sm">{r.summary}</p>
+
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
+        {stats.map(([label, value]) => (
+          <div key={label} className="rounded-xl border border-line bg-inset px-3 py-2">
+            <div className="text-[11px] text-muted">{label}</div>
+            <div className="font-mono-num text-sm font-bold">{value}</div>
+          </div>
+        ))}
+      </div>
+
+      {SECTIONS.map(([key, heading]) => (
+        <div key={key}>
+          <h3 className="text-xs font-semibold uppercase tracking-wide text-muted">
+            {heading}
+          </h3>
+          {(r[key] || []).length ? (
+            <ul className="mt-1 list-disc space-y-1 pl-5 text-sm">
+              {(r[key] as string[]).map((item, i) => (
+                <li key={i}>{item}</li>
+              ))}
+            </ul>
+          ) : (
+            <p className="mt-1 text-xs text-faint">(nic)</p>
+          )}
+        </div>
+      ))}
+
+      <p className="text-[11px] text-faint">
+        {evaluation.model_error
+          ? `Reflexe modelu nedostupná: ${evaluation.model_error}. Report stojí na deterministických datech.`
+          : `Reflexe modelu: ${evaluation.provider}/${evaluation.model_used}, čísla z reálných běhů a obchodů.`}
+      </p>
+    </section>
+  );
+}

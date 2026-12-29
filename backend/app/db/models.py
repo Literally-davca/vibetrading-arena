@@ -578,5 +578,37 @@ class UserModelRouting(Base):
     )
 
 
+class SeasonFinalEvaluation(Base):
+    """Structured end-of-season evaluation (early finish or period end).
+
+    ``metrics`` holds deterministic numbers computed from runs, theses and
+    orders; ``report`` holds the sectioned findings/recommendations
+    (prompt vs system split). One row per season, created exactly once.
+    """
+
+    __tablename__ = "season_final_evaluations"
+    __table_args__ = (UniqueConstraint("season_id", name="uq_final_eval_season"),)
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    season_id: Mapped[str] = mapped_column(
+        ForeignKey("arena_seasons.id", ondelete="CASCADE"), index=True
+    )
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    # early | period_end
+    trigger: Mapped[str] = mapped_column(String(16), default="early")
+    # completed | completed_without_model
+    status: Mapped[str] = mapped_column(String(32), default="completed")
+    reason: Mapped[str] = mapped_column(Text, default="")
+    metrics: Mapped[dict] = mapped_column(JSONVariant, default=dict, server_default="{}")
+    report: Mapped[dict] = mapped_column(JSONVariant, default=dict, server_default="{}")
+    provider: Mapped[str] = mapped_column(String(32), default="")
+    model_used: Mapped[str] = mapped_column(String(128), default="")
+    model_error: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utcnow, onupdate=utcnow
+    )
+
+
 Index("ix_order_audit_season_created", OrderAuditLog.season_id, OrderAuditLog.created_at)
 Index("ix_quota_usage_user_created", QuotaUsageLog.user_id, QuotaUsageLog.created_at)

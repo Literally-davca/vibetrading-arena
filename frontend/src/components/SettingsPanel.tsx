@@ -762,7 +762,7 @@ export function SettingsPanel({
                   { value: "auto", label: "Automatická (podle rozpočtu na ztrátu, doporučeno)" },
                   { value: "conservative", label: "Konzervativní override (jistota ≥ 0.65, pozice do 25 %)" },
                   { value: "balanced", label: "Vyvážená override (jistota ≥ 0.50, pozice do 50 %)" },
-                  { value: "aggressive", label: "Agresivní override (jistota ≥ 0.35, pozice do 75 %)" },
+                  { value: "aggressive", label: "Agresivní override (jistota ≥ 0.35, pozice do 60 % rozpočtu)" },
                 ]}
               />
             </label>

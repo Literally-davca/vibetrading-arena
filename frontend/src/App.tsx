@@ -1181,6 +1181,34 @@ export default function App() {
                 {/* Open Positions */}
                 <section className="ow-card border border-line bg-surface">
                   <h2 className="mb-3 text-sm font-semibold">{cs.hud.openPositions}</h2>
+                  {activeSeason.portfolio && (
+                    <div className="mb-3 grid grid-cols-2 gap-x-4 gap-y-2 rounded-xl border border-line bg-inset px-3 py-2.5 text-xs sm:grid-cols-4">
+                      <span>
+                        <span className="block text-[11px] text-faint">Investováno</span>
+                        <span className="font-mono-num font-bold">
+                          {fmtNum(activeSeason.portfolio.invested_czk)} Kč ({activeSeason.portfolio.invested_pct} %)
+                        </span>
+                      </span>
+                      <span>
+                        <span className="block text-[11px] text-faint">Volná hotovost</span>
+                        <span className="font-mono-num font-bold">
+                          {fmtNum(activeSeason.portfolio.free_cash_czk)} Kč ({activeSeason.portfolio.free_cash_pct} %)
+                        </span>
+                      </span>
+                      <span>
+                        <span className="block text-[11px] text-faint">K nasazení nad rezervu {fmtNum(activeSeason.portfolio.cash_reserve_czk)} Kč</span>
+                        <span className={`font-mono-num font-bold ${Number(activeSeason.portfolio.deployable_cash_czk) > 0 ? "text-amber-300" : ""}`}>
+                          {fmtNum(activeSeason.portfolio.deployable_cash_czk)} Kč
+                        </span>
+                      </span>
+                      <span>
+                        <span className="block text-[11px] text-faint">Limit jedné pozice</span>
+                        <span className="font-mono-num font-bold">
+                          {fmtNum(activeSeason.portfolio.max_position_czk)} Kč (60 % rozpočtu)
+                        </span>
+                      </span>
+                    </div>
+                  )}
                   {activeSeason.positions.length === 0 ? (
                     <p className="text-xs text-muted">{cs.hud.noPositions}</p>
                   ) : (
@@ -1203,6 +1231,12 @@ export default function App() {
                               {pos.currency}
                               {pos.stop_loss && ` · SL ${fmtNum(pos.stop_loss)}`}
                               {pos.take_profit && ` · TP ${fmtNum(pos.take_profit)}`}
+                              {pos.weight_pct != null &&
+                                ` · váha ${fmtNum(pos.weight_pct)} % (${fmtNum(pos.value_czk)} Kč)`}
+                              {pos.suggested_target_weight_pct != null &&
+                                ` · cíl ${fmtNum(pos.suggested_target_weight_pct)} %`}
+                              {pos.unrealized_pnl_pct != null &&
+                                ` · P&L ${Number(pos.unrealized_pnl_pct) >= 0 ? "+" : ""}${fmtNum(pos.unrealized_pnl_pct)} %`}
                             </span>
                             {(pos.recommended_position_czk != null || pos.liquidity_warning) && (
                               <span className="mt-0.5 block whitespace-normal text-[11px] text-amber-300">
@@ -1223,6 +1257,8 @@ export default function App() {
                               <th className="py-2 pr-3">Kusy</th>
                               <th className="py-2 pr-3">Vstup</th>
                               <th className="py-2 pr-3">Aktuálně</th>
+                              <th className="py-2 pr-3">Váha / cíl</th>
+                              <th className="py-2 pr-3">Hodnota / P&L</th>
                               <th className="py-2 pr-3">Stop-loss</th>
                               <th className="py-2">Take-profit</th>
                             </tr>
@@ -1253,6 +1289,21 @@ export default function App() {
                                 </td>
                                 <td className="py-2 pr-3">
                                   {fmtNum(pos.current_price)} {pos.currency}
+                                </td>
+                                <td className="py-2 pr-3">
+                                  {pos.weight_pct != null ? `${fmtNum(pos.weight_pct)} %` : "—"}
+                                  {pos.suggested_target_weight_pct != null &&
+                                    ` / ${fmtNum(pos.suggested_target_weight_pct)} %`}
+                                  {pos.confidence != null &&
+                                    ` · jistota ${Math.round(pos.confidence * 100)} %`}
+                                </td>
+                                <td className="py-2 pr-3">
+                                  {pos.value_czk != null ? `${fmtNum(pos.value_czk)} Kč` : "—"}
+                                  {pos.unrealized_pnl_pct != null && (
+                                    <span className={Number(pos.unrealized_pnl_pct) >= 0 ? " text-emerald-400" : " text-rose-400"}>
+                                      {` ${Number(pos.unrealized_pnl_pct) >= 0 ? "+" : ""}${fmtNum(pos.unrealized_pnl_pct)} %`}
+                                    </span>
+                                  )}
                                 </td>
                                 <td className="py-2 pr-3 text-rose-400">
                                   {pos.stop_loss ? fmtNum(pos.stop_loss) : "—"}

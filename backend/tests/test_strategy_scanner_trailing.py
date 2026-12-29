@@ -76,10 +76,10 @@ def test_trailing_stop_variants():
     assert trailing_stop_update(highest_price=Decimal("102"),
                                 current_price=Decimal("102"),
                                 current_stop=Decimal("95"), **kw) is None
-    # Activated: 110 high -> stop 104.50, above old 95.
+    # Activated: 110 high -> trailing 104.50, profit lock +5 % = 105 (patch 9).
     assert trailing_stop_update(highest_price=Decimal("110"),
                                 current_price=Decimal("108"),
-                                current_stop=Decimal("95"), **kw) == Decimal("104.500000")
+                                current_stop=Decimal("95"), **kw) == Decimal("105.000000")
     # Never moves down.
     assert trailing_stop_update(highest_price=Decimal("110"),
                                 current_price=Decimal("108"),
@@ -87,7 +87,7 @@ def test_trailing_stop_variants():
     # No existing stop still ratchets.
     assert trailing_stop_update(highest_price=Decimal("110"),
                                 current_price=Decimal("109"),
-                                current_stop=None, **kw) == Decimal("104.500000")
+                                current_stop=None, **kw) == Decimal("105.000000")
 
 
 def test_recommendations_are_soft():

@@ -159,6 +159,34 @@ async def build_hygienic_context(
             remaining_czk=Decimal(str(hud.get("loss_budget_remaining_czk") or "0")),
         )
     parts.extend([risk_context_cs(season, budget_state, hud.get("risk_derivation")), ""])
+    # Patch 9 portfolio block: weights vs suggested targets, invested
+    # vs idle cash, deterministic comparison. Appended every run so a
+    # custom prompt cannot lose the deployment push or the numbers.
+    portfolio = hud.get("portfolio") or {}
+    if portfolio:
+        parts.extend([
+            "=== PORTFOLIO, VÁHY A VOLNÁ HOTOVOST (patch 9) ===",
+            (
+                f"Investováno {portfolio.get('invested_czk')} Kč "
+                f"({portfolio.get('invested_pct')} % equity), volná hotovost "
+                f"{portfolio.get('free_cash_czk')} Kč, rezerva "
+                f"{portfolio.get('cash_reserve_czk')} Kč, k nasazení nad rezervu "
+                f"{portfolio.get('deployable_cash_czk')} Kč. Jedna pozice max "
+                f"{portfolio.get('max_position_czk')} Kč (60 % rozpočtu). "
+                "Neinvestované peníze nad rezervu jsou vyhozené oknem: nasazuj "
+                "je do toho, čemu nejvíc věříš (dokup / nová pozice / "
+                "rebalancování ze slabší), pokud data, jistota a ztrátový "
+                "rozpočet dovolí; jinak HOLD konkrétně zdůvodni chybějící "
+                "podmínkou. Před každým BUY porovnej pozice níže mezi sebou "
+                "i s kandidátem a porovnání zapiš do position_comparison; "
+                "cílové váhy podle jistoty a rizika zapiš do target_weights."
+            ),
+            "Porovnání pozic (váha vs navržený cíl podle jistoty/rizika, "
+            "P&L, prostor do limitu 60 %): "
+            + json.dumps(portfolio.get("position_comparison") or [],
+                         ensure_ascii=False, default=str),
+            "",
+        ])
     # Season-1 checklist (patch 8), appended on every run regardless of
     # the (possibly custom) system prompt: exact ticker spelling,
     # mandatory advisor triggers, FX + cash reserve, TP/SL band.

@@ -195,7 +195,7 @@ def test_effective_caps_follow_profile():
     assert effective_max_position_pct(cons) == Decimal("25")
     assert effective_max_risk_per_trade_pct(cons) == Decimal("1.5")
     agg = fake_season(risk_appetite="aggressive")
-    assert effective_max_position_pct(agg) == Decimal("75")
+    assert effective_max_position_pct(agg) == Decimal("60")  # patch 9 cap
     assert effective_max_risk_per_trade_pct(agg) == Decimal("6")
     bal = fake_season(risk_appetite="balanced")
     assert effective_max_position_pct(bal) == Decimal("50")
@@ -206,7 +206,7 @@ def test_prompt_context_soft_pressure_no_deadline():
     text = risk_context_cs(fake_season(), state())
     assert "co největší výdělek" in text
     assert "automaticky" in text
-    assert "žádná povinná expozice ani deadline" in text
+    assert "vyhozené oknem" in text and "není to nucený nákup bez dat" in text.lower()
     assert "HOLD legitimní" in text
     exhausted = risk_context_cs(fake_season(), state(equity="800"))
     assert "VYČERPANÝ" in exhausted

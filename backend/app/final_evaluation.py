@@ -228,6 +228,35 @@ async def collect_metrics(db: AsyncSession, season: ArenaSeason) -> dict[str, An
         note = (r.grounding_notes or r.error or "bez uvedeného důvodu").strip()
         reason_counter[note[:200]] += 1
 
+    # Patch 9: every rebalance (sell leg -> buy / cash freeing) with
+    # its recorded reason, from the decision/execution JSON of runs.
+    rebalancing = []
+    for r in live_runs:
+        dec = r.decision or {}
+        execution = r.execution or {}
+        reason = (
+            execution.get("rebalance_reason")
+            or dec.get("rebalance_reason")
+            or (dec.get("rebalance") or {}).get("reason")
+            or ""
+        )
+        legs = execution.get("legs") or []
+        sell_leg = next(
+            (leg for leg in legs if leg.get("leg") == "rebalance_sell"), None
+        )
+        if dec.get("rebalance") or sell_leg:
+            rebalancing.append({
+                "date": r.created_at.isoformat() if r.created_at else "",
+                "sell_ticker": (sell_leg or {}).get("t212_ticker")
+                or (dec.get("rebalance") or {}).get("sell_yf_ticker")
+                or (dec.get("rebalance") or {}).get("sell_t212_ticker") or "",
+                "buy_ticker": dec.get("yf_ticker") or dec.get("t212_ticker") or "",
+                "action": dec.get("action") or "",
+                "reason": str(reason)[:500],
+                "sell_ok": (sell_leg or {}).get("ok"),
+                "how": (sell_leg or {}).get("how") or "",
+                "target_weights": dec.get("target_weights") or [],
+            })
     durations = [r.duration_ms for r in live_runs if r.duration_ms]
     actions = Counter(
         str((r.decision or {}).get("action") or "NONE").upper() for r in live_runs
@@ -447,6 +476,11 @@ async def collect_metrics(db: AsyncSession, season: ArenaSeason) -> dict[str, An
         "best_prompt": best_prompt(performance),
         "anomalies": anomalies,
         "advisor": advisor_summary(runs, theses_rows, cost_rows),
+        "rebalancing": {
+            "total": len(rebalancing),
+            "with_reason": sum(1 for x in rebalancing if x["reason"]),
+            "records": rebalancing,
+        },
     }
 
 
@@ -588,6 +622,24 @@ def deterministic_report(metrics: dict[str, Any], trigger: str) -> dict[str, Any
                if advisor.get("unknown_cost_calls") else "")
             + f". {advisor['verdict_cs']}"
         )
+    rebalancing = metrics.get("rebalancing") or {}
+    if rebalancing.get("total"):
+        what_worked.append(
+            f"Rebalancování provedeno/navrženo {rebalancing['total']}×, "
+            f"s zaznamenaným důvodem {rebalancing.get('with_reason', 0)}×."
+        )
+        for rec in rebalancing.get("records", [])[:10]:
+            what_worked.append(
+                f"Rebalancování {rec.get('sell_ticker')} -> "
+                f"{rec.get('buy_ticker') or 'hotovost'}"
+                + (f" ({rec['how']})" if rec.get("how") else "")
+                + f": {rec.get('reason') or 'důvod nezaznamenán'}"
+            )
+        if rebalancing.get("with_reason", 0) < rebalancing["total"]:
+            prompt_recs.append(
+                "Každé rebalancování musí mít rebalance_reason (proč slabší "
+                "pozice ustupuje silnější); bez důvodu se nedá vyhodnotit."
+            )
     best = metrics.get("best_prompt")
     if best:
         what_worked.append(
@@ -931,6 +983,16 @@ def evaluation_markdown(season: ArenaSeason, evaluation: SeasonFinalEvaluation) 
                        else "agent ignoroval")
                     + (f": {rec['follow_reason']}" if rec.get("follow_reason") else "")
                 )
+    rebalancing = m.get("rebalancing") or {}
+    if rebalancing.get("total"):
+        lines += ["", "## Rebalancování", ""]
+        for rec in rebalancing.get("records", []):
+            lines.append(
+                f"- {rec.get('date', '')} {rec.get('sell_ticker')} -> "
+                f"{rec.get('buy_ticker') or 'hotovost'}"
+                + (f" ({rec['how']})" if rec.get("how") else "")
+                + f": {rec.get('reason') or 'důvod nezaznamenán'}"
+            )
     costs = m.get("model_costs") or {}
     economy = m.get("economy") or {}
     if costs.get("calls"):

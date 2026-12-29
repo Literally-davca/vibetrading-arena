@@ -20,7 +20,7 @@ from app.t212_guard.guard import T212Guard, detect_overnight_split_gap, quantize
 
 
 @pytest.mark.asyncio
-async def test_hard_whitelist_and_no_pyramiding_and_idempotence(db_session, seeded_season):
+async def test_hard_whitelist_dokup_and_idempotence(db_session, seeded_season):
     _, season = seeded_season
     guard = T212Guard()
 
@@ -46,11 +46,10 @@ async def test_hard_whitelist_and_no_pyramiding_and_idempotence(db_session, seed
     res_dup = await guard.buy_czk(db_session, season.id, "AAPL_US_EQ", Decimal("400"), "cyc-buy-1")
     assert res_dup.status_code == "409_IDEMPOTENT"
 
-    # 4. Pyramiding into existing open position -> 403
-    res_pyr = await guard.buy_czk(db_session, season.id, "AAPL_US_EQ", Decimal("200"), "cyc-buy-2")
-    assert not res_pyr.ok
-    assert res_pyr.status_code == "403"
-    assert "Pyramiding" in res_pyr.detail
+    # 4. Dokup (patch 9): buying more of a held position is allowed
+    # within the position cap (existing ~392 + 100 <= 50 % equity cap).
+    res_dokup = await guard.buy_czk(db_session, season.id, "AAPL_US_EQ", Decimal("100"), "cyc-buy-2")
+    assert res_dokup.ok, res_dokup.detail
 
 
 @pytest.mark.asyncio

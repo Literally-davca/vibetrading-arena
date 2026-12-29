@@ -121,14 +121,22 @@ def trailing_stop_update(*, entry_price: Decimal, highest_price: Decimal | None,
 
     Activates only after the position is up activation_pct from entry; the
     stop then trails trailing_pct below the highest seen price and NEVER
-    moves down."""
+    moves down. Patch 9 profit protection: the stop also never sits
+    below the locked-in gain for the reached profit (breakeven + FX
+    fees from +3 %, +2 % locked from +6 %, +5 % from +10 %) — a wide
+    trailing distance must not give a real profit back."""
     if entry_price <= 0 or current_price <= 0 or trailing_pct <= 0:
         return None
     high = max(highest_price or current_price, current_price)
     gain_pct = (high / entry_price - 1) * 100
     if gain_pct < activation_pct:
         return None
-    candidate = (high * (1 - trailing_pct / 100)).quantize(Decimal("0.000001"))
+    from app.portfolio_policy import profit_lock_stop_pct
+
+    trailing_candidate = high * (1 - trailing_pct / 100)
+    lock_pct = profit_lock_stop_pct(gain_pct)
+    lock_candidate = entry_price * (1 + lock_pct / 100) if lock_pct > 0 else Decimal("0")
+    candidate = max(trailing_candidate, lock_candidate).quantize(Decimal("0.000001"))
     if candidate <= 0 or candidate >= current_price:
         return None
     if current_stop is not None and candidate <= Decimal(current_stop):

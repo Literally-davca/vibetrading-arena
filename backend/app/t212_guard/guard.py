@@ -41,6 +41,7 @@ from app.risk_policy import (
     max_amount_for_risk,
     trade_risk_czk,
 )
+from app.portfolio_policy import max_position_czk
 from app.t212_guard.client import T212ApiError, Trading212Client
 
 logger = logging.getLogger(__name__)
@@ -103,7 +104,16 @@ async def ensure_auto_sl_tp_monitors(
                 Monitor.is_active.is_(True),
             )
         )
-        if existing.scalar_one_or_none() is not None:
+        existing_mon = existing.scalar_one_or_none()
+        if existing_mon is not None:
+            # Keep the deterministic monitor in sync when the stop was
+            # raised (dokup / profit protection); never lower an SL.
+            new_threshold = Decimal(str(threshold))
+            if condition == "auto_sl":
+                if new_threshold > Decimal(existing_mon.threshold):
+                    existing_mon.threshold = new_threshold
+            else:
+                existing_mon.threshold = new_threshold
             continue
         db.add(
             Monitor(
@@ -427,7 +437,11 @@ class T212Guard:
             await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
             return GuardResult(False, "403", msg)
 
-        # 3. No pyramiding in Phase 1 (lock existing position row if present)
+        # 3. Dokup (patch 9): buying more of a held position is allowed
+        # from free cash — most money where the agent believes most.
+        # The position cap below counts existing value + new amount, the
+        # stop-loss never moves down, and settlement weighted-averages
+        # the entry. An unsettled BUY for the ticker still blocks.
         pos_res = await db.execute(
             select(VirtualPosition)
             .where(
@@ -437,10 +451,13 @@ class T212Guard:
             .with_for_update()
         )
         existing_pos = pos_res.scalar_one_or_none()
-        if existing_pos is not None and Decimal(existing_pos.quantity) > 0:
-            msg = f"Pyramiding is disabled in Phase 1: open position already exists for {t212_ticker}"
-            await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
-            return GuardResult(False, "403", msg)
+        is_dokup = existing_pos is not None and Decimal(existing_pos.quantity) > 0
+        old_quantity = Decimal(existing_pos.quantity) if is_dokup else Decimal("0")
+        old_avg_entry = Decimal(existing_pos.avg_entry_price or 0) if is_dokup else Decimal("0")
+        old_stop_loss = (
+            Decimal(existing_pos.stop_loss)
+            if is_dokup and existing_pos.stop_loss is not None else None
+        )
 
         # An earlier BUY for this ticker that was committed/sent but not
         # yet settled also blocks a new BUY (the position row is still
@@ -515,15 +532,52 @@ class T212Guard:
         budget_state = await self.compute_loss_budget_state(db, season, total_equity_czk)
         risk_profile, _derivation = derive_risk_profile(season, budget_state)
         eff_max_position_pct = effective_max_position_pct(season, risk_profile)
-        max_pos_czk = (total_equity_czk * eff_max_position_pct) / Decimal("100")
-        if amount_czk > max_pos_czk:
-            msg = (
-                f"Order {amount_czk} CZK exceeds max_position_pct "
-                f"({eff_max_position_pct}% = {max_pos_czk:.2f} CZK, "
-                f"risk_appetite={risk_profile.appetite})"
+        # Patch 9: one position max 60 % of the budget; existing value
+        # counts, so a dokup cannot creep past the cap. Resize to the
+        # headroom when that still meets min_trade (deploy as much as
+        # allowed), otherwise reject by name.
+        max_pos_czk = max_position_czk(
+            initial_budget_czk=season.initial_budget_czk,
+            equity_czk=total_equity_czk,
+            cap_pct=eff_max_position_pct,
+        )
+        existing_value_czk = Decimal("0")
+        if is_dokup:
+            _mc = (
+                await db.execute(
+                    select(MarketCache).where(MarketCache.yf_ticker == existing_pos.yf_ticker)
+                )
+            ).scalar_one_or_none()
+            _price = Decimal(_mc.price) if _mc is not None else old_avg_entry
+            _fx = await get_fx_rate_to_czk(db, existing_pos.currency)
+            existing_value_czk = (old_quantity * _price * _fx).quantize(Decimal("0.01"))
+        if existing_value_czk + amount_czk > max_pos_czk:
+            headroom_czk = (max_pos_czk - existing_value_czk).quantize(
+                Decimal("0.01"), rounding=ROUND_DOWN
             )
-            await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
-            return GuardResult(False, "403", msg)
+            if headroom_czk < Decimal(season.min_trade_czk):
+                msg = (
+                    f"Position limit 60 %: {t212_ticker} already "
+                    f"{existing_value_czk:.2f} CZK, cap {max_pos_czk:.2f} CZK "
+                    f"(60 % of budget {season.initial_budget_czk} CZK, "
+                    f"max_position_pct {eff_max_position_pct}%), headroom "
+                    f"{max(headroom_czk, Decimal('0')):.2f} CZK below "
+                    f"min_trade_czk ({season.min_trade_czk} CZK); dokup blocked, "
+                    "rebalance into another ticker or trim first"
+                )
+                await self._audit(db, season, "BUY", "POSITION_LIMIT_60", msg, t212_ticker, client_cycle_id)
+                return GuardResult(False, "POSITION_LIMIT_60", msg)
+            await self._audit(
+                db, season, "BUY", "POSITION_LIMIT_RESIZED",
+                (
+                    f"Order resized {amount_czk} -> {headroom_czk} CZK: position "
+                    f"{existing_value_czk:.2f} + order would exceed cap "
+                    f"{max_pos_czk:.2f} CZK (60 % of budget / "
+                    f"max_position_pct {eff_max_position_pct}%)"
+                ),
+                t212_ticker, client_cycle_id, commit_if_rejected=False,
+            )
+            amount_czk = headroom_czk
 
         # Sector & currency diversification check
         all_pos_res = await db.execute(
@@ -541,7 +595,11 @@ class T212Guard:
         currency_exposure_czk = amount_czk
         for p in all_pos_res.scalars().all():
             fx_p = await get_fx_rate_to_czk(db, p.currency)
-            val_czk = Decimal(p.quantity) * Decimal(p.avg_entry_price) * fx_p
+            _mc_p = (
+                await db.execute(select(MarketCache).where(MarketCache.yf_ticker == p.yf_ticker))
+            ).scalar_one_or_none()
+            _price_p = Decimal(_mc_p.price) if _mc_p is not None else Decimal(p.avg_entry_price)
+            val_czk = Decimal(p.quantity) * _price_p * fx_p
             w = wl_by_t212.get(p.t212_ticker)
             # "Unknown" is a real bucket for the sector cap, not an
             # exemption: unknown-sector exposure counts towards the
@@ -598,6 +656,16 @@ class T212Guard:
             # profile's default stop-loss so the trade risk is bounded and
             # the auto-SL monitor protects it.
             stop_loss = default_stop_loss(price, risk_profile.appetite)
+        if old_stop_loss is not None and stop_loss is not None and stop_loss < old_stop_loss:
+            # Dokup must not widen risk on the whole position: the
+            # existing (possibly profit-locked) stop is the floor.
+            await self._audit(
+                db, season, "BUY", "SL_NOT_LOWERED",
+                f"Dokup stop-loss {stop_loss} below existing {old_stop_loss}; "
+                "keeping the higher stop (profit protection never moves down)",
+                t212_ticker, client_cycle_id, commit_if_rejected=False,
+            )
+            stop_loss = old_stop_loss
 
         # Max risk per trade check (effective cap follows risk appetite)
         eff_max_risk_pct = effective_max_risk_per_trade_pct(season, risk_profile)
@@ -664,6 +732,40 @@ class T212Guard:
             .with_for_update()
         )
         pockets = {c.currency: c for c in cash_res.scalars().all()}
+
+        # Reserve counts total free cash in CZK across pockets: spending
+        # a native-currency pocket must not bypass the 5 % reserve.
+        _total_free_czk = Decimal("0")
+        for _pocket in pockets.values():
+            _fx_pocket = await get_fx_rate_to_czk(db, _pocket.currency)
+            _total_free_czk += (
+                Decimal(_pocket.amount) - Decimal(_pocket.reserved_amount)
+            ) * _fx_pocket
+        _reserve_czk = (
+            Decimal(season.initial_budget_czk or 0) * CASH_RESERVE_FRACTION
+        ).quantize(Decimal("0.01"))
+        _fx_fee_rate = FX_FEE_RATE if instrument.currency != "CZK" else Decimal("0")
+        _max_by_reserve = (
+            (_total_free_czk - _reserve_czk) / (Decimal("1") + _fx_fee_rate)
+        ).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+        if amount_czk > _max_by_reserve:
+            if _max_by_reserve < Decimal(season.min_trade_czk):
+                msg = (
+                    f"Cash reserve: total free cash {_total_free_czk:.2f} CZK, "
+                    f"required reserve {_reserve_czk:.2f} CZK (5 % of initial "
+                    f"budget) leaves at most {max(_max_by_reserve, Decimal('0')):.2f} "
+                    f"CZK, below min_trade_czk ({season.min_trade_czk} CZK); "
+                    "BUY blocked until cash is freed (sell/rebalance)"
+                )
+                await self._audit(db, season, "BUY", "CASH_RESERVE", msg, t212_ticker, client_cycle_id)
+                return GuardResult(False, "CASH_RESERVE", msg)
+            await self._audit(
+                db, season, "BUY", "CASH_RESERVE_RESIZED",
+                f"Order resized {amount_czk} -> {_max_by_reserve} CZK so the "
+                f"cash reserve {_reserve_czk} CZK (5 % of initial budget) stays covered",
+                t212_ticker, client_cycle_id, commit_if_rejected=False,
+            )
+            amount_czk = _max_by_reserve
 
         native_pocket = pockets.get(instrument.currency)
         czk_pocket = pockets.get("CZK")
@@ -776,13 +878,15 @@ class T212Guard:
                 highest_price=price,
             )
             db.add(existing_pos)
-        else:
+        elif not is_dokup:
             existing_pos.stop_loss = stop_loss
             existing_pos.take_profit = take_profit
             existing_pos.latest_thesis_id = thesis_id
             existing_pos.strategy = getattr(season, "strategy", "balanced") or "balanced"
             if existing_pos.highest_price is None or price > Decimal(existing_pos.highest_price):
                 existing_pos.highest_price = price
+        # Dokup: held position stays untouched until the fill settles,
+        # so a rejected/pending order cannot move its SL/TP or entry.
         await db.flush()
         pending_id = pending.id
 
@@ -955,8 +1059,25 @@ class T212Guard:
             )
             db.add(existing_pos)
         else:
-            existing_pos.quantity = filled_qty
-            existing_pos.avg_entry_price = fill_price
+            _held_qty = Decimal(existing_pos.quantity or 0)
+            if _held_qty > 0:
+                # Dokup settlement: weighted-average entry over old+new,
+                # stop never below the pre-dokup stop.
+                _held_avg = Decimal(existing_pos.avg_entry_price or 0)
+                existing_pos.avg_entry_price = (
+                    (_held_qty * _held_avg + filled_qty * fill_price)
+                    / (_held_qty + filled_qty)
+                ).quantize(Decimal("0.000001"))
+                existing_pos.quantity = _held_qty + filled_qty
+                if (
+                    existing_pos.stop_loss is not None
+                    and stop_loss is not None
+                    and Decimal(existing_pos.stop_loss) > stop_loss
+                ):
+                    stop_loss = Decimal(existing_pos.stop_loss)
+            else:
+                existing_pos.quantity = filled_qty
+                existing_pos.avg_entry_price = fill_price
             existing_pos.currency = inst_currency
             existing_pos.stop_loss = stop_loss
             existing_pos.take_profit = take_profit

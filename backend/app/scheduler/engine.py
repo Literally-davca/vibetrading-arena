@@ -49,13 +49,28 @@ from app.agent_economics import (
 )
 from app.final_evaluation import finish_season
 from app.llm_router.router import LLMRouter, RouterRunResult
-from app.market_data.worker import collect_active_global_tickers, fetch_and_cache_batch, fetch_rss_headlines
+from app.market_data.worker import (
+    collect_active_global_tickers,
+    fetch_and_cache_batch,
+    fetch_rss_headlines,
+    get_fx_rate_to_czk,
+)
+from app.portfolio_policy import (
+    compare_positions,
+    deployable_cash_czk,
+    max_position_czk,
+    position_weight_pct,
+    resolve_sell_quantity,
+    target_weights as suggested_target_weights,
+    tranche_amount,
+)
 from app.mcp_server.server import issue_scoped_mcp_token
 from app.notifications.dispatcher import notify_event, send_notification
 from app.observability import log_event, record_event, text_fingerprint
 from app.prompts.builder import build_hygienic_context, ensure_default_prompt_version
 from app.rate_limiter.admission import AdmissionController
 from app.risk_policy import (
+    CASH_RESERVE_FRACTION,
     derive_risk_profile,
     profile_for,
     effective_max_position_pct,
@@ -405,12 +420,47 @@ async def build_season_hud(db: AsyncSession, season: ArenaSeason) -> dict[str, A
             VirtualPosition.quantity > 0,
         )
     )
-    positions = []
-    for p in pos_res.scalars().all():
+    # Patch 9 portfolio view: value/weight/headroom per position,
+    # latest thesis confidence, suggested target weight (confidence +
+    # stop-distance risk, cap 60 %), and invested vs idle cash. The
+    # agent compares positions from exactly these numbers pre-BUY and
+    # the UI shows the same table — state must not lie.
+    held_positions = list(pos_res.scalars().all())
+    confidence_by_t212: dict[str, float] = {}
+    if held_positions:
+        thesis_rows = (
+            await db.execute(
+                select(TradeThesis)
+                .where(TradeThesis.season_id == season.id)
+                .order_by(desc(TradeThesis.created_at))
+                .limit(200)
+            )
+        ).scalars().all()
+        for th in thesis_rows:
+            if th.t212_ticker and th.t212_ticker not in confidence_by_t212:
+                confidence_by_t212[th.t212_ticker] = float(th.confidence or 0.5)
+    cap_czk = max_position_czk(
+        initial_budget_czk=initial,
+        equity_czk=equity_czk,
+        cap_pct=effective_max_position_pct(season, risk_profile),
+    )
+    raw_positions = []
+    for p in held_positions:
         mc_res = await db.execute(select(MarketCache).where(MarketCache.yf_ticker == p.yf_ticker))
         mc = mc_res.scalar_one_or_none()
         cur_price = Decimal(mc.price) if mc else Decimal(p.avg_entry_price)
-        positions.append(
+        fx = await get_fx_rate_to_czk(db, p.currency)
+        value_czk = (Decimal(p.quantity) * cur_price * fx).quantize(Decimal("0.01"))
+        entry = Decimal(p.avg_entry_price or 0)
+        pnl_pct = (
+            ((cur_price - entry) / entry * Decimal("100")).quantize(Decimal("0.01"))
+            if entry > 0 else None
+        )
+        sl_distance_pct = (
+            ((cur_price - Decimal(p.stop_loss)) / cur_price * Decimal("100")).quantize(Decimal("0.01"))
+            if p.stop_loss is not None and cur_price > 0 else None
+        )
+        raw_positions.append(
             {
                 "t212_ticker": p.t212_ticker,
                 "yf_ticker": p.yf_ticker,
@@ -422,8 +472,65 @@ async def build_season_hud(db: AsyncSession, season: ArenaSeason) -> dict[str, A
                 "highest_price": str(p.highest_price) if getattr(p, "highest_price", None) is not None else None,
                 "stop_loss": str(p.stop_loss) if p.stop_loss is not None else None,
                 "take_profit": str(p.take_profit) if p.take_profit is not None else None,
+                "value_czk": str(value_czk),
+                "weight_pct": str(position_weight_pct(value_czk, equity_czk)),
+                "weight_pct_of_budget": str(position_weight_pct(value_czk, initial)),
+                "unrealized_pnl_pct": str(pnl_pct) if pnl_pct is not None else None,
+                "unrealized_pnl_czk": str(
+                    (Decimal(p.quantity) * (cur_price - entry) * fx).quantize(Decimal("0.01"))
+                ),
+                "confidence": confidence_by_t212.get(p.t212_ticker),
+                "sl_distance_pct": str(sl_distance_pct) if sl_distance_pct is not None else None,
+                "max_position_czk": str(cap_czk),
+                "headroom_czk": str(max(Decimal("0"), cap_czk - value_czk).quantize(Decimal("0.01"))),
             }
         )
+    suggested = {
+        row["t212_ticker"]: row["target_weight_pct"]
+        for row in suggested_target_weights(
+            [
+                {
+                    "t212_ticker": r["t212_ticker"],
+                    "yf_ticker": r["yf_ticker"],
+                    "confidence": r["confidence"] if r["confidence"] is not None else 0.5,
+                    "risk_pct": r["sl_distance_pct"] or "5",
+                }
+                for r in raw_positions
+            ]
+        )
+    }
+    positions = [
+        {**r, "suggested_target_weight_pct": suggested.get(r["t212_ticker"])}
+        for r in raw_positions
+    ]
+    invested_czk = sum((Decimal(r["value_czk"]) for r in positions), Decimal("0"))
+    free_cash_czk = Decimal("0")
+    for pocket in cash_pockets:
+        free_cash_czk += Decimal(pocket["free"]) * await get_fx_rate_to_czk(
+            db, pocket["currency"]
+        )
+    free_cash_czk = free_cash_czk.quantize(Decimal("0.01"))
+    reserve_czk = (initial * CASH_RESERVE_FRACTION).quantize(Decimal("0.01"))
+    portfolio = {
+        "invested_czk": str(invested_czk.quantize(Decimal("0.01"))),
+        "invested_pct": str(position_weight_pct(invested_czk, equity_czk)),
+        "free_cash_czk": str(free_cash_czk),
+        "free_cash_pct": str(position_weight_pct(free_cash_czk, equity_czk)),
+        "cash_reserve_czk": str(reserve_czk),
+        "deployable_cash_czk": str(deployable_cash_czk(free_cash_czk, reserve_czk)),
+        "max_position_czk": str(cap_czk),
+        "max_position_pct_of_budget": "60",
+        "position_comparison": compare_positions(positions),
+        "suggested_target_weights": [
+            {
+                "t212_ticker": r["t212_ticker"],
+                "yf_ticker": r["yf_ticker"],
+                "target_weight_pct": r["suggested_target_weight_pct"],
+                "confidence": r["confidence"],
+            }
+            for r in positions
+        ],
+    }
 
     pm_res = await db.execute(
         select(SurvivalJournal).where(
@@ -477,6 +584,7 @@ async def build_season_hud(db: AsyncSession, season: ArenaSeason) -> dict[str, A
         **budget_state.as_dict(),
         "cash_pockets": cash_pockets,
         "positions": positions,
+        "portfolio": portfolio,
         # Model-run cost: separate report item / season goal (patch 6).
         "model_cost_known_czk": economy["costs"]["known_cost_czk"],
         "model_cost_known_usd": economy["costs"]["known_cost_usd"],
@@ -493,6 +601,103 @@ async def build_season_hud(db: AsyncSession, season: ArenaSeason) -> dict[str, A
         ],
     }
 
+
+
+async def _resolve_sell_quantity(db, season, *, t212_ticker, sell_quantity=None,
+                                 sell_pct=None, sell_amount_czk=None,
+                                 sell_all=False):
+    """Held quantity + price/FX -> (quantity, how, error) for a sell leg."""
+    pos = (
+        await db.execute(
+            select(VirtualPosition).where(
+                VirtualPosition.season_id == season.id,
+                VirtualPosition.t212_ticker == t212_ticker,
+            )
+        )
+    ).scalar_one_or_none()
+    if pos is None or Decimal(pos.quantity or 0) <= 0:
+        return None, "", f"Pozice {t212_ticker} není držená, není co prodat."
+    mc = (
+        await db.execute(select(MarketCache).where(MarketCache.yf_ticker == pos.yf_ticker))
+    ).scalar_one_or_none()
+    price = Decimal(mc.price) if mc is not None else Decimal(pos.avg_entry_price or 0)
+    fx = await get_fx_rate_to_czk(db, pos.currency)
+    qty, how = resolve_sell_quantity(
+        held_quantity=pos.quantity,
+        sell_quantity=sell_quantity,
+        sell_pct=sell_pct,
+        sell_amount_czk=sell_amount_czk,
+        sell_all=sell_all,
+        price=price,
+        fx_rate=fx,
+    )
+    if qty is None or qty <= 0:
+        return None, "", how
+    return qty, how, ""
+
+
+async def _apply_stop_loss_update(db, season, dec, record) -> dict[str, Any] | None:
+    """Agent-proposed stop raise (patch 9): only up, only below price."""
+    update = getattr(dec, "stop_loss_update", None)
+    if not isinstance(update, dict) or not update.get("stop_loss"):
+        return None
+    t212_ticker = str(update.get("t212_ticker") or dec.t212_ticker or "")
+    pos = (
+        await db.execute(
+            select(VirtualPosition).where(
+                VirtualPosition.season_id == season.id,
+                VirtualPosition.t212_ticker == t212_ticker,
+                VirtualPosition.quantity > 0,
+            )
+        )
+    ).scalar_one_or_none()
+    if pos is None:
+        result = {"ok": False, "status_code": "SL_UPDATE_REJECTED",
+                  "detail": f"Stop-loss update: pozice {t212_ticker} není držená."}
+        record("STOP_LOSS_UPDATE", "warning", **result)
+        return result
+    new_stop = Decimal(str(update["stop_loss"]))
+    mc = (
+        await db.execute(select(MarketCache).where(MarketCache.yf_ticker == pos.yf_ticker))
+    ).scalar_one_or_none()
+    price = Decimal(mc.price) if mc is not None else None
+    old_stop = Decimal(pos.stop_loss) if pos.stop_loss is not None else None
+    if old_stop is not None and new_stop <= old_stop:
+        result = {"ok": False, "status_code": "SL_UPDATE_REJECTED",
+                  "detail": (f"Stop-loss se nikdy nesnižuje: návrh {new_stop} "
+                             f"<= současný {old_stop} ({t212_ticker}).")}
+        record("STOP_LOSS_UPDATE", "warning", **result)
+        return result
+    if price is not None and new_stop >= price:
+        result = {"ok": False, "status_code": "SL_UPDATE_REJECTED",
+                  "detail": (f"Navržený stop-loss {new_stop} není pod aktuální "
+                             f"cenou {price} ({t212_ticker}).")}
+        record("STOP_LOSS_UPDATE", "warning", **result)
+        return result
+    pos.stop_loss = new_stop
+    mon = (
+        await db.execute(
+            select(Monitor).where(
+                Monitor.season_id == season.id,
+                Monitor.t212_ticker == t212_ticker,
+                Monitor.condition == "auto_sl",
+                Monitor.is_active.is_(True),
+            )
+        )
+    ).scalars().first()
+    if mon is not None:
+        mon.threshold = new_stop
+    reason = str(update.get("reason") or "")
+    detail = f"Ochrana zisku: stop-loss {old_stop} -> {new_stop} ({t212_ticker}). {reason}".strip()
+    db.add(OrderAuditLog(
+        user_id=season.user_id, season_id=season.id, action="SL_UPDATE",
+        t212_ticker=t212_ticker, fill_price=price,
+        status_code="STOP_LOSS_RAISED", detail=detail,
+    ))
+    await db.flush()
+    result = {"ok": True, "status_code": "STOP_LOSS_RAISED", "detail": detail}
+    record("STOP_LOSS_UPDATE", "ok", **result)
+    return result
 
 
 async def _after_execution_hooks(db, season, dec, execution_result, record) -> None:
@@ -1147,26 +1352,103 @@ async def _run_agent_cycle_inner(
         )
 
         guard = T212Guard()
-        if dec.action == "BUY" and approved and dec.amount_czk and dec.t212_ticker:
+        # Patch 9 execution legs: rebalance sell first, then BUY
+        # (dokup/tranche) or partial/whole SELL. Every leg and the
+        # rebalance reason/comparison/target weights land in the
+        # execution record (UI + final evaluation), never silently.
+        legs: list[dict[str, Any]] = []
+        rebalance = getattr(dec, "rebalance", None) or None
+        rebalance_reason = (
+            getattr(dec, "rebalance_reason", "")
+            or (rebalance or {}).get("reason", "")
+        )
+        if dec.action == "BUY" and hud.get("positions") and not dec.position_comparison:
+            record(
+                "POSITION_COMPARISON_MISSING", "warning",
+                detail=("BUY bez zapsaného porovnání pozic mezi sebou; "
+                        "deterministické porovnání je v HUD/portfolio."),
+            )
+        buy_blocked_by_rebalance = ""
+        if rebalance and dec.action in ("BUY", "HOLD"):
+            if dec.action == "BUY" and not approved:
+                record(
+                    "REBALANCE_SKIPPED", "warning",
+                    detail="Rebalancování se neprovedlo: Ďáblův advokát BUY zamítl.",
+                )
+            else:
+                sell_t212 = str(rebalance.get("sell_t212_ticker") or "")
+                qty, how, err = await _resolve_sell_quantity(
+                    db, season, t212_ticker=sell_t212,
+                    sell_quantity=rebalance.get("sell_quantity"),
+                    sell_pct=rebalance.get("sell_pct"),
+                    sell_amount_czk=rebalance.get("sell_amount_czk"),
+                    sell_all=bool(rebalance.get("sell_all")),
+                )
+                if qty is None:
+                    legs.append({"leg": "rebalance_sell", "ok": False,
+                                 "status_code": "NOT_EXECUTED", "detail": err,
+                                 "t212_ticker": sell_t212})
+                    buy_blocked_by_rebalance = err
+                    record("REBALANCE_SELL_FAILED", "error", detail=err,
+                           t212_ticker=sell_t212)
+                else:
+                    record("TRADE_EXECUTION_STARTED", action="SELL",
+                           leg="rebalance_sell", t212_ticker=sell_t212,
+                           sell_quantity=str(qty), how=how,
+                           rebalance_reason=rebalance_reason or None,
+                           client_cycle_id=f"{run_id}-rebalance-sell-{sell_t212}")
+                    gres = await guard.sell_shares(
+                        db=db, season_id=season.id, t212_ticker=sell_t212,
+                        quantity=qty,
+                        client_cycle_id=f"{run_id}-rebalance-sell-{sell_t212}",
+                        reason=(f"Rebalancování ({how}): {rebalance_reason}"
+                                if rebalance_reason else f"Rebalancování ({how})"),
+                    )
+                    legs.append({"leg": "rebalance_sell", "ok": gres.ok,
+                                 "status_code": gres.status_code,
+                                 "detail": gres.detail, "t212_ticker": sell_t212,
+                                 "quantity": str(qty), "how": how})
+                    record("TRADE_EXECUTION_FINISHED",
+                           "ok" if gres.ok else "error", action="SELL",
+                           leg="rebalance_sell", t212_ticker=sell_t212,
+                           status_code=gres.status_code, detail=gres.detail,
+                           rebalance_reason=rebalance_reason or None)
+                    if not gres.ok:
+                        buy_blocked_by_rebalance = (
+                            f"Prodejní noha rebalancování selhala ({gres.detail}); "
+                            "nákup se neprovedl."
+                        )
+        if dec.action == "BUY" and approved and dec.amount_czk and dec.t212_ticker \
+                and not buy_blocked_by_rebalance:
+            buy_amount, tranche_count, tranche_remaining = tranche_amount(
+                dec.amount_czk, getattr(dec, "tranche_count", 1)
+            )
             record(
                 "TRADE_EXECUTION_STARTED",
                 action="BUY",
                 t212_ticker=dec.t212_ticker,
-                amount_czk=dec.amount_czk,
+                amount_czk=float(buy_amount),
+                total_amount_czk=dec.amount_czk,
+                tranche_count=tranche_count,
+                tranche_remaining_czk=str(tranche_remaining),
                 client_cycle_id=f"{run_id}-buy-{dec.t212_ticker}",
             )
             gres = await guard.buy_czk(
                 db=db,
                 season_id=season.id,
                 t212_ticker=dec.t212_ticker,
-                amount_czk=Decimal(str(dec.amount_czk)),
+                amount_czk=buy_amount,
                 client_cycle_id=f"{run_id}-buy-{dec.t212_ticker}",
                 stop_loss=Decimal(str(dec.stop_loss)) if dec.stop_loss is not None else None,
                 take_profit=Decimal(str(dec.take_profit)) if dec.take_profit is not None else None,
                 thesis_id=thesis.id,
             )
-            thesis.executed = gres.ok
-            execution_result = {"ok": gres.ok, "status_code": gres.status_code, "detail": gres.detail}
+            legs.append({"leg": "buy", "ok": gres.ok,
+                         "status_code": gres.status_code, "detail": gres.detail,
+                         "t212_ticker": dec.t212_ticker,
+                         "amount_czk": str(buy_amount),
+                         "tranche_count": tranche_count,
+                         "tranche_remaining_czk": str(tranche_remaining)})
             record(
                 "TRADE_EXECUTION_FINISHED",
                 "ok" if gres.ok else "error",
@@ -1175,32 +1457,74 @@ async def _run_agent_cycle_inner(
                 status_code=gres.status_code,
                 detail=gres.detail,
             )
-        elif dec.action == "SELL" and dec.sell_quantity and dec.t212_ticker:
-            record(
-                "TRADE_EXECUTION_STARTED",
-                action="SELL",
-                t212_ticker=dec.t212_ticker,
+        elif dec.action == "SELL" and dec.t212_ticker:
+            qty, how, err = await _resolve_sell_quantity(
+                db, season, t212_ticker=dec.t212_ticker,
                 sell_quantity=dec.sell_quantity,
-                client_cycle_id=f"{run_id}-sell-{dec.t212_ticker}",
+                sell_pct=getattr(dec, "sell_pct", None),
+                sell_amount_czk=getattr(dec, "sell_amount_czk", None),
+                sell_all=bool(getattr(dec, "sell_all", False)
+                              or getattr(dec, "thesis_changed", False)),
             )
-            gres = await guard.sell_shares(
-                db=db,
-                season_id=season.id,
-                t212_ticker=dec.t212_ticker,
-                quantity=Decimal(str(dec.sell_quantity)),
-                client_cycle_id=f"{run_id}-sell-{dec.t212_ticker}",
-                reason=dec.journal_summary or trigger_reason,
+            if qty is None:
+                legs.append({"leg": "sell", "ok": False,
+                             "status_code": "NOT_EXECUTED", "detail": err,
+                             "t212_ticker": dec.t212_ticker})
+                record("TRADE_EXECUTION_SKIPPED", "warning", action="SELL",
+                       t212_ticker=dec.t212_ticker, detail=err)
+            else:
+                record(
+                    "TRADE_EXECUTION_STARTED",
+                    action="SELL",
+                    t212_ticker=dec.t212_ticker,
+                    sell_quantity=str(qty),
+                    how=how,
+                    thesis_changed=bool(getattr(dec, "thesis_changed", False)),
+                    client_cycle_id=f"{run_id}-sell-{dec.t212_ticker}",
+                )
+                gres = await guard.sell_shares(
+                    db=db,
+                    season_id=season.id,
+                    t212_ticker=dec.t212_ticker,
+                    quantity=qty,
+                    client_cycle_id=f"{run_id}-sell-{dec.t212_ticker}",
+                    reason=dec.journal_summary or trigger_reason,
+                )
+                legs.append({"leg": "sell", "ok": gres.ok,
+                             "status_code": gres.status_code,
+                             "detail": gres.detail,
+                             "t212_ticker": dec.t212_ticker,
+                             "quantity": str(qty), "how": how})
+                record(
+                    "TRADE_EXECUTION_FINISHED",
+                    "ok" if gres.ok else "error",
+                    action="SELL",
+                    t212_ticker=dec.t212_ticker,
+                    status_code=gres.status_code,
+                    detail=gres.detail,
+                )
+        sl_update_result = await _apply_stop_loss_update(db, season, dec, record)
+        if sl_update_result is not None:
+            legs.append({"leg": "stop_loss_update", **sl_update_result})
+        if legs:
+            primary = next(
+                (leg for leg in reversed(legs)
+                 if leg["leg"] in ("buy", "sell", "rebalance_sell")),
+                legs[-1],
             )
-            thesis.executed = gres.ok
-            execution_result = {"ok": gres.ok, "status_code": gres.status_code, "detail": gres.detail}
-            record(
-                "TRADE_EXECUTION_FINISHED",
-                "ok" if gres.ok else "error",
-                action="SELL",
-                t212_ticker=dec.t212_ticker,
-                status_code=gres.status_code,
-                detail=gres.detail,
-            )
+            execution_result = {
+                "ok": bool(primary.get("ok")),
+                "status_code": primary.get("status_code"),
+                "detail": primary.get("detail"),
+                "legs": legs,
+                "rebalance_reason": rebalance_reason or None,
+                "position_comparison": dec.position_comparison or None,
+                "target_weights": dec.target_weights or None,
+            }
+            if buy_blocked_by_rebalance and dec.action == "BUY":
+                execution_result["ok"] = False
+                execution_result["detail"] = buy_blocked_by_rebalance
+            thesis.executed = any(leg.get("ok") for leg in legs)
 
         if execution_result is None and dec.action in ("BUY", "SELL"):
             execution_result = {
@@ -1211,6 +1535,8 @@ async def _run_agent_cycle_inner(
                     if dec.action == "BUY" and not approved
                     else "Decision lacked the fields required for execution"
                 ),
+                "legs": legs,
+                "rebalance_reason": rebalance_reason or None,
             }
             record(
                 "TRADE_EXECUTION_SKIPPED",
@@ -1385,7 +1711,12 @@ async def _run_agent_cycle_inner(
             SurvivalJournal(
                 season_id=season.id,
                 entry_type="bootstrap" if is_bootstrap else "run",
-                summary=dec.journal_summary or f"{trigger_reason}: {dec.action} ({result.provider}/{result.model_used})",
+                summary=(
+                    (dec.journal_summary or f"{trigger_reason}: {dec.action} ({result.provider}/{result.model_used})")
+                    + (f" Rebalancování: {rebalance_reason}"
+                       if rebalance_reason and rebalance_reason not in (dec.journal_summary or "")
+                       else "")
+                ),
                 hud_snapshot=hud,
             )
         )

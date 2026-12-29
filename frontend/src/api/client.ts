@@ -156,6 +156,16 @@ export interface SeasonHud {
   economy_level?: string;
   economy_reason_cs?: string;
   cash_pockets: Array<{ currency: string; amount: string; reserved_amount: string; free: string }>;
+  portfolio?: {
+    invested_czk: string;
+    invested_pct: string;
+    free_cash_czk: string;
+    free_cash_pct: string;
+    cash_reserve_czk: string;
+    deployable_cash_czk: string;
+    max_position_czk: string;
+    max_position_pct_of_budget: string;
+  };
   positions: Array<{
     t212_ticker: string;
     yf_ticker: string;
@@ -168,6 +178,15 @@ export interface SeasonHud {
     // Optional hints (recommendations, not rules) when the backend sends them.
     liquidity_warning?: string | null;
     recommended_position_czk?: number | null;
+    value_czk?: string;
+    weight_pct?: string;
+    weight_pct_of_budget?: string;
+    suggested_target_weight_pct?: string | null;
+    unrealized_pnl_pct?: string | null;
+    unrealized_pnl_czk?: string;
+    confidence?: number | null;
+    headroom_czk?: string;
+    max_position_czk?: string;
     volatility_pct?: number | string | null;
     volume?: number | string | null;
     avg_volume?: number | string | null;

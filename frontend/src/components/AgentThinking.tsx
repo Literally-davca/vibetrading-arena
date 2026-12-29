@@ -626,6 +626,44 @@ function RunDetail({
                 <Badge>horizont {String(run.decision.horizon_days)} d</Badge>
               )}
             </div>
+            {(run.decision.rebalance || run.decision.rebalance_reason ||
+              run.decision.sell_pct != null || run.decision.tranche_count > 1 ||
+              (Array.isArray(run.decision.target_weights) && run.decision.target_weights.length > 0) ||
+              (Array.isArray(run.decision.position_comparison) && run.decision.position_comparison.length > 0)) && (
+              <div className="space-y-1 rounded-xl border border-line bg-inset px-3 py-2 text-xs leading-relaxed text-ink-2">
+                <div className="font-semibold">Správa portfolia</div>
+                {run.decision.rebalance && (
+                  <div>
+                    Rebalancování: prodat {String(run.decision.rebalance.sell_yf_ticker || run.decision.rebalance.sell_t212_ticker || "?")}
+                    {run.decision.rebalance.sell_pct != null && ` (${run.decision.rebalance.sell_pct} %)`}
+                    {run.decision.rebalance.sell_all && " (celou pozici)"}
+                    {run.decision.yf_ticker && ` → koupit ${run.decision.yf_ticker}`}
+                  </div>
+                )}
+                {(run.decision.rebalance_reason || run.decision.rebalance?.reason) && (
+                  <div>Důvod: {String(run.decision.rebalance_reason || run.decision.rebalance.reason)}</div>
+                )}
+                {run.decision.sell_pct != null && <div>Částečný prodej: {String(run.decision.sell_pct)} % pozice</div>}
+                {run.decision.sell_all && <div>Prodej celé pozice{run.decision.thesis_changed ? " (změna teze)" : ""}</div>}
+                {run.decision.tranche_count > 1 && (
+                  <div>Nákup na {String(run.decision.tranche_count)} tranše, teď první.</div>
+                )}
+                {Array.isArray(run.decision.position_comparison) && run.decision.position_comparison.length > 0 && (
+                  <div>
+                    Porovnání pozic: {run.decision.position_comparison.map((r: AnyObj) =>
+                      `${r.yf_ticker || r.t212_ticker || r.note || "?"}${r.weight_pct != null ? ` ${r.weight_pct} %` : ""}${r.target_weight_pct != null ? `→${r.target_weight_pct} %` : ""}${r.verdict ? ` (${r.verdict})` : ""}`
+                    ).join(" · ")}
+                  </div>
+                )}
+                {Array.isArray(run.decision.target_weights) && run.decision.target_weights.length > 0 && (
+                  <div>
+                    Cílové váhy: {run.decision.target_weights.map((r: AnyObj) =>
+                      `${r.yf_ticker || r.t212_ticker || "?"} ${r.target_weight_pct ?? "?"} %`
+                    ).join(" · ")}
+                  </div>
+                )}
+              </div>
+            )}
             <JsonBlock value={run.decision} />
           </div>
         ) : (

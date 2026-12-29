@@ -16,9 +16,12 @@ Two user-controlled knobs that decide how willing the arena is to buy:
   consumed, positions shrink and the Devil gets stricter. A manual
   conservative / balanced / aggressive value is only an optional override.
 
-Deliberately NOT here: mandatory exposure or an allocation deadline. Cash
-earns nothing, but in a bad market period HOLD is a legitimate decision
-when the agent justifies it — the prompt says so explicitly.
+Patch 9 (David): idle cash above the reserve is wasted money, so the
+prompt pushes deployment into the highest-conviction grounded idea
+(dokup, new position, or rebalance out of a weaker position). That is
+still NOT a forced buy: no data / no confidence / no loss-budget room
+means no trade, and a HOLD with deployable cash must name exactly
+which condition is missing. One position is capped at 60 % of budget.
 """
 
 from __future__ import annotations
@@ -175,11 +178,11 @@ PROFILES: dict[str, RiskProfile] = {
         appetite="aggressive",
         label_cs="Agresivní",
         min_buy_confidence=0.35,
-        max_position_pct_ceiling=Decimal("75"),
+        max_position_pct_ceiling=Decimal("60"),
         max_risk_per_trade_pct_ceiling=Decimal("6"),
         tighten_only=False,
         default_stop_loss_pct=Decimal("12"),
-        suggested_position_pct="40–75 % equity na pozici",
+        suggested_position_pct="40–60 % equity na pozici (tvrdý limit jedné pozice 60 % rozpočtu)",
         devil_strictness_cs=(
             "Přísnost review: AGRESIVNÍ. Schval BUY, pokud nemá kritickou vadu "
             "(vymyšlená data, porušení limitů/blacklistu, chybějící stop-loss, "
@@ -191,7 +194,7 @@ PROFILES: dict[str, RiskProfile] = {
         ),
         prompt_guidance_cs=(
             "Rizikovost je AGRESIVNÍ: BUY už při confidence 0.35, pozice "
-            "40–75 % equity, stop-loss povinný. Uživatel chce, aby arena "
+            "40–60 % equity (limit jedné pozice 60 % rozpočtu), stop-loss povinný. Uživatel chce, aby arena "
             "skutečně obchodovala — dlouhé držení hotovosti bez silného důvodu "
             "je selhání, ne opatrnost. Stále ale platí: v prokazatelně špatném "
             "období je odůvodněný HOLD legitimní, žádný nákup není povinný."
@@ -207,13 +210,17 @@ def profile_for(value: Any) -> RiskProfile:
 
 
 def effective_max_position_pct(season: Any, profile: RiskProfile | None = None) -> Decimal:
+    # Patch 9: one position never exceeds 60 % of the budget, whatever
+    # the season/profile says; the guard also caps CZK value directly.
     profile = profile or derive_risk_profile(season)[0]
     season_cap = Decimal(str(season.max_position_pct))
     if profile.tighten_only:
-        return min(season_cap, profile.max_position_pct_ceiling)
-    if profile.appetite == "aggressive":
-        return max(season_cap, profile.max_position_pct_ceiling)
-    return season_cap
+        cap = min(season_cap, profile.max_position_pct_ceiling)
+    elif profile.appetite == "aggressive":
+        cap = max(season_cap, profile.max_position_pct_ceiling)
+    else:
+        cap = season_cap
+    return min(cap, Decimal("60"))
 
 
 def effective_max_risk_per_trade_pct(season: Any, profile: RiskProfile | None = None) -> Decimal:
@@ -420,9 +427,17 @@ def risk_context_cs(season: Any, state: LossBudgetState | None, derivation: str 
                 "riziko obchodu (vzdálenost ke stop-lossu × částka) uvnitř zbývajícího rozpočtu."
             )
     lines.append(
-        "Hotovost sama nevydělá další peníze, takže dlouhé nečinné držení hotovosti "
-        "musí mít důvod. Není ale žádná povinná expozice ani deadline alokace: když je "
-        "zrovna špatné období, je HOLD legitimní — v journal_summary ale konkrétně "
-        "zdůvodni, proč teď nenakupuješ a co by se muselo změnit."
+        "POHANĚČ INVESTOVÁNÍ: neinvestované peníze nad hotovostní rezervu jsou "
+        "vyhozené oknem — hotovost sama nevydělá další peníze. Investuj co nejvíc "
+        "prostředků, pokud je to v danou dobu vhodné: dokup pozici, které nejvíc "
+        "věříš, otevři další pozici (počet akcií není omezený), nebo rebalancuj "
+        "z slabší pozice do silnější (částečný i celý prodej). Nejvíc prostředků "
+        "patří tomu, čemu nejvíc věříš, jedna pozice max 60 % rozpočtu. Není to "
+        "nucený nákup bez dat: Grounding Gate, minimální jistota, ztrátový "
+        "rozpočet, blacklist a rezerva 5 % platí dál a v prokazatelně špatném "
+        "období je HOLD legitimní — pak ale v journal_summary konkrétně pojmenuj, "
+        "která podmínka chybí (data/jistota/rozpočet) a co by se muselo změnit, "
+        "ne obecnou opatrnost. Před každým nákupem porovnej pozice mezi sebou "
+        "(váhy, cílové váhy, P&L, jistota) a porovnání zapiš."
     )
     return "\n".join(lines)

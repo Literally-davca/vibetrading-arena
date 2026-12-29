@@ -14,7 +14,7 @@ from typing import Any, Callable, Awaitable, Literal
 from urllib.parse import urlsplit
 
 import httpx
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -692,7 +692,7 @@ def get_season_run_lock(user_id: str, season_id: str) -> asyncio.Lock:
 
 
 DECISION_JSON_CONTRACT = """VÝSTUPNÍ JSON — PŘESNÝ TVAR (žádné další klíče, žádné vnořené decision, žádný markdown):
-{"action":"HOLD","t212_ticker":"","yf_ticker":"","amount_czk":null,"sell_quantity":null,"entry_price":null,"stop_loss":null,"take_profit":null,"horizon_days":7,"confidence":0.5,"bull_case":["..."],"bear_case":["..."],"invalidation_reason":"...","journal_summary":"...","monitors_to_upsert":[],"wakeups_to_schedule":[],"tickers_to_track":[],"blacklist_to_add":[],"prompt_proposal":null,"advisor_request":null}
+{"action":"HOLD","t212_ticker":"","yf_ticker":"","amount_czk":null,"sell_quantity":null,"sell_pct":null,"sell_amount_czk":null,"sell_all":false,"thesis_changed":false,"tranche_count":1,"rebalance":null,"rebalance_reason":"","position_comparison":[],"target_weights":[],"stop_loss_update":null,"entry_price":null,"stop_loss":null,"take_profit":null,"horizon_days":7,"confidence":0.5,"bull_case":["..."],"bear_case":["..."],"invalidation_reason":"...","journal_summary":"...","monitors_to_upsert":[],"wakeups_to_schedule":[],"tickers_to_track":[],"blacklist_to_add":[],"prompt_proposal":null,"advisor_request":null}
 action je vždy na nejvyšší úrovni. bull_case a bear_case jsou vždy pole stringů, nikdy jeden string. Buď stručný, ať JSON není useknutý. Když MARKET SNAPSHOTS chybí, vrať action HOLD.
 Sledované tickery: co není na blacklistu arény, smíš si sám přidat do sledování přes tickers_to_track, například [{"ticker":"NVDA","reason":"proč ho sledovat"}] (max 5 za běh). Ticker se ověří v katalogu Trading 212 a cenových datech; koupit ho půjde až v dalším běhu, kdy bude v MARKET SNAPSHOTS. Blacklist: přes blacklist_to_add smíš ticker jen PŘIDAT, vždy s krátkým důvodem, například [{"ticker":"XYZ","reason":"neověřená firma, pochybné výkazy"}]; z blacklistu nikdy nic neodebíráš, to smí jen uživatel. Blacklistovaný ticker nesleduj ani nekupuj.
 Další kontrolu plánuj jen jako objekt v wakeups_to_schedule, například:
@@ -702,6 +702,7 @@ Ticker přepisuj ZNAK PO ZNAKU včetně velikosti písmen přesně tak, jak je v
 Nestranného rádce (jiný model, vlastní podklady, kritika a alternativy) vyvoláš polem advisor_request, například {"question":"Je nákup AAPL teď obhajitelný, nebo je lepší čekat/alternativa?"}. POVINNĚ ho vyvolej, když navrhuješ BUY a platí aspoň jedno: částka >= 25 % počátečního rozpočtu sezóny; jistota >= 0.80 (riziko přeceňení) nebo těsně nad minimem pro nákup; instrument není v CZK (FX poplatek); po nákupu by v hotovosti zbylo méně než 5 % počátečního rozpočtu; nebo jde o první nákup tohoto tickeru v sezóně. V ostatních případech je dobrovolný. Když povinného rádce nevyvoláš, kód ho vyvolá sám. Rádce nerozhoduje — po jeho radě dostaneš šanci rozhodnutí potvrdit nebo změnit a konečné rozhodnutí je tvoje.
 Před BUY vždy započítej FX poplatek 0,15 % z částky při nákupu v jiné měně než CZK (a znovu při prodeji) a nech v hotovosti rezervu aspoň 5 % počátečního rozpočtu sezóny; nákup, který rezervu poruší, guard zmenší nebo zamítne. Malý nákup, jehož očekávaný zisk FX poplatky spolknou, nedělej.
 TP/SL nastav podle zbývající délky sezóny a horizon_days (konkrétní pásmo je v kontextu běhu); bariéry mimo pásmo kód přitáhne do pásma.
+SPRÁVA PORTFOLIA (patch 9): Neinvestované peníze nad rezervu 5 % jsou vyhozené oknem — investuj co nejvíc prostředků, pokud je to v danou dobu vhodné, nejvíc do toho, čemu nejvíc věříš; počet akcií není omezený, jedna pozice max 60 % rozpočtu (guard zmenší/zamítne). Není to nucený nákup bez dat: bez snapshotu/jistoty/rozpočtu na ztrátu nekupuj a HOLD s volnou hotovostí konkrétně zdůvodni chybějící podmínkou. BUY držené pozice je dokup z volné hotovosti. Částečný prodej: action SELL + sell_pct (0–100) nebo sell_amount_czk nebo sell_quantity; prodej celé pozice při změně teze: SELL + sell_all=true + thesis_changed=true. Rebalancování v jednom rozhodnutí: action BUY nového/silnějšího titulu + rebalance={"sell_t212_ticker":"...","sell_yf_ticker":"...","sell_pct":40,"sell_price":123.4,"reason":"slabší teze, uvolnit hotovost pro lepší příležitost"} + rebalance_reason; prodejní noha se provede první, i když máš volnou hotovost. Samotné uvolnění hotovosti bez nákupu: HOLD + rebalance. Nákup na více kroků: amount_czk je celková zamýšlená částka a tranche_count 2–5, teď se provede jen první tranše, zbytek je plán k přehodnocení v dalších bězích. Před každým BUY porovnej držené pozice mezi sebou i s kandidátem (váha vs cílová váha, P&L, jistota, riziko) do position_comparison=[{"yf_ticker":"...","weight_pct":..,"target_weight_pct":..,"confidence":..,"verdict":"dokup/držet/trim/prodat"}] a cílové váhy podle jistoty a rizika do target_weights (součet max ~95 %, jedna max 60 %). Ochrana zisku: stop-loss se při zisku sám posouvá (breakeven/trailing); ručně ho smíš jen zvýšit přes stop_loss_update={"t212_ticker":"...","yf_ticker":"...","stop_loss":123.4,"reason":"..."}, nikdy snížit.
 Úpravu vlastního systémového promptu smíš jen NAVRHNOUT přes prompt_proposal, například {"reason":"proč","suggested_change":"konkrétní změna"}; návrh se uplatní až po schválení uživatelem, nikdy sám. Bez konkrétního důvodu nech prompt_proposal null."""
 
 
@@ -800,6 +801,21 @@ class AgentDecisionSchema(BaseModel):
     yf_ticker: str = ""
     amount_czk: float | None = None
     sell_quantity: float | None = None
+    # Patch 9 portfolio management. Partial sell by percent/CZK, whole
+    # sell on thesis change, tranche buys, one-decision rebalance
+    # (sell leg executed first), position comparison + target weights
+    # recorded with the decision, stop-loss only ever raised.
+    sell_pct: float | None = None
+    sell_amount_czk: float | None = None
+    sell_all: bool = False
+    thesis_changed: bool = False
+    tranche_count: int = 1
+    target_amount_czk: float | None = None
+    rebalance: dict[str, Any] | None = None
+    rebalance_reason: str = ""
+    position_comparison: list[dict[str, Any]] = Field(default_factory=list)
+    target_weights: list[dict[str, Any]] = Field(default_factory=list)
+    stop_loss_update: dict[str, Any] | None = None
     entry_price: float | None = None
     stop_loss: float | None = None
     take_profit: float | None = None
@@ -826,6 +842,147 @@ class AgentDecisionSchema(BaseModel):
     # After an advisor consultation the agent declares whether it followed
     # the advice and why (ignoring advice must be recorded with a reason).
     advisor_response: dict[str, Any] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _portfolio_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        for canonical, aliases in (
+            ("sell_pct", ("sell_percent", "partial_sell_pct", "trim_pct")),
+            ("sell_amount_czk", ("partial_sell_amount_czk",)),
+            ("sell_all", ("sell_entire_position", "close_position")),
+            ("thesis_changed", ("thesis_broken", "thesis_invalidated")),
+            ("tranche_count", ("tranches", "tranche", "installments")),
+            ("target_amount_czk", ("target_amount", "total_amount_czk")),
+            ("rebalance", ("rebalancing", "fund_from", "sell_to_buy")),
+            ("rebalance_reason", ("rebalancing_reason",)),
+            ("position_comparison", ("comparison", "positions_comparison")),
+            ("target_weights", ("weights", "target_allocation", "allocation")),
+            ("stop_loss_update", ("raise_stop_loss", "new_stop_loss")),
+        ):
+            if data.get(canonical) in (None, "", []):
+                for alias in aliases:
+                    if data.get(alias) not in (None, "", []):
+                        data[canonical] = data[alias]
+                        break
+        return data
+
+    @field_validator("sell_all", "thesis_changed", mode="before")
+    @classmethod
+    def _coerce_bool(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip().lower() in {"true", "yes", "ano", "1", "all", "celou", "vše", "vse"}
+        return bool(v) if v is not None else False
+
+    @field_validator("tranche_count", mode="before")
+    @classmethod
+    def _coerce_tranches(cls, v: Any) -> Any:
+        parsed = _parse_model_number(v)
+        if isinstance(parsed, str):
+            digits = "".join(ch for ch in parsed if ch.isdigit())
+            parsed = int(digits) if digits else 1
+        if parsed is None:
+            return 1
+        return max(1, min(5, int(round(float(parsed)))))
+
+    @field_validator("rebalance", "stop_loss_update", mode="before")
+    @classmethod
+    def _clean_portfolio_dict(cls, v: Any, info: Any) -> Any:
+        if v is None or v is False:
+            return None
+        if isinstance(v, list):
+            v = next((x for x in v if isinstance(x, dict)), None)
+            if v is None:
+                return None
+        if isinstance(v, (int, float)) and info.field_name == "stop_loss_update":
+            return {"stop_loss": float(v)}
+        if not isinstance(v, dict):
+            return None
+        def pick(*names: str) -> Any:
+            for name in names:
+                if v.get(name) not in (None, ""):
+                    return v[name]
+            return None
+        if info.field_name == "stop_loss_update":
+            stop = _parse_model_number(pick("stop_loss", "new_stop_loss", "sl", "price"))
+            if not isinstance(stop, (int, float)) or stop <= 0:
+                return None
+            return {
+                "t212_ticker": str(pick("t212_ticker", "ticker", "sell_t212_ticker") or "").strip(),
+                "yf_ticker": str(pick("yf_ticker", "sell_yf_ticker") or "").strip().upper(),
+                "stop_loss": float(stop),
+                "reason": str(pick("reason", "why", "note") or "").strip()[:500],
+            }
+        sell_pct = _parse_model_number(pick("sell_pct", "sell_percent", "percent", "pct", "fraction"))
+        sell_amount = _parse_model_number(pick("sell_amount_czk", "amount_czk", "amount"))
+        sell_qty = _parse_model_number(pick("sell_quantity", "quantity", "qty"))
+        sell_price = _parse_model_number(pick("sell_price", "entry_price", "price"))
+        sell_all = pick("sell_all", "all", "whole")
+        cleaned = {
+            "sell_t212_ticker": str(pick(
+                "sell_t212_ticker", "t212_ticker", "from_ticker", "source_ticker", "ticker") or "").strip(),
+            "sell_yf_ticker": str(pick(
+                "sell_yf_ticker", "yf_ticker", "from_yf_ticker", "source_yf_ticker") or "").strip().upper(),
+            "sell_pct": float(sell_pct) if isinstance(sell_pct, (int, float)) and sell_pct > 0 else None,
+            "sell_amount_czk": float(sell_amount) if isinstance(sell_amount, (int, float)) and sell_amount > 0 else None,
+            "sell_quantity": float(sell_qty) if isinstance(sell_qty, (int, float)) and sell_qty > 0 else None,
+            "sell_all": sell_all.strip().lower() in {"true", "yes", "ano", "1"}
+            if isinstance(sell_all, str) else bool(sell_all),
+            "sell_price": float(sell_price) if isinstance(sell_price, (int, float)) and sell_price > 0 else None,
+            "reason": str(pick("reason", "why", "note", "důvod", "duvod") or "").strip()[:1000],
+        }
+        if not (cleaned["sell_t212_ticker"] or cleaned["sell_yf_ticker"]):
+            return None
+        return cleaned
+
+    @field_validator("position_comparison", "target_weights", mode="before")
+    @classmethod
+    def _clean_weight_rows(cls, v: Any) -> Any:
+        if v is None:
+            return []
+        if isinstance(v, str):
+            return [{"note": v.strip()[:1000]}] if v.strip() else []
+        if isinstance(v, dict):
+            # {"AAPL": 40, "MSFT": {"target_weight_pct": 30}} shape.
+            rows = []
+            for ticker, value in v.items():
+                if isinstance(value, dict):
+                    rows.append({"yf_ticker": str(ticker).strip().upper(), **value})
+                else:
+                    rows.append({"yf_ticker": str(ticker).strip().upper(),
+                                 "target_weight_pct": value})
+            v = rows
+        if not isinstance(v, list):
+            return []
+        cleaned: list[dict[str, Any]] = []
+        for item in v[:20]:
+            if isinstance(item, str) and item.strip():
+                cleaned.append({"note": item.strip()[:1000]})
+                continue
+            if not isinstance(item, dict):
+                continue
+            row: dict[str, Any] = {}
+            for key in ("t212_ticker", "yf_ticker", "ticker", "verdict", "reason", "note"):
+                if item.get(key) not in (None, ""):
+                    row[key] = str(item[key]).strip()[:500]
+            if row.get("yf_ticker"):
+                row["yf_ticker"] = row["yf_ticker"].upper()
+            for key, aliases in (
+                ("weight_pct", ("weight_pct", "current_weight_pct", "weight")),
+                ("target_weight_pct", ("target_weight_pct", "target_pct", "target_weight", "target")),
+                ("confidence", ("confidence", "jistota")),
+                ("unrealized_pnl_pct", ("unrealized_pnl_pct", "pnl_pct")),
+                ("risk_pct", ("risk_pct", "volatility_pct")),
+            ):
+                raw = next((item[a] for a in aliases if item.get(a) not in (None, "")), None)
+                parsed = _parse_model_number(raw)
+                if isinstance(parsed, (int, float)):
+                    row[key] = float(parsed)
+            if row:
+                cleaned.append(row)
+        return cleaned
 
     @field_validator("prompt_proposal", mode="before")
     @classmethod
@@ -880,7 +1037,15 @@ class AgentDecisionSchema(BaseModel):
     @field_validator("action", mode="before")
     @classmethod
     def _upper_action(cls, v: Any) -> Any:
-        return v.strip().upper() if isinstance(v, str) else v
+        if not isinstance(v, str):
+            return v
+        action = v.strip().upper()
+        # Portfolio verbs models use instead of BUY/SELL/HOLD.
+        return {
+            "ADD": "BUY", "TOP_UP": "BUY", "TOPUP": "BUY", "DOKUP": "BUY",
+            "TRIM": "SELL", "REDUCE": "SELL", "PARTIAL_SELL": "SELL",
+            "EXIT": "SELL", "REBALANCE": "BUY", "REBALANCING": "BUY",
+        }.get(action, action)
 
     @field_validator("yf_ticker", mode="before")
     @classmethod
@@ -895,13 +1060,14 @@ class AgentDecisionSchema(BaseModel):
         # never uppercase them or every EU/UK BUY/SELL will fail Grounding Gate.
         return "" if v is None else str(v).strip()
 
-    @field_validator("invalidation_reason", "journal_summary", mode="before")
+    @field_validator("invalidation_reason", "journal_summary", "rebalance_reason", mode="before")
     @classmethod
     def _clean_text(cls, v: Any) -> Any:
         return "" if v is None else str(v)
 
     @field_validator(
-        "amount_czk", "sell_quantity", "entry_price", "stop_loss", "take_profit",
+        "amount_czk", "sell_quantity", "sell_pct", "sell_amount_czk",
+        "target_amount_czk", "entry_price", "stop_loss", "take_profit",
         mode="before",
     )
     @classmethod
@@ -1107,6 +1273,33 @@ def _normalize_decision_payload(parsed: Any) -> Any:
         parsed = merged
     if not parsed.get("journal_summary") and parsed.get("rationale"):
         parsed["journal_summary"] = str(parsed["rationale"])
+    # Patch 9 aliases free models emit for portfolio fields.
+    for canonical, aliases in (
+        ("sell_pct", ("sell_percent", "partial_sell_pct", "trim_pct")),
+        ("sell_amount_czk", ("partial_sell_amount_czk",)),
+        ("sell_all", ("sell_entire_position", "close_position")),
+        ("thesis_changed", ("thesis_broken", "thesis_invalidated")),
+        ("tranche_count", ("tranches", "tranche", "installments")),
+        ("target_amount_czk", ("target_amount", "total_amount_czk")),
+        ("rebalance", ("rebalancing", "fund_from", "sell_to_buy")),
+        ("rebalance_reason", ("rebalancing_reason",)),
+        ("position_comparison", ("comparison", "positions_comparison", "compare_positions")),
+        ("target_weights", ("weights", "target_allocation", "allocation")),
+        ("stop_loss_update", ("raise_stop_loss", "new_stop_loss")),
+    ):
+        if parsed.get(canonical) in (None, "", []):
+            for alias in aliases:
+                if parsed.get(alias) not in (None, "", []):
+                    parsed[canonical] = parsed[alias]
+                    break
+    if isinstance(parsed.get("rebalance"), dict) and not parsed.get("rebalance_reason"):
+        parsed["rebalance_reason"] = str(parsed["rebalance"].get("reason") or "")
+    if not parsed.get("amount_czk") and parsed.get("target_amount_czk"):
+        parsed["amount_czk"] = parsed["target_amount_czk"]
+    # REBALANCE without a buy leg is a cash-freeing trim, not a BUY.
+    if str(parsed.get("action") or "").strip().upper() in ("REBALANCE", "REBALANCING") \
+            and not parsed.get("amount_czk"):
+        parsed["action"] = "HOLD"
     return parsed
 
 
@@ -1401,6 +1594,8 @@ def mandatory_advisor_reasons(
     held = {str(t).lower() for t in (held_tickers or set())}
     if decision.t212_ticker and decision.t212_ticker.lower() not in held:
         reasons.append("první nákup tohoto tickeru v sezóně")
+    if getattr(decision, "rebalance", None):
+        reasons.append("rebalancování (prodej slabší pozice pro tento nákup)")
     return reasons
 
 
@@ -1490,6 +1685,55 @@ def validate_grounding(
                     None,
                     f"Grounding mismatch for {decision.yf_ticker}: quoted {quoted} vs snapshot {auth_price} ({diff_pct:.2f}% > {tolerance_pct}%)",
                 )
+
+    # Patch 9 rebalance sell leg: same grounding as a SELL (held/tracked
+    # identity, snapshot price within tolerance), never the buy ticker.
+    rebalance = getattr(decision, "rebalance", None)
+    if rebalance:
+        sell_yf = str(rebalance.get("sell_yf_ticker") or "").upper()
+        sell_t212 = str(rebalance.get("sell_t212_ticker") or "")
+        if decision.action == "BUY" and sell_t212 and \
+                sell_t212.lower() == decision.t212_ticker.lower():
+            return False, None, "Rebalance sell leg is the same ticker as the BUY"
+        if not (rebalance.get("sell_all") or rebalance.get("sell_pct")
+                or rebalance.get("sell_amount_czk") or rebalance.get("sell_quantity")):
+            return False, None, (
+                "Rebalance sell leg lacks sell_pct/sell_amount_czk/"
+                "sell_quantity/sell_all"
+            )
+        held_by_lower = {h.lower(): h for h in (held_t212 or set())}
+        if sell_t212 and held_t212 is not None and sell_t212.lower() not in held_by_lower:
+            return False, None, (
+                f"Rebalance sell ticker '{sell_t212}' is not a held position"
+            )
+        if sell_t212 and sell_t212.lower() in held_by_lower:
+            rebalance["sell_t212_ticker"] = held_by_lower[sell_t212.lower()]
+        if sell_yf:
+            if sell_yf not in snapshots_by_yf:
+                return False, None, (
+                    f"Rebalance sell ticker '{sell_yf}' not present in "
+                    "authoritative snapshot"
+                )
+            expected = (whitelist_by_yf or {}).get(sell_yf) or \
+                snapshots_by_yf[sell_yf].get("t212_ticker")
+            if expected and sell_t212 and sell_t212.lower() != expected.lower():
+                return False, None, (
+                    f"Rebalance t212_ticker mismatch for {sell_yf}: "
+                    f"'{sell_t212}' vs tracked '{expected}'"
+                )
+            if expected and not sell_t212:
+                rebalance["sell_t212_ticker"] = expected
+            sell_price = rebalance.get("sell_price")
+            if sell_price:
+                auth = Decimal(str(snapshots_by_yf[sell_yf]["price"]))
+                quoted = Decimal(str(sell_price))
+                if auth > 0 and abs(quoted - auth) / auth * Decimal("100") > tolerance_pct:
+                    return False, None, (
+                        f"Grounding mismatch for rebalance sell {sell_yf}: "
+                        f"quoted {quoted} vs snapshot {auth}"
+                    )
+        elif not sell_t212:
+            return False, None, "Rebalance sell leg lacks a ticker"
 
     return True, decision, "ok"
 
@@ -3195,6 +3439,8 @@ class LLMRouter:
                 update={
                     "action": "HOLD",
                     "amount_czk": None,
+                    # Sell leg existed to fund this BUY; no BUY, no trim.
+                    "rebalance": None,
                     "journal_summary": (
                         f"BUY {decision.yf_ticker} zamítnut rizikovým prahem: confidence "
                         f"{decision.confidence:.2f} je pod minimem {risk_profile.min_buy_confidence:.2f} "
@@ -3373,6 +3619,7 @@ class LLMRouter:
                     ):
                         decision = decision.model_copy(update={
                             "action": "HOLD", "amount_czk": None,
+                            "rebalance": None,
                             "journal_summary": (
                                 "BUY po radě rádce zamítnut rizikovým "
                                 f"prahem {risk_profile.min_buy_confidence:.2f}. "

@@ -18,6 +18,7 @@ from app.agent_economics import parse_provider_usage
 from app.db.models import (
     MarketCache,
     OrderAuditLog,
+    VirtualPosition,
     QuotaUsageLog,
     TradeThesis,
     VirtualCashBalance,
@@ -200,11 +201,21 @@ async def test_buy_respects_cash_reserve_and_fx(db_session, seeded_season):
     season.max_risk_per_trade_pct = Decimal("100")
     season.loss_budget_czk = Decimal("1000")
     season.risk_appetite = "aggressive"
+    czk0 = (
+        await db_session.execute(
+            select(VirtualCashBalance).where(
+                VirtualCashBalance.season_id == season.id,
+                VirtualCashBalance.currency == "CZK",
+            )
+        )
+    ).scalar_one()
+    czk0.amount = Decimal("620")
     await db_session.commit()
     guard = T212Guard()
-    # 1000 CZK cash, reserve 50, FX 0.15 %: max amount ~948.58.
+    # Patch 9 cap is 60 % of budget (600); 620 CZK cash, reserve 50,
+    # FX 0.15 %: reserve max ~569.15 binds before the position cap.
     res = await guard.buy_czk(
-        db_session, season.id, "AAPL_US_EQ", Decimal("990"), "cyc-reserve",
+        db_session, season.id, "AAPL_US_EQ", Decimal("600"), "cyc-reserve",
         stop_loss=Decimal("185"), take_profit=Decimal("230"),
     )
     assert res.ok, res.detail
@@ -233,6 +244,17 @@ async def test_buy_blocked_when_reserve_leaves_below_min_trade(
         )
     ).scalar_one()
     czk.amount = Decimal("120")  # reserve 50 -> at most ~69.90 < min 100
+    # Held position keeps equity ~1000 so the patch-9 60 % position cap
+    # does not bind before the cash reserve this test isolates.
+    db_session.add(MarketCache(
+        yf_ticker="MSFT", price=Decimal("100"), prev_close=Decimal("100"),
+        currency="USD", is_regular_market_hours=True, fetched_at=utcnow(),
+    ))
+    db_session.add(VirtualPosition(
+        season_id=season.id, t212_ticker="MSFT_US_EQ", yf_ticker="MSFT",
+        quantity=Decimal("0.44"), avg_entry_price=Decimal("100"),
+        currency="USD", stop_loss=Decimal("95"),
+    ))
     season.max_position_pct = Decimal("100")
     season.max_sector_pct = Decimal("100")
     season.max_currency_pct = Decimal("100")

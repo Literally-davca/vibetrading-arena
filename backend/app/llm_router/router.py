@@ -665,13 +665,14 @@ class AgentDecisionSchema(BaseModel):
                 continue
             if isinstance(item, str):
                 if item.strip():
-                    coerced.append({"ticker": item.strip().upper(), "reason": ""})
+                    # T212 tickers are case-sensitive (VWCEd_EQ); never uppercase.
+                    coerced.append({"ticker": item.strip(), "reason": ""})
                 continue
             if isinstance(item, dict):
                 ticker = ""
                 for alias in ("ticker", "t212_ticker", "yf_ticker", "symbol", "name"):
                     if item.get(alias):
-                        ticker = str(item[alias]).strip().upper()
+                        ticker = str(item[alias]).strip()
                         break
                 reason = ""
                 for alias in ("reason", "why", "note", "důvod", "duvod"):

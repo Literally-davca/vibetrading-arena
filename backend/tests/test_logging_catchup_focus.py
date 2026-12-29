@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import logging
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
@@ -297,13 +297,28 @@ async def test_stale_running_wakeup_is_recovered_for_catch_up(db_session, seeded
     assert "[attempt=1]" in wakeup.context_note
 
 
+@pytest.mark.parametrize(
+    "now,watchdog_arms",
+    [
+        # Wednesday: watchdog arms the next routine check after the catch-up.
+        (datetime(2026, 12, 23, 15, 0, tzinfo=timezone.utc), True),
+        # Saturday/Sunday: watchdog is weekday-only by design (see
+        # test_watchdog_wakes_silent_season_on_weekday_only), so the tick
+        # must not add a third row. Pinning the clock keeps this test
+        # deterministic on any day CI runs — Checks #5 failed on a Sunday
+        # because the test read the wall clock and expected the weekday row.
+        (datetime(2026, 12, 26, 15, 0, tzinfo=timezone.utc), False),
+        (datetime(2026, 12, 27, 15, 0, tzinfo=timezone.utc), False),
+    ],
+    ids=["weekday", "saturday", "sunday"],
+)
 @pytest.mark.asyncio
 async def test_scheduler_coalesces_missed_wakeups_into_one_catch_up(
-    db_session, seeded_season, monkeypatch
+    db_session, seeded_season, monkeypatch, now, watchdog_arms
 ):
     user, season = seeded_season
     season.bootstrap_completed = True
-    now = utcnow()
+    monkeypatch.setattr(scheduler_engine, "utcnow", lambda: now)
     wakeups = [
         ScheduledWakeup(
             user_id=user.id,
@@ -356,7 +371,13 @@ async def test_scheduler_coalesces_missed_wakeups_into_one_catch_up(
         .all()
     )
     assert [row.status for row in rows[:2]] == ["superseded", "executed"]
-    assert rows[2].status == "pending"  # watchdog keeps the next routine check armed
+    if watchdog_arms:
+        assert len(rows) == 3
+        # Watchdog keeps the next routine check armed on a weekday.
+        assert rows[2].status == "pending"
+        assert "Watchdog" in rows[2].context_note
+    else:
+        assert len(rows) == 2  # weekend: watchdog stays silent
 
 
 @pytest.mark.asyncio

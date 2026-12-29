@@ -411,6 +411,7 @@ async def test_devil_advocate_uses_its_own_provider(db_session, seeded_season):
         {
             "decision": {"primary": {"provider": "nvidia", "model": ""}},
             "devil_advocate": {"primary": {"provider": "groq", "model": ""}},
+            "advisor": {"primary": {"provider": "groq", "model": ""}},
         },
     )
     calls: list[str] = []
@@ -419,6 +420,15 @@ async def test_devil_advocate_uses_its_own_provider(db_session, seeded_season):
         calls.append(provider)
         if "ĎÁBLOVA ADVOKÁTA" in sys_p:
             return True, json.dumps(REVIEW), f"{provider}-model"
+        if "nestranný rádce" in sys_p:
+            # Patch 8: this BUY (>=25 % budget, first purchase) makes
+            # the advisor mandatory; groq is the different model.
+            return True, json.dumps({
+                "stance": "caution", "recommendation": "Menší pozice.",
+                "reason": "Koncentrace.", "confidence": 0.6,
+                "risks": ["FX"], "alternatives": ["Čekat"],
+                "what_would_change_mind": "Pokles ceny",
+            }), f"{provider}-model"
         return True, json.dumps(BUY), f"{provider}-model"
 
     res = await LLMRouter().execute_agent_decision(
@@ -429,7 +439,10 @@ async def test_devil_advocate_uses_its_own_provider(db_session, seeded_season):
     assert res.ok and res.provider == "nvidia"
     assert res.devil_provider == "groq"
     assert res.devil_advocate is not None and res.devil_advocate.approve_trade is True
-    assert calls == ["nvidia", "groq"]
+    # decision, mandatory advisor (groq), revision, devil (groq)
+    assert calls == ["nvidia", "groq", "nvidia", "groq"]
+    assert res.advisor is not None and res.advisor["status"] == "advised"
+    assert res.advisor["mandatory_reasons"]
 
 
 @pytest.mark.asyncio

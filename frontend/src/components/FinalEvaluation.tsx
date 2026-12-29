@@ -61,7 +61,17 @@ export function FinalEvaluationPanel({ seasonId }: { seasonId: string }) {
       theses.avg_alpha_pct != null ? `${theses.avg_alpha_pct} %` : "—",
     ],
     ["Objednávky", String(orders.total ?? 0)],
+    [
+      "Plánované kontroly",
+      `${m.wakeups?.total ?? 0} (zrušeno ${m.wakeups?.cancelled ?? 0})`,
+    ],
     ["FX poplatky", `${orders.fx_fees_czk ?? 0} Kč`],
+    [
+      "Brier (kalibrace)",
+      theses.avg_brier != null
+        ? `${theses.avg_brier} (${theses.brier_count ?? 0} tezí)`
+        : "—",
+    ],
     ["Otevřené pozice", String((m.open_positions || []).length)],
     [
       "Cena běhů modelů",

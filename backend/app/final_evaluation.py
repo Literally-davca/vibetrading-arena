@@ -17,11 +17,12 @@ from datetime import timezone
 from decimal import Decimal
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
     AgentRun,
+    MarketCache,
     ArenaSeason,
     Monitor,
     OrderAuditLog,
@@ -73,6 +74,84 @@ def _counter_dict(counter: Counter) -> dict[str, int]:
     return {str(k): int(v) for k, v in counter.most_common()}
 
 
+TRADE_ACTIONS = ("BUY", "SELL", "AUTO_SL", "AUTO_TP")
+
+
+async def evaluate_open_theses_at_season_end(
+    db: AsyncSession, season: ArenaSeason
+) -> int:
+    """Close every still-open thesis at the season-end price (patch 8).
+
+    Season 1 ended with 27 OPEN theses and avg_brier null because only
+    TP/SL/TIME_EXPIRED counted. At finish, each thesis with a ticker and
+    entry price is judged against the latest cached price: BUY wins if
+    price rose, SELL if it fell, HOLD if the price did not run away
+    (> +1 % would have been a missed move). Outcome SEASON_END with a
+    Brier score; theses without price data stay OPEN and are named in
+    metrics, never invented.
+    """
+    rows = list(
+        (
+            await db.execute(
+                select(TradeThesis, ThesisEvaluation)
+                .outerjoin(
+                    ThesisEvaluation, ThesisEvaluation.thesis_id == TradeThesis.id
+                )
+                .where(TradeThesis.season_id == season.id)
+            )
+        ).all()
+    )
+    tickers = {th.yf_ticker for th, _ in rows if th.yf_ticker}
+    prices: dict[str, Decimal] = {}
+    if tickers:
+        for row in (
+            await db.execute(
+                select(MarketCache).where(MarketCache.yf_ticker.in_(tickers))
+            )
+        ).scalars().all():
+            if row.price is not None and Decimal(row.price) > 0:
+                prices[row.yf_ticker] = Decimal(row.price)
+    evaluated = 0
+    for thesis, ev in rows:
+        if (thesis.grounding_status or "") == "hard_fail":
+            continue
+        if ev is not None and ev.triple_barrier_outcome in (
+            "TP", "SL", "TIME_EXPIRED", "SEASON_END",
+        ):
+            continue
+        entry = Decimal(thesis.entry_price or 0)
+        price = prices.get(thesis.yf_ticker or "")
+        if entry <= 0 or price is None:
+            continue
+        move_pct = ((price - entry) / entry * Decimal("100")).quantize(
+            Decimal("0.0001")
+        )
+        action = (thesis.action or "HOLD").upper()
+        if action == "BUY":
+            realized, success = move_pct, move_pct > 0
+        elif action == "SELL":
+            realized, success = -move_pct, move_pct < 0
+        else:  # HOLD: waiting was right unless the price ran away up
+            realized, success = move_pct, move_pct <= Decimal("1")
+        confidence = Decimal(thesis.confidence or Decimal("0.5"))
+        brier = ((confidence - (Decimal("1") if success else Decimal("0"))) ** 2).quantize(
+            Decimal("0.000001")
+        )
+        if ev is None:
+            ev = ThesisEvaluation(
+                thesis_id=thesis.id, triple_barrier_outcome="SEASON_END"
+            )
+            db.add(ev)
+        ev.triple_barrier_outcome = "SEASON_END"
+        ev.realized_return_pct = realized
+        ev.brier_score = brier
+        ev.evaluated_at = utcnow()
+        evaluated += 1
+    if evaluated:
+        await db.flush()
+    return evaluated
+
+
 async def collect_metrics(db: AsyncSession, season: ArenaSeason) -> dict[str, Any]:
     runs = list(
         (
@@ -93,7 +172,7 @@ async def collect_metrics(db: AsyncSession, season: ArenaSeason) -> dict[str, An
             )
         ).all()
     )
-    orders = list(
+    audit_rows = list(
         (
             await db.execute(
                 select(OrderAuditLog)
@@ -102,6 +181,24 @@ async def collect_metrics(db: AsyncSession, season: ArenaSeason) -> dict[str, An
             )
         ).scalars().all()
     )
+    # Patch 8: scheduled wakeups (and blacklist/track proposals) are
+    # audit events, not trade orders. Season 1 counted a cancelled
+    # wakeup in orders.total/rejected next to 2 real BUYs.
+    orders = [o for o in audit_rows if (o.action or "") in TRADE_ACTIONS]
+    wakeup_rows = [o for o in audit_rows if (o.action or "") == "WAKEUP"]
+    other_audit = [
+        o for o in audit_rows
+        if (o.action or "") not in TRADE_ACTIONS and (o.action or "") != "WAKEUP"
+    ]
+    # Legacy hard-fail HOLD theses (pre-patch-8) are failed runs, not
+    # theses; exclude them so runs/theses actions agree.
+    hard_fail_theses = sum(
+        1 for th, _ in theses_rows if (th.grounding_status or "") == "hard_fail"
+    )
+    theses_rows = [
+        (th, ev) for th, ev in theses_rows
+        if (th.grounding_status or "") != "hard_fail"
+    ]
     positions = list(
         (
             await db.execute(
@@ -187,11 +284,29 @@ async def collect_metrics(db: AsyncSession, season: ArenaSeason) -> dict[str, An
         if str(o.status_code) not in ("200", "OK", "ok")
     ]
 
+    # Legacy telemetry (pre-patch-6) has season_id NULL; attribute this
+    # user's unassigned calls inside the season window so agy telemetry
+    # does not read 0 calls/tokens for real runs (patch 8).
+    _window_start = season.started_at
+    if _window_start is not None and _window_start.tzinfo is None:
+        _window_start = _window_start.replace(tzinfo=timezone.utc)
+    _window_end = season.ends_at or utcnow()
+    if _window_end.tzinfo is None:
+        _window_end = _window_end.replace(tzinfo=timezone.utc)
+    _legacy = or_(
+        QuotaUsageLog.season_id == season.id,
+        (
+            QuotaUsageLog.season_id.is_(None)
+            & (QuotaUsageLog.user_id == season.user_id)
+            & (QuotaUsageLog.created_at >= _window_start)
+            & (QuotaUsageLog.created_at <= _window_end)
+        ) if _window_start is not None else QuotaUsageLog.season_id == season.id,
+    )
     cost_rows = list(
         (
             await db.execute(
                 select(QuotaUsageLog)
-                .where(QuotaUsageLog.season_id == season.id)
+                .where(_legacy)
                 .order_by(QuotaUsageLog.created_at.asc())
             )
         ).scalars().all()
@@ -276,6 +391,9 @@ async def collect_metrics(db: AsyncSession, season: ArenaSeason) -> dict[str, An
             "best": _trade_ref(best),
             "worst": _trade_ref(worst),
             "strategies": _counter_dict(Counter(th.strategy for th, _ in theses_rows)),
+            "hard_fail_theses_excluded": hard_fail_theses,
+            "brier_count": len(briers),
+            "open_without_price": outcomes.get("OPEN", 0),
         },
         "orders": {
             "total": len(orders),
@@ -283,6 +401,17 @@ async def collect_metrics(db: AsyncSession, season: ArenaSeason) -> dict[str, An
             "by_action": _counter_dict(Counter(o.action for o in orders)),
             "fx_fees_czk": round(sum(_f(o.fx_fee_czk) for o in orders), 2),
             "rejected": rejected[:20],
+        },
+        "wakeups": {
+            "total": len(wakeup_rows),
+            "by_status": _counter_dict(Counter(o.status_code for o in wakeup_rows)),
+            "cancelled": sum(
+                1 for o in wakeup_rows if o.status_code == "WAKEUP_CANCELLED"
+            ),
+        },
+        "other_audit": {
+            "total": len(other_audit),
+            "by_action": _counter_dict(Counter(o.action for o in other_audit)),
         },
         "open_positions": [
             {
@@ -634,6 +763,7 @@ async def finish_season(
     for wakeup in wakeups:
         wakeup.status = "cancelled"
 
+    await evaluate_open_theses_at_season_end(db, season)
     lessons = await generate_post_mortem_lessons(db, season)
     season.post_mortem_lessons = lessons
 
@@ -753,6 +883,10 @@ def evaluation_markdown(season: ArenaSeason, evaluation: SeasonFinalEvaluation) 
         f"- **Teze:** {theses.get('total', 0)} (výsledky {theses.get('outcomes', {})})",
         f"- **Objednávky:** {orders.get('total', 0)}, FX poplatky "
         f"{orders.get('fx_fees_czk', 0)} Kč",
+        f"- **Plánované kontroly (wakeup):** "
+        f"{(m.get('wakeups') or {}).get('total', 0)} "
+        f"(zrušeno {(m.get('wakeups') or {}).get('cancelled', 0)}; "
+        "nepočítají se mezi objednávky)",
         "",
         "## Souhrn",
         "",

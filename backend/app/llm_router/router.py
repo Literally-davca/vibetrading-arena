@@ -8,7 +8,7 @@ import re
 import socket
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Callable, Awaitable, Literal
 from urllib.parse import urlsplit
@@ -37,7 +37,14 @@ from app.db.models import (
 )
 from app.notifications.dispatcher import send_notification
 from app.observability import log_event, record_event, text_fingerprint
-from app.risk_policy import RiskProfile, derive_risk_profile, profile_for
+from app.risk_policy import (
+    CASH_RESERVE_FRACTION,
+    FX_FEE_RATE,
+    RiskProfile,
+    derive_risk_profile,
+    profile_for,
+    tp_sl_band,
+)
 from app.prompts.builder import DEFAULT_DEVIL_ADVOCATE_PROMPT_V1
 from app.agent_economics import parse_provider_usage, usd_czk_rate
 
@@ -691,7 +698,10 @@ Sledované tickery: co není na blacklistu arény, smíš si sám přidat do sle
 Další kontrolu plánuj jen jako objekt v wakeups_to_schedule, například:
 {"run_at_utc":"2026-12-23T14:30:00Z","focus":"Zkontrolovat, zda AAPL po otevření US trhu drží nad SMA20 a zda se změnilo riziko pozice.","context_note":"Po otevření US trhu","priority":"routine"}
 focus je volitelné hlavní zaměření příští kontroly. Příští běh se na něj zaměří primárně, ale stále musí zkontrolovat celé portfolio a rizika; focus tedy není jediný úkol. Neplánuj kontrolu do minulosti.
-Nestranného rádce (jiný model, vlastní podklady, kritika a alternativy) si smíš dobrovolně vyvolat polem advisor_request, například {"question":"Je nákup AAPL teď obhajitelný, nebo je lepší čekat/alternativa?"}; nemusíš. Rádce nerozhoduje — po jeho radě dostaneš šanci rozhodnutí potvrdit nebo změnit a konečné rozhodnutí je tvoje.
+Ticker přepisuj ZNAK PO ZNAKU včetně velikosti písmen přesně tak, jak je v MARKET SNAPSHOTS / sledovaných tickerech (např. t212_ticker "VWCEd_EQ", nikdy "VWCED_EQ"); yf_ticker a t212_ticker nikdy neupravuj na velká písmena ani neodvozuj z názvu. Když si nejsi jistý přesným tvarem, vrať HOLD.
+Nestranného rádce (jiný model, vlastní podklady, kritika a alternativy) vyvoláš polem advisor_request, například {"question":"Je nákup AAPL teď obhajitelný, nebo je lepší čekat/alternativa?"}. POVINNĚ ho vyvolej, když navrhuješ BUY a platí aspoň jedno: částka >= 25 % počátečního rozpočtu sezóny; jistota >= 0.80 (riziko přeceňení) nebo těsně nad minimem pro nákup; instrument není v CZK (FX poplatek); po nákupu by v hotovosti zbylo méně než 5 % počátečního rozpočtu; nebo jde o první nákup tohoto tickeru v sezóně. V ostatních případech je dobrovolný. Když povinného rádce nevyvoláš, kód ho vyvolá sám. Rádce nerozhoduje — po jeho radě dostaneš šanci rozhodnutí potvrdit nebo změnit a konečné rozhodnutí je tvoje.
+Před BUY vždy započítej FX poplatek 0,15 % z částky při nákupu v jiné měně než CZK (a znovu při prodeji) a nech v hotovosti rezervu aspoň 5 % počátečního rozpočtu sezóny; nákup, který rezervu poruší, guard zmenší nebo zamítne. Malý nákup, jehož očekávaný zisk FX poplatky spolknou, nedělej.
+TP/SL nastav podle zbývající délky sezóny a horizon_days (konkrétní pásmo je v kontextu běhu); bariéry mimo pásmo kód přitáhne do pásma.
 Úpravu vlastního systémového promptu smíš jen NAVRHNOUT přes prompt_proposal, například {"reason":"proč","suggested_change":"konkrétní změna"}; návrh se uplatní až po schválení uživatelem, nikdy sám. Bez konkrétního důvodu nech prompt_proposal null."""
 
 
@@ -1299,6 +1309,99 @@ def parse_advisor(raw: str) -> AdvisorSchema:
         {k: normalized[k] for k in AdvisorSchema.model_fields
          if k in normalized}
     )
+
+
+def season_days_left(season: Any, horizon_days: int | None = None) -> int:
+    """Days the barriers have to be hit: min(season left, horizon)."""
+    days = int(getattr(season, "duration_days", 0) or 0) or 30
+    ends_at = getattr(season, "ends_at", None)
+    if ends_at is not None:
+        if ends_at.tzinfo is None:
+            ends_at = ends_at.replace(tzinfo=timezone.utc)
+        days = max(1, (ends_at - datetime.now(timezone.utc)).days + 1)
+    if horizon_days:
+        days = min(days, int(horizon_days))
+    return max(1, days)
+
+
+def adjust_tp_sl_to_band(
+    decision: "AgentDecisionSchema", season: Any
+) -> tuple["AgentDecisionSchema", str]:
+    """Clamp BUY TP/SL into the band for the remaining season length.
+
+    Season 1 set barriers a short season could never reach (0 TP, 0 SL
+    of 27 theses). Only distances are clamped; direction/entry stay the
+    agent's. Returns (decision, note) with note empty when unchanged.
+    """
+    if decision.action != "BUY" or not decision.entry_price:
+        return decision, ""
+    entry = Decimal(str(decision.entry_price))
+    if entry <= 0:
+        return decision, ""
+    days = season_days_left(season, decision.horizon_days)
+    sl_min, sl_max, tp_min, tp_max = tp_sl_band(days)
+    updates: dict[str, Any] = {}
+    notes: list[str] = []
+    if decision.stop_loss:
+        sl = Decimal(str(decision.stop_loss))
+        dist = (entry - sl) / entry * Decimal("100")
+        if dist > sl_max:
+            updates["stop_loss"] = float(entry * (1 - sl_max / 100))
+            notes.append(f"SL {dist:.1f} % -> {sl_max} %")
+        elif 0 < dist < sl_min:
+            updates["stop_loss"] = float(entry * (1 - sl_min / 100))
+            notes.append(f"SL {dist:.1f} % -> {sl_min} %")
+    if decision.take_profit:
+        tp = Decimal(str(decision.take_profit))
+        dist = (tp - entry) / entry * Decimal("100")
+        if dist > tp_max:
+            updates["take_profit"] = float(entry * (1 + tp_max / 100))
+            notes.append(f"TP {dist:.1f} % -> {tp_max} %")
+        elif 0 < dist < tp_min:
+            updates["take_profit"] = float(entry * (1 + tp_min / 100))
+            notes.append(f"TP {dist:.1f} % -> {tp_min} %")
+    if not updates:
+        return decision, ""
+    note = (
+        f"TP/SL přitaženo do pásma pro {days} dní do konce sezóny/horizontu "
+        f"({'; '.join(notes)})."
+    )
+    return decision.model_copy(update=updates), note
+
+
+def mandatory_advisor_reasons(
+    decision: "AgentDecisionSchema",
+    season: Any,
+    snapshot: dict[str, Any] | None,
+    risk_profile: RiskProfile,
+    *,
+    held_tickers: set[str] | None = None,
+) -> list[str]:
+    """When the impartial advisor MUST be consulted (patch 8).
+
+    Season 1 never invoked it (0/27 runs). The agent is told the same
+    rules in the contract; code enforces them so a forgotten
+    advisor_request cannot skip the second opinion on a big/foreign/
+    overconfident first buy.
+    """
+    if decision.action != "BUY":
+        return []
+    reasons: list[str] = []
+    initial = Decimal(str(getattr(season, "initial_budget_czk", 0) or 0))
+    amount = Decimal(str(decision.amount_czk or 0))
+    if initial > 0 and amount >= initial * Decimal("0.25"):
+        reasons.append("částka >= 25 % počátečního rozpočtu")
+    if decision.confidence >= 0.80:
+        reasons.append("jistota >= 0.80 (riziko přeceňení)")
+    elif decision.confidence < risk_profile.min_buy_confidence + 0.10:
+        reasons.append("jistota těsně nad minimem pro nákup")
+    currency = str((snapshot or {}).get("currency") or "").upper()
+    if currency and currency != "CZK":
+        reasons.append(f"instrument v {currency} (FX poplatek)")
+    held = {str(t).lower() for t in (held_tickers or set())}
+    if decision.t212_ticker and decision.t212_ticker.lower() not in held:
+        reasons.append("první nákup tohoto tickeru v sezóně")
+    return reasons
 
 
 def validate_grounding(
@@ -2886,12 +2989,20 @@ class LLMRouter:
                 kept = []
                 for c in candidates:
                     cand_model = c["model"] or provider_info[c["provider"]]["model"]
+                    cand_l = (cand_model or "").strip().lower()
+                    ex_l = (ex_model or "").strip().lower()
+                    # Generic routers (openrouter/free, agy-default) do
+                    # not name a concrete model, so same provider cannot
+                    # prove a different model: treat as same (patch 8).
+                    generic = (
+                        cand_l in ("openrouter/free", "agy-default")
+                        or ex_l in ("openrouter/free", "agy-default")
+                        or cand_l.endswith("/free") or ex_l.endswith("/free")
+                    )
                     same = (
                         c["provider"] == ex_provider
-                        and (
-                            not cand_model or not ex_model
-                            or cand_model.strip().lower() == ex_model.strip().lower()
-                        )
+                        and (generic or not cand_model or not ex_model
+                             or cand_l == ex_l)
                     )
                     if same:
                         record(
@@ -2976,7 +3087,12 @@ class LLMRouter:
             retry_prompt = (
                 f"{context_prompt}\n\n[GROUNDING GATE ERROR — OPRAV SVŮJ JSON VÝSTUP]\n"
                 f"Předchozí výstup selhal na validaci: {notes}\n"
-                "Použij přesná čísla z MARKET SNAPSHOTS a vrať validní JSON. "
+                "Oprav POUZE pole uvedená v chybové hlášce a ostatní rozhodnutí "
+                "nech stejné. Když hláška uvádí přesný ticker (např. "
+                "\"tracked instrument is 'VWCEd_EQ'\"), zkopíruj ho do "
+                "t212_ticker ZNAK PO ZNAKU včetně velikosti písmen — nikdy ho "
+                "nepřepisuj na velká písmena. Cenu přepiš přesně ze snapshotu. "
+                "Když přesný tvar neumíš zaručit, vrať HOLD. "
                 "Zkrať odpověď, ať není useknutá.\n" + DECISION_JSON_CONTRACT
             )
             # Grounding retry is the same action (decision), same chain.
@@ -3009,24 +3125,10 @@ class LLMRouter:
             else:
                 grounding_status = GroundingStatus.HARD_FAIL.value
                 notes = f"Attempt 1: {notes} | Attempt 2: {notes2}"
-                if not dry_run:
-                    db.add(
-                        TradeThesis(
-                            user_id=season.user_id,
-                            season_id=season.id,
-                            t212_ticker="",
-                            yf_ticker="",
-                            action="HOLD",
-                            executed=False,
-                            entry_price=Decimal("0"),
-                            provider=provider,
-                            model_used=model_used,
-                            prompt_version_tag=prompt_version_tag,
-                            grounding_status=GroundingStatus.HARD_FAIL.value,
-                            grounding_notes=notes,
-                        )
-                    )
-                    await db.commit()
+                # Patch 8: a hard fail is a failed run, not a HOLD
+                # thesis. Season 1 stored 9 synthetic HOLD theses, so
+                # runs (HOLD 15 / NONE 9) and theses (HOLD 24) disagreed
+                # and calibration statistics were polluted.
                 record(
                     "MODEL_PIPELINE_FINISHED",
                     "hard_fail",
@@ -3102,12 +3204,52 @@ class LLMRouter:
                 }
             )
 
+        # TP/SL band for the remaining season length (patch 8).
+        decision, tp_sl_note = adjust_tp_sl_to_band(decision, season)
+        if tp_sl_note:
+            record(
+                "TP_SL_ADJUSTED", "warning",
+                provider=provider, model=model_used or None,
+                action=decision.action,
+                yf_ticker=decision.yf_ticker or None,
+                detail=tp_sl_note,
+            )
+            notes = f"{notes} | {tp_sl_note}".strip(" |")
+
         # --- Impartial advisor (patch 6), at most once per run, only when
         # the agent voluntarily asks. Different model enforced in _invoke;
         # same market data as the agent but NOT the agent's reasoning;
         # advice only (no tools); the agent then confirms or revises its
         # decision and declares whether it followed the advice and why.
         advisor_record: dict[str, Any] | None = None
+        advisor_mandatory_reasons = mandatory_advisor_reasons(
+            decision, season,
+            snapshots_by_yf.get(decision.yf_ticker or ""),
+            risk_profile, held_tickers=held_t212,
+        )
+        if decision.advisor_request is None and advisor_mandatory_reasons:
+            record(
+                "ADVISOR_MANDATORY", "warning",
+                provider=provider, model=model_used or None,
+                action=decision.action,
+                yf_ticker=decision.yf_ticker or None,
+                detail=(
+                    "Povinná konzultace rádce (agent ji nevyvolal): "
+                    + "; ".join(advisor_mandatory_reasons)
+                ),
+            )
+            decision = decision.model_copy(update={
+                "advisor_request": {
+                    "question": (
+                        f"Je nákup {decision.yf_ticker} za "
+                        f"{decision.amount_czk} Kč teď obhajitelný? "
+                        "Povinná konzultace: "
+                        + "; ".join(advisor_mandatory_reasons)
+                        + ". Posuď i FX poplatky, hotovostní rezervu a TP/SL "
+                        "vzhledem ke zbývající délce sezóny."
+                    )
+                }
+            })
         if decision.advisor_request is not None:
             question = str(decision.advisor_request.get("question") or "")
             original = decision
@@ -3169,6 +3311,7 @@ class LLMRouter:
                     "agent_action_before": original.action,
                     "agent_action_after": original.action,
                     "followed": None,
+                    "mandatory_reasons": advisor_mandatory_reasons,
                 }
                 record(
                     "ADVISOR_SKIPPED", "warning",
@@ -3287,6 +3430,7 @@ class LLMRouter:
                         not followed and not follow_reason
                     ),
                     "second_request_dropped": second_request,
+                    "mandatory_reasons": advisor_mandatory_reasons,
                 }
                 record(
                     "ADVISOR_FOLLOWED" if followed else "ADVISOR_IGNORED",

@@ -9,7 +9,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from decimal import Decimal
 
 from app.db.models import ArenaSeason, BlacklistInstrument, PromptVersion, SurvivalJournal, WhitelistInstrument
-from app.risk_policy import LossBudgetState, risk_context_cs
+from app.risk_policy import (
+    CASH_RESERVE_FRACTION,
+    LossBudgetState,
+    risk_context_cs,
+    tp_sl_guidance_cs,
+)
 from app.strategy import strategy_prompt_cs
 
 DEFAULT_SYSTEM_PROMPT_V1 = """Jsi autonomní analytik a portfolio manažer v aplikaci VibeTrading Arena.
@@ -154,6 +159,36 @@ async def build_hygienic_context(
             remaining_czk=Decimal(str(hud.get("loss_budget_remaining_czk") or "0")),
         )
     parts.extend([risk_context_cs(season, budget_state, hud.get("risk_derivation")), ""])
+    # Season-1 checklist (patch 8), appended on every run regardless of
+    # the (possibly custom) system prompt: exact ticker spelling,
+    # mandatory advisor triggers, FX + cash reserve, TP/SL band.
+    from datetime import datetime, timezone
+
+    days_left = int(season.duration_days or 30)
+    if season.ends_at is not None:
+        ends = season.ends_at
+        if ends.tzinfo is None:
+            ends = ends.replace(tzinfo=timezone.utc)
+        days_left = max(1, (ends - datetime.now(timezone.utc)).days + 1)
+    reserve_czk = (
+        Decimal(str(season.initial_budget_czk or 0)) * CASH_RESERVE_FRACTION
+    ).quantize(Decimal("0.01"))
+    parts.extend([
+        "=== KONTROLNÍ SEZNAM PŘED ROZHODNUTÍM (sezóna 1) ===",
+        (
+            "1. Ticker přepiš znak po znaku včetně velikosti písmen ze "
+            "snapshotu/sledovaných tickerů (např. VWCEd_EQ, nikdy "
+            "VWCED_EQ); při nejistotě HOLD. "
+            "2. Rádce je povinný u BUY >= 25 % počátečního rozpočtu, "
+            "jistoty >= 0.80 nebo těsně nad minimem, instrumentu mimo CZK "
+            "a prvního nákupu tickeru v sezóně — jinak dobrovolný. "
+            f"3. FX poplatek 0,15 % při nákupu i prodeji mimo CZK; v "
+            f"hotovosti nech rezervu aspoň {reserve_czk} Kč (5 % "
+            "počátečního rozpočtu), guard jinak nákup zmenší/zamítne. "
+            f"4. {tp_sl_guidance_cs(days_left)}"
+        ),
+        "",
+    ])
     # Model-run cost goal (patch 6): separate report item, never deducted
     # from cash. Numbers come from the HUD the scheduler computed.
     if hud.get("model_cost_known_czk") is not None:

@@ -30,6 +30,7 @@ from app.db.models import (
 from app.market_data.worker import get_fx_rate_to_czk, is_price_stale
 from app.notifications.dispatcher import send_notification
 from app.risk_policy import (
+    CASH_RESERVE_FRACTION,
     LossBudgetState,
     default_stop_loss,
     derive_risk_profile,
@@ -45,7 +46,7 @@ from app.t212_guard.client import T212ApiError, Trading212Client
 logger = logging.getLogger(__name__)
 
 SAFETY_BUFFER_PCT = Decimal("0.02")  # 2% safety buffer on BUY CZK -> quantity
-FX_FEE_RATE = Decimal("0.0015")      # Trading 212 0.15% FX fee
+FX_FEE_RATE = Decimal("0.0015")      # Trading 212 0.15% FX fee (risk_policy.FX_FEE_RATE)
 
 # Remote (T212) order statuses. Settlement happens ONLY for FILLED
 # (partial fills settle the filledQuantity). REJECTED/CANCELLED never
@@ -685,14 +686,46 @@ class T212Guard:
                 await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
                 return GuardResult(False, "403", msg)
             available_czk = Decimal(czk_pocket.amount) - Decimal(czk_pocket.reserved_amount)
-            if amount_czk > available_czk:
-                msg = f"Insufficient free CZK balance ({available_czk:.2f} < {amount_czk:.2f})"
-                await self._audit(db, season, "BUY", "403", msg, t212_ticker, client_cycle_id)
-                return GuardResult(False, "403", msg)
+            # Patch 8 (season-1 lesson): the FX fee is part of the cash
+            # needed, and a BUY must leave a cash reserve of 5 % of the
+            # initial budget. Resize down to what fits (like the loss
+            # budget), reject by name when even min_trade does not fit.
+            fx_rate_fee = FX_FEE_RATE if instrument.currency != "CZK" else Decimal("0")
+            cash_reserve_czk = (
+                Decimal(season.initial_budget_czk or 0) * CASH_RESERVE_FRACTION
+            ).quantize(Decimal("0.01"))
+            spendable_czk = available_czk - cash_reserve_czk
+            max_amount_czk = (spendable_czk / (Decimal("1") + fx_rate_fee)).quantize(
+                Decimal("0.01"), rounding=ROUND_DOWN
+            )
+            if amount_czk > max_amount_czk:
+                if max_amount_czk < Decimal(season.min_trade_czk):
+                    msg = (
+                        f"Cash reserve: free CZK {available_czk:.2f}, required "
+                        f"reserve {cash_reserve_czk:.2f} CZK (5 % of initial "
+                        f"budget) plus FX fee leaves at most "
+                        f"{max(max_amount_czk, Decimal('0')):.2f} CZK, below "
+                        f"min_trade_czk ({season.min_trade_czk} CZK); BUY blocked "
+                        "until cash is freed (sell) or the season budget grows"
+                    )
+                    await self._audit(db, season, "BUY", "CASH_RESERVE", msg, t212_ticker, client_cycle_id)
+                    return GuardResult(False, "CASH_RESERVE", msg)
+                await self._audit(
+                    db, season, "BUY", "CASH_RESERVE_RESIZED",
+                    (
+                        f"Order resized {amount_czk} -> {max_amount_czk} CZK so "
+                        f"cash reserve {cash_reserve_czk} CZK (5 % of initial "
+                        "budget) and the FX fee stay covered"
+                    ),
+                    t212_ticker, client_cycle_id, commit_if_rejected=False,
+                )
+                amount_czk = max_amount_czk
             spend_pocket = czk_pocket
             spend_currency = "CZK"
-            reserve_amount = amount_czk
             fx_fee_czk = (amount_czk * FX_FEE_RATE).quantize(Decimal("0.01")) if instrument.currency != "CZK" else Decimal("0")
+            # Reserve amount + FX fee so a parallel buy cannot spend the
+            # fee portion and break the cash reserve.
+            reserve_amount = amount_czk + fx_fee_czk
 
         # Apply 2% safety buffer when sizing quantity from CZK
         effective_czk = amount_czk * (Decimal("1") - SAFETY_BUFFER_PCT)

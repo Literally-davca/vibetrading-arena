@@ -31,6 +31,42 @@ from typing import Any
 # budget (200 CZK on the usual 1000 CZK season).
 DEFAULT_LOSS_BUDGET_FRACTION = Decimal("0.20")
 
+# Season-1 lesson (patch 8): two buys left 18.51 CZK of 1000 CZK in cash
+# and FX fees ate a large share of the profit. A BUY must leave at
+# least this fraction of the initial budget in cash (guard-enforced,
+# prompt-explained), so the agent can always react / pay fees.
+CASH_RESERVE_FRACTION = Decimal("0.05")
+# Trading 212 FX fee on currency conversion (guard uses the same rate).
+FX_FEE_RATE = Decimal("0.0015")
+
+
+def tp_sl_band(days_left: int) -> tuple[Decimal, Decimal, Decimal, Decimal]:
+    """(sl_min_pct, sl_max_pct, tp_min_pct, tp_max_pct) for the time left.
+
+    Season 1 (8 planned days) set TP/SL so wide that 0 of 27 theses hit
+    either barrier. Bands scale with the remaining season/horizon so a
+    short season cannot park barriers it will never reach, while a long
+    season is not forced into noise-tight stops.
+    """
+    if days_left <= 7:
+        return Decimal("2"), Decimal("4"), Decimal("3"), Decimal("6")
+    if days_left <= 14:
+        return Decimal("3"), Decimal("5"), Decimal("5"), Decimal("9")
+    if days_left <= 30:
+        return Decimal("4"), Decimal("7"), Decimal("7"), Decimal("12")
+    return Decimal("5"), Decimal("10"), Decimal("10"), Decimal("20")
+
+
+def tp_sl_guidance_cs(days_left: int) -> str:
+    sl_min, sl_max, tp_min, tp_max = tp_sl_band(days_left)
+    return (
+        f"TP/SL podle zbývající délky sezóny ({days_left} dní): stop-loss "
+        f"{sl_min}–{sl_max} % pod vstupem, take-profit {tp_min}–{tp_max} % "
+        "nad vstupem (zohledni ATR/volatilitu snapshotu uvnitř pásma). "
+        "Širší bariéry kód přitáhne do pásma — v sezóně 1 (8 dní) široké "
+        "TP/SL znamenaly 0 zásahů z 27 tezí."
+    )
+
 RISK_APPETITES = ("conservative", "balanced", "aggressive")
 RISK_SETTINGS = ("auto",) + RISK_APPETITES
 

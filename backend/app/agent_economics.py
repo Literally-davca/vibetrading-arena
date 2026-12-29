@@ -101,15 +101,35 @@ def parse_provider_usage(
     """
     provider = (provider or "").strip().lower()
     root = data if isinstance(data, dict) else {}
-    usage = root.get("usage") if isinstance(root.get("usage"), dict) else root
-    if not isinstance(usage, dict):
-        usage = {}
+    # Usage containers seen in the wild (patch 8): OpenAI/Anthropic
+    # "usage", Gemini "usageMetadata", agy envelope variants
+    # "token_usage"/"stats", or the usage dict itself.
+    usage: dict[str, Any] = {}
+    for key in ("usage", "usageMetadata", "usage_metadata", "token_usage", "stats"):
+        if isinstance(root.get(key), dict):
+            usage = root[key]
+            break
+    if not usage:
+        usage = root
 
-    prompt_tokens = _int(usage.get("prompt_tokens", usage.get("input_tokens")))
-    completion_tokens = _int(
-        usage.get("completion_tokens", usage.get("output_tokens"))
+    def _tok(*keys: str) -> int | None:
+        for key in keys:
+            value = _int(usage.get(key))
+            if value is not None:
+                return value
+        return None
+
+    prompt_tokens = _tok(
+        "prompt_tokens", "input_tokens", "promptTokens", "inputTokens",
+        "prompt_token_count", "input_token_count", "promptTokenCount",
     )
-    total_tokens = _int(usage.get("total_tokens"))
+    completion_tokens = _tok(
+        "completion_tokens", "output_tokens", "completionTokens",
+        "outputTokens", "candidates_token_count", "output_token_count", "candidatesTokenCount",
+    )
+    total_tokens = _tok(
+        "total_tokens", "totalTokens", "total_token_count", "totalTokenCount", "tokens",
+    )
     if total_tokens is None and prompt_tokens is not None and completion_tokens is not None:
         total_tokens = prompt_tokens + completion_tokens
 

@@ -74,9 +74,10 @@ async def test_buy_202_submitted_keeps_cash_reserved_for_reconciler(db_session, 
             )
         )
     ).scalar_one()
-    # Full 400 CZK remains reserved until reconciler settles actual fill
+    # Full 400 CZK + 0.60 CZK FX fee remains reserved until the
+    # reconciler settles the actual fill (patch 8).
     assert czk.amount == Decimal("1000.00")
-    assert czk.reserved_amount == Decimal("400.00")
+    assert czk.reserved_amount == Decimal("400.60")
 
     po = (
         await db_session.execute(select(PendingOrder).where(PendingOrder.client_cycle_id == "cyc-202-1"))

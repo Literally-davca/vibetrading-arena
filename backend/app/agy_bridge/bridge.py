@@ -441,6 +441,13 @@ async def run_agy_headless(
         stdin_text=prompt,
     )
     if code != 0:
+        if usage_sink is not None:
+            # The call happened and burned quota even though it failed;
+            # record it (tokens unknown, price quota-included) so the
+            # telemetry never shows 0 calls for real runs (patch 8).
+            from app.agent_economics import parse_provider_usage
+
+            usage_sink.append(parse_provider_usage("agy", "agy-default", {}))
         return False, "", stderr.strip() or f"agy exited with {code}"
     if usage_sink is not None:
         # Envelope usage (tokens) for the run-cost report; agy price is

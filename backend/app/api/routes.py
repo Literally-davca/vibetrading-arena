@@ -2890,15 +2890,14 @@ async def clone_agent(
 async def agents_comparison(
     user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
 ):
+    # Patch 10: history of ALL agents (active, paused, finished,
+    # kill-switched), not only the currently running ones, so the UI can
+    # filter active/inactive and compare across seasons. The clone limit
+    # still counts only active/paused agents (see clone_agent).
     seasons = (
         await db.execute(
             select(ArenaSeason)
-            .where(
-                ArenaSeason.user_id == user.id,
-                ArenaSeason.status.in_(
-                    [SeasonStatus.ACTIVE.value, SeasonStatus.PAUSED.value]
-                ),
-            )
+            .where(ArenaSeason.user_id == user.id)
             .order_by(ArenaSeason.created_at.asc())
         )
     ).scalars().all()
@@ -2926,6 +2925,19 @@ async def agents_comparison(
         ).scalars().all()
         closed = [e for e in evals if e.triple_barrier_outcome in ("TP", "SL", "TIME_EXPIRED")]
         wins = [e for e in closed if Decimal(e.realized_return_pct) > 0]
+
+        async def _run_count(*conditions) -> int:
+            return int(
+                (
+                    await db.execute(
+                        select(func.count(AgentRun.id)).where(
+                            AgentRun.season_id == season.id, *conditions
+                        )
+                    )
+                ).scalar()
+                or 0
+            )
+
         agents.append(
             {
                 **hud,
@@ -2935,6 +2947,17 @@ async def agents_comparison(
                     str((Decimal(len(wins)) / Decimal(len(closed)) * 100).quantize(Decimal("0.1")))
                     if closed
                     else None
+                ),
+                # Patch 10 comparison/history fields. Model costs ride in
+                # the HUD (model_cost_known_czk and friends).
+                "is_active": season.status
+                in (SeasonStatus.ACTIVE.value, SeasonStatus.PAUSED.value),
+                "started_at": season.started_at.isoformat() if season.started_at else None,
+                "ends_at": season.ends_at.isoformat() if season.ends_at else None,
+                "runs_total": await _run_count(),
+                "runs_live": await _run_count(AgentRun.dry_run.is_(False)),
+                "hard_fails": await _run_count(
+                    AgentRun.grounding_status == "hard_fail"
                 ),
             }
         )

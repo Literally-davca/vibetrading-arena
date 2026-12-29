@@ -29,7 +29,14 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { apiFetch, confirmAction, SeasonHud, strategyLabel } from "./api/client";
+import { apiFetch, confirmAction, providerLabel, SeasonHud, strategyLabel } from "./api/client";
+import {
+  ActionsMenu,
+  AgentDot,
+  AgentStatusPill,
+  agentColor,
+  agentTint,
+} from "./components/agentUi";
 import { AgentThinking } from "./components/AgentThinking";
 import { FinalEvaluationPanel } from "./components/FinalEvaluation";
 import { SettingsPanel } from "./components/SettingsPanel";
@@ -54,6 +61,37 @@ const SETTINGS_SECTIONS: Array<[SettingsSection, string]> = [
   ["prompts", "Prompty"],
   ["season", "Nová sezóna"],
 ];
+
+/** Patch 10: what each settings section is for, shown above the section. */
+const SETTINGS_HELP: Record<SettingsSection, string> = {
+  risk: "Rozpočet na ztrátu, rizikovost, skener prudkých pohybů a trailing take-profit vybraného agenta. Změny platí od další kontroly.",
+  model: "Který model rozhoduje o obchodech, zálohy při výpadku a limity volání. Model v horním pruhu je ten, který agent preferuje.",
+  notifications: "Kam a o čem ti aréna posílá zprávy (obchody, chyby, shrnutí).",
+  benchmark: "Index, se kterým se srovnává hodnota portfolia v grafu na Přehledu.",
+  tracked: "Akcie, které agent sleduje a smí kupovat. Blacklist naopak sledování i nákup blokuje; agent do něj smí jen přidávat s důvodem.",
+  keys: "Připojení k poskytovatelům modelů a k Trading 212. Klíče se ukládají šifrovaně a nikdy se nezobrazují zpět.",
+  prompts: "Systémový prompt, podle kterého agent uvažuje. Nová verze se ukládá vedle starých, stará se nepřepíše.",
+  season: "Založení nové sezóny (nového agenta) s vlastním rozpočtem a délkou. Stávající agenti zůstávají v historii.",
+};
+
+/**
+ * Patch 10 point 5: tabs grouped Přehled / Historie / Nastavení.
+ * Every existing page stays reachable inside its group; hash routes
+ * (#hud, #agents, #monitors, #history/…, #settings/…) are unchanged.
+ */
+type NavGroup = "overview" | "history" | "settings";
+const PAGE_GROUP: Record<PageKey, NavGroup> = {
+  hud: "overview",
+  agents: "overview",
+  monitors: "overview",
+  history: "history",
+  settings: "settings",
+};
+const GROUP_LABEL: Record<NavGroup, string> = {
+  overview: "Přehled",
+  history: "Historie",
+  settings: "Nastavení",
+};
 
 function parseHash(): { page: PageKey; history: HistoryTab; settings: SettingsSection } {
   const parts = window.location.hash.replace("#", "").split("/");
@@ -798,6 +836,16 @@ export default function App() {
       {badge}
     </button>
   );
+  const groupHeading = (group: NavGroup) => (
+    <div
+      key={`group-${group}`}
+      className={`px-3.5 pb-1 pt-4 text-[11px] font-semibold uppercase tracking-wide ${
+        PAGE_GROUP[page] === group ? "text-accent" : "text-faint"
+      }`}
+    >
+      {GROUP_LABEL[group]}
+    </div>
+  );
   const subItem = (label: string, active: boolean, onClick: () => void) => (
     <button
       key={label}
@@ -834,14 +882,23 @@ export default function App() {
           />
         </div>
         <nav className="flex-1 space-y-0.5 overflow-y-auto" aria-label="Hlavní navigace">
+          {groupHeading("overview")}
           {navItem("hud", cs.nav.hud, Activity)}
-          {navItem("agents", cs.nav.agents, Bot)}
+          {navItem("agents", "Agenti a srovnání", Bot)}
           {page === "agents" && (
             <>
-              {subItem("Srovnání", false, () => scrollToId("agents-compare"))}
+              {subItem("Historie a srovnání", false, () => scrollToId("agents-compare"))}
               {subItem("Přidat agenta", false, () => scrollToId("agents-add"))}
             </>
           )}
+          {navItem("monitors", cs.nav.monitors, Radio)}
+          {page === "monitors" && (
+            <>
+              {subItem("Cenové a SL/TP hlídače", false, () => scrollToId("monitors-list"))}
+              {subItem("Naplánované kontroly", false, () => scrollToId("monitors-wakeups"))}
+            </>
+          )}
+          {groupHeading("history")}
           {navItem(
             "history",
             cs.nav.history,
@@ -866,13 +923,7 @@ export default function App() {
               )}
             </>
           )}
-          {navItem("monitors", cs.nav.monitors, Radio)}
-          {page === "monitors" && (
-            <>
-              {subItem("Cenové a SL/TP hlídače", false, () => scrollToId("monitors-list"))}
-              {subItem("Naplánované kontroly", false, () => scrollToId("monitors-wakeups"))}
-            </>
-          )}
+          {groupHeading("settings")}
           {navItem("settings", cs.nav.settings, Settings)}
           {page === "settings" &&
             SETTINGS_SECTIONS.map(([key, label]) =>
@@ -910,34 +961,51 @@ export default function App() {
               <span className="text-sm font-semibold">{cs.appName}</span>
             </div>
             {seasons.length > 0 && (
-              <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-0.5 lg:flex-wrap lg:overflow-visible" role="tablist" aria-label="Přepínač agentů">
-                {seasons.map((season) => (
-                  <button
-                    key={season.season_id}
-                    role="tab"
-                    aria-selected={activeSeason?.season_id === season.season_id}
-                    onClick={() => setSelectedId(season.season_id)}
-                    className={`inline-flex max-w-56 shrink-0 items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium ${
-                      activeSeason?.season_id === season.season_id
-                        ? "border-line bg-accent-soft text-accent"
-                        : "border-line bg-surface text-ink-2 hover:bg-chip"
-                    }`}
-                    title={`${season.season_name} · ${modeLabel(season.mode)} · ${statusLabel(season.status)}`}
-                  >
-                    <span className="truncate">{season.season_name}</span>
-                    <span
-                      className={`font-mono-num ${Number(season.pnl_pct) >= 0 ? "text-emerald-400" : "text-rose-400"}`}
+              <div className="flex min-w-0 flex-1 items-stretch gap-2 overflow-x-auto pb-0.5" role="tablist" aria-label="Přepínač agentů">
+                {seasons.map((season) => {
+                  const selected = activeSeason?.season_id === season.season_id;
+                  const color = agentColor(season.season_id);
+                  return (
+                    <button
+                      key={season.season_id}
+                      role="tab"
+                      aria-selected={selected}
+                      onClick={() => setSelectedId(season.season_id)}
+                      className="w-52 shrink-0 rounded-xl border bg-surface px-3 py-2 text-left hover:bg-chip"
+                      style={{
+                        borderColor: selected ? color : undefined,
+                        borderLeftWidth: 4,
+                        borderLeftColor: color,
+                        backgroundColor: selected ? agentTint(season.season_id) : undefined,
+                        boxShadow: selected ? `0 0 0 1px ${color}` : undefined,
+                      }}
+                      title={`${season.season_name} · sezóna ${season.season_number} · ${modeLabel(season.mode)} · ${statusLabel(season.status)}`}
                     >
-                      {Number(season.pnl_pct) >= 0 ? "+" : ""}
-                      {season.pnl_pct} %
-                    </span>
-                  </button>
-                ))}
+                      <span className="flex items-center gap-1.5">
+                        <AgentDot seasonId={season.season_id} />
+                        <span className="min-w-0 flex-1 truncate text-xs font-semibold text-ink">
+                          {season.season_name}
+                        </span>
+                        <span
+                          className={`font-mono-num text-xs font-bold ${Number(season.pnl_pct) >= 0 ? "text-emerald-400" : "text-rose-400"}`}
+                        >
+                          {Number(season.pnl_pct) >= 0 ? "+" : ""}
+                          {season.pnl_pct} %
+                        </span>
+                      </span>
+                      <span className="mt-0.5 block truncate text-[11px] text-muted">
+                        Sezóna {season.season_number} · {statusLabel(season.status)} ·{" "}
+                        {providerLabel(season.preferred_provider)}
+                        {season.preferred_model ? ` / ${season.preferred_model}` : ""}
+                      </span>
+                    </button>
+                  );
+                })}
                 <button
                   onClick={() => setTab("agents")}
-                  className="shrink-0 rounded-full px-2.5 py-1.5 text-xs font-medium text-muted hover:bg-chip hover:text-ink"
+                  className="shrink-0 self-center rounded-full px-2.5 py-1.5 text-xs font-medium text-muted hover:bg-chip hover:text-ink"
                 >
-                  Srovnání
+                  Srovnání všech
                 </button>
               </div>
             )}
@@ -1026,10 +1094,30 @@ export default function App() {
             </div>
           </div>
 
-          {/* Status strip */}
+          {/* Permanent status strip (patch 10): current agent, season,
+              state, model and budget are visible on every page. */}
           {activeSeason && (
-            <div className="border-t border-line bg-inset/60">
-              <div className="mx-auto grid max-w-6xl grid-cols-2 gap-x-4 gap-y-2 px-4 py-2.5 sm:grid-cols-3 xl:grid-cols-5">
+            <div
+              className="border-t border-line"
+              style={{ backgroundColor: agentTint(activeSeason.season_id) }}
+            >
+              <div className="mx-auto grid max-w-6xl grid-cols-2 gap-x-4 gap-y-2 px-4 py-2.5 sm:grid-cols-3 xl:grid-cols-6">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[11px] text-faint">
+                    <AgentDot seasonId={activeSeason.season_id} size="h-2 w-2" />
+                    Aktuální agent · sezóna {activeSeason.season_number}
+                  </div>
+                  <div className="truncate text-base font-bold" title={activeSeason.season_name}>
+                    {activeSeason.season_name}
+                  </div>
+                  <div className="mt-1">
+                    <AgentStatusPill season={activeSeason} isRunningNow={agentRunning} />
+                  </div>
+                  <div className="mt-1 text-[11px] text-muted">
+                    Den {activeSeason.day_current}/{activeSeason.duration_days} ·{" "}
+                    {modeLabel(activeSeason.mode)}
+                  </div>
+                </div>
                 <div>
                   <div className="text-[11px] text-faint">{cs.hud.equity}</div>
                   <div className="font-mono-num text-base font-bold">
@@ -1047,10 +1135,24 @@ export default function App() {
                     {fmtNum(activeSeason.pnl_czk)} Kč ({activeSeason.pnl_pct} %)
                   </div>
                 </div>
+                <div className="min-w-0">
+                  <div className="text-[11px] text-faint">Model</div>
+                  <div
+                    className="truncate text-base font-bold"
+                    title={`${providerLabel(activeSeason.preferred_provider)}${activeSeason.preferred_model ? ` / ${activeSeason.preferred_model}` : ""}`}
+                  >
+                    {providerLabel(activeSeason.preferred_provider)}
+                    {activeSeason.preferred_model ? ` / ${activeSeason.preferred_model}` : ""}
+                  </div>
+                  <div className="truncate text-[11px] text-muted">
+                    Strategie {strategyLabel(activeSeason.strategy)} · riziko{" "}
+                    {activeSeason.risk_appetite_label}
+                  </div>
+                </div>
                 <div>
                   <div className="flex items-center gap-1 text-[11px] text-faint">
-                    Rozpočet na ztrátu
-                    <HelpTip text="Kolik ještě smí agent prodělat, než se nové nákupy zablokují. Tvrdý floor je počáteční kapitál minus rozpočet." />
+                    Rozpočet (start {fmtNum(activeSeason.initial_budget_czk, 0)} Kč) · na ztrátu zbývá
+                    <HelpTip text="Kolik ještě smí agent prodělat, než se nové nákupy zablokují. Tvrdý floor je počáteční kapitál minus rozpočet na ztrátu." />
                   </div>
                   <div className="font-mono-num text-base font-bold">
                     {fmtNum(activeSeason.loss_budget_remaining_czk)} Kč
@@ -1081,22 +1183,6 @@ export default function App() {
                     </div>
                   )}
                 </div>
-                <div>
-                  <div className="text-[11px] text-faint">Agent</div>
-                  <div className="flex items-center gap-1.5 text-base font-bold">
-                    {agentRunning && <span className="ow-live-dot h-2 w-2 rounded-full bg-emerald-400" />}
-                    {agentRunning
-                      ? "Běží"
-                      : `${statusLabel(activeSeason.status)} · den ${activeSeason.day_current}/${activeSeason.duration_days}`}
-                  </div>
-                  <div className="text-[11px] text-muted">
-                    {modeLabel(activeSeason.mode)} · autopilot{" "}
-                    {activeSeason.autopilot_enabled ? "zapnutý" : "vypnutý"} · riziko{" "}
-                    {activeSeason.risk_appetite_label}
-                    {activeSeason.strategy &&
-                      ` · strategie ${strategyLabel(activeSeason.strategy)}`}
-                  </div>
-                </div>
               </div>
             </div>
           )}
@@ -1104,6 +1190,67 @@ export default function App() {
 
       {/* Main Content */}
       <main key={`${page}-${historyTab}-${settingsSection}`} className="mx-auto w-full max-w-6xl space-y-6 px-4 py-5 pb-24 ow-fade-in lg:pb-8">
+        {/* Breadcrumb (patch 10 point 3): where am I, in whose history. */}
+        <nav aria-label="Drobečková navigace" className="flex flex-wrap items-center gap-1.5 text-xs text-muted">
+          <button onClick={() => setTab("hud")} className="rounded-full px-1.5 py-0.5 font-medium hover:bg-chip hover:text-ink">
+            {cs.appName}
+          </button>
+          <span aria-hidden className="text-faint">›</span>
+          <span className="px-1.5 py-0.5">{GROUP_LABEL[PAGE_GROUP[page]]}</span>
+          <span aria-hidden className="text-faint">›</span>
+          <span aria-current="page" className="px-1.5 py-0.5 font-semibold text-ink">
+            {page === "hud"
+              ? cs.nav.hud
+              : page === "agents"
+                ? "Agenti a srovnání"
+                : page === "monitors"
+                  ? cs.nav.monitors
+                  : page === "history"
+                    ? historyTab === "diary"
+                      ? cs.nav.journal
+                      : historyTab === "thinking"
+                        ? cs.nav.thinking
+                        : cs.nav.evaluations
+                    : SETTINGS_SECTIONS.find(([k]) => k === settingsSection)?.[1] || cs.nav.settings}
+          </span>
+          {activeSeason && (
+            <span
+              className="ml-1 inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium text-ink-2"
+              style={{
+                borderColor: agentColor(activeSeason.season_id),
+                backgroundColor: agentTint(activeSeason.season_id),
+              }}
+            >
+              <AgentDot seasonId={activeSeason.season_id} size="h-2 w-2" />
+              {activeSeason.season_name}
+            </span>
+          )}
+        </nav>
+        {/* Mobile: pages inside the current group (desktop has the rail). */}
+        <div className="flex flex-wrap gap-1.5 lg:hidden" role="tablist" aria-label="Stránky skupiny">
+          {PAGE_GROUP[page] === "overview" &&
+            (
+              [
+                ["hud", cs.nav.hud],
+                ["agents", "Agenti a srovnání"],
+                ["monitors", cs.nav.monitors],
+              ] as Array<[PageKey, string]>
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                role="tab"
+                aria-selected={page === key}
+                onClick={() => setTab(key)}
+                className={`rounded-full border px-3 py-1.5 text-xs font-medium ${
+                  page === key
+                    ? "border-line bg-accent-soft text-accent"
+                    : "border-line bg-surface text-ink-2 hover:bg-chip"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+        </div>
         {/* TAB 1: HUD */}
         {page === "hud" && (
           <>
@@ -1115,61 +1262,66 @@ export default function App() {
               <div className="space-y-6">
                 {/* Actions (numbers live in the status strip) */}
                 <div className="flex flex-wrap items-center gap-2">
+                  {/* Patch 10 point 6: one primary action, rest in a menu. */}
                   <button
                     onClick={handleToggleAutopilot}
                     disabled={busy}
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-medium ${
-                      activeSeason.autopilot_enabled
-                        ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
-                        : "border-line bg-surface text-muted hover:bg-chip"
-                    }`}
+                    className="inline-flex items-center gap-1.5 rounded-full bg-accent px-4 py-2 text-xs font-semibold text-on-accent hover:opacity-90"
                   >
                     <Bot className="h-3.5 w-3.5" />
-                    {activeSeason.autopilot_enabled ? cs.actions.autopilotOn : cs.actions.autopilotOff}
+                    {activeSeason.autopilot_enabled
+                      ? "Autopilot běží — vypnout"
+                      : "Zapnout autopilota"}
                   </button>
-                  <button
-                    onClick={handleEmergencyPause}
-                    disabled={busy}
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-2 text-xs font-semibold ${
-                      activeSeason.status === "paused"
-                        ? "border-amber-500/50 bg-amber-500/20 text-amber-300"
-                        : "border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25"
-                    }`}
-                  >
-                    {activeSeason.status === "paused" ? (
-                      <PlayCircle className="h-3.5 w-3.5" />
-                    ) : (
-                      <PauseCircle className="h-3.5 w-3.5" />
-                    )}
-                    {activeSeason.status === "paused" ? cs.actions.resumeSeason : cs.actions.emergencyPause}
-                  </button>
-                  {activeSeason.status !== "completed" && (
-                    <button
-                      onClick={handleFinishEarly}
-                      disabled={busy}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/40 bg-surface px-3.5 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/15"
-                      title="Ukončit agenta a vytvořit závěrečné vyhodnocení"
-                    >
-                      <Flag className="h-3.5 w-3.5" /> Ukončit agenta
-                    </button>
-                  )}
-                  <button
-                    onClick={handleDryRun}
-                    disabled={busy}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/40 bg-sky-500/15 px-3.5 py-2 text-xs font-medium text-sky-300 hover:bg-sky-500/25"
-                  >
-                    <Activity className="h-3.5 w-3.5" /> {cs.actions.dryRun}
-                  </button>
-                  {activeSeason.mode !== "VIRTUAL_OVERRIDE" && (
-                    <button
-                      onClick={handleReconcile}
-                      disabled={busy}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface px-3.5 py-2 text-xs font-medium text-ink-2 hover:bg-chip"
-                      title="Srovnat objednávky s Trading 212"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" /> Srovnat objednávky
-                    </button>
-                  )}
+                  <ActionsMenu
+                    actions={[
+                      {
+                        label:
+                          activeSeason.status === "paused"
+                            ? cs.actions.resumeSeason
+                            : cs.actions.emergencyPause,
+                        icon:
+                          activeSeason.status === "paused" ? (
+                            <PlayCircle className="h-3.5 w-3.5" />
+                          ) : (
+                            <PauseCircle className="h-3.5 w-3.5" />
+                          ),
+                        onClick: handleEmergencyPause,
+                        disabled: busy,
+                        danger: activeSeason.status !== "paused",
+                      },
+                      {
+                        label: cs.actions.dryRun,
+                        icon: <Activity className="h-3.5 w-3.5" />,
+                        onClick: handleDryRun,
+                        disabled: busy,
+                        title: "Zkušební běh bez obchodu, průběh v Myšlení agenta",
+                      },
+                      ...(activeSeason.mode !== "VIRTUAL_OVERRIDE"
+                        ? [
+                            {
+                              label: "Srovnat objednávky",
+                              icon: <RefreshCw className="h-3.5 w-3.5" />,
+                              onClick: handleReconcile,
+                              disabled: busy,
+                              title: "Srovnat objednávky s Trading 212",
+                            },
+                          ]
+                        : []),
+                      ...(activeSeason.status !== "completed"
+                        ? [
+                            {
+                              label: "Ukončit agenta",
+                              icon: <Flag className="h-3.5 w-3.5" />,
+                              onClick: handleFinishEarly,
+                              disabled: busy,
+                              danger: true,
+                              title: "Ukončit agenta a vytvořit závěrečné vyhodnocení",
+                            },
+                          ]
+                        : []),
+                    ]}
+                  />
                   <span className="ml-auto text-xs text-faint">
                     Den {activeSeason.day_current}/{activeSeason.duration_days} · zbývá{" "}
                     {activeSeason.days_remaining} dní · start {fmtNum(activeSeason.initial_budget_czk)} Kč
@@ -1661,6 +1813,40 @@ export default function App() {
         )}
 
         {/* TAB 3: JOURNAL & AUDIT */}
+        {page === "history" && seasons.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1.5" aria-label="Historie agenta">
+            <span className="text-xs font-medium text-muted">Historie agenta:</span>
+            {seasons.map((season) => {
+              const selected = activeSeason?.season_id === season.season_id;
+              return (
+                <button
+                  key={season.season_id}
+                  aria-pressed={selected}
+                  onClick={() => setSelectedId(season.season_id)}
+                  className="inline-flex items-center gap-1.5 rounded-full border bg-surface px-3 py-1.5 text-xs font-medium text-ink-2 hover:bg-chip"
+                  style={{
+                    borderColor: selected ? agentColor(season.season_id) : undefined,
+                    backgroundColor: selected ? agentTint(season.season_id) : undefined,
+                    boxShadow: selected
+                      ? `0 0 0 1px ${agentColor(season.season_id)}`
+                      : undefined,
+                  }}
+                  title={`Sezóna ${season.season_number} · ${statusLabel(season.status)}`}
+                >
+                  <AgentDot seasonId={season.season_id} size="h-2 w-2" />
+                  {season.season_name}
+                  <span className="text-faint">({statusLabel(season.status)})</span>
+                </button>
+              );
+            })}
+            <button
+              onClick={() => setTab("agents")}
+              className="rounded-full px-2.5 py-1.5 text-xs font-medium text-accent hover:bg-chip"
+            >
+              Srovnání všech agentů
+            </button>
+          </div>
+        )}
         {page === "history" && (
           <div className="flex flex-wrap gap-1.5" role="tablist" aria-label="Historie">
             {(
@@ -1800,7 +1986,7 @@ export default function App() {
         {page === "history" && historyTab === "evaluations" && activeSeason && (
           <div className="space-y-4">
             <FinalEvaluationPanel seasonId={activeSeason.season_id} />
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button
                 onClick={async () => {
                   const res = await apiFetch<any>(`/api/seasons/${activeSeason.season_id}/post-mortem`, {
@@ -1808,25 +1994,26 @@ export default function App() {
                   });
                   setStatusMsg(`Zpětné hodnocení hotové (${res.lessons.length} poučení).`);
                 }}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-emerald-500/15 border border-emerald-500/40 text-emerald-300"
+                className="inline-flex items-center gap-1.5 rounded-full bg-accent px-4 py-2 text-xs font-semibold text-on-accent hover:opacity-90"
               >
                 <ShieldAlert className="w-3.5 h-3.5" />
                 {cs.actions.postMortem}
               </button>
-              <a
-                href={`/api/seasons/${activeSeason.season_id}/export?format=csv`}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-slate-800 border border-slate-700 text-slate-200"
-              >
-                <Download className="w-3.5 h-3.5" />
-                {cs.actions.exportCsv}
-              </a>
-              <a
-                href={`/api/seasons/${activeSeason.season_id}/export?format=md`}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-medium bg-slate-800 border border-slate-700 text-slate-200"
-              >
-                <Download className="w-3.5 h-3.5" />
-                {cs.actions.exportMd}
-              </a>
+              <ActionsMenu
+                label="Export"
+                actions={[
+                  {
+                    label: cs.actions.exportCsv,
+                    icon: <Download className="h-3.5 w-3.5" />,
+                    href: `/api/seasons/${activeSeason.season_id}/export?format=csv`,
+                  },
+                  {
+                    label: cs.actions.exportMd,
+                    icon: <Download className="h-3.5 w-3.5" />,
+                    href: `/api/seasons/${activeSeason.season_id}/export?format=md`,
+                  },
+                ]}
+              />
             </div>
 
             <Section title="Zpětný test na historických datech">
@@ -1999,7 +2186,58 @@ export default function App() {
                   Zrušit hledání
                 </button>
               )}
+              {/* Density toggle (persisted in localStorage, patch 10 point 7). */}
+              <div
+                className="inline-flex items-center gap-0.5 rounded-full border border-line bg-surface p-0.5"
+                role="group"
+                aria-label="Hustota zobrazení"
+              >
+                {(
+                  [
+                    ["comfortable", "Pohodlná"],
+                    ["compact", "Kompaktní"],
+                  ] as Array<[Density, string]>
+                ).map(([value, label]) => (
+                  <button
+                    key={value}
+                    aria-pressed={density === value}
+                    onClick={() => setDensity(value)}
+                    className={`inline-flex items-center gap-1 rounded-full px-3 py-1.5 text-xs font-medium ${
+                      density === value
+                        ? "bg-accent-soft text-accent"
+                        : "text-muted hover:bg-chip hover:text-ink"
+                    }`}
+                  >
+                    <Rows3 className="h-3.5 w-3.5" />
+                    {label}
+                  </button>
+                ))}
+              </div>
             </div>
+            {settingsSearch ? (
+              <p className="text-xs text-muted">
+                Hledání „{settingsSearch}“ prochází všechny sekce nastavení. Když se nic
+                nezobrazí, zkus kratší slovo (např. „riziko“, „klíč“, „blacklist“) nebo
+                hledání zruš a vyber sekci vlevo.
+              </p>
+            ) : (
+              <div className="ow-card border border-line bg-surface">
+                <h2 className="flex items-center gap-1.5 text-sm font-semibold">
+                  {SETTINGS_SECTIONS.find(([k]) => k === settingsSection)?.[1]}
+                  <HelpTip text={SETTINGS_HELP[settingsSection]} />
+                </h2>
+                <p className="mt-1 text-xs leading-relaxed text-muted">
+                  {SETTINGS_HELP[settingsSection]}
+                </p>
+                {activeSeason && settingsSection !== "season" && (
+                  <p className="mt-1.5 inline-flex items-center gap-1.5 text-xs text-ink-2">
+                    <AgentDot seasonId={activeSeason.season_id} size="h-2 w-2" />
+                    Platí pro agenta {activeSeason.season_name} (sezóna{" "}
+                    {activeSeason.season_number}).
+                  </p>
+                )}
+              </div>
+            )}
             <div className="flex flex-wrap gap-1.5 lg:hidden" role="tablist" aria-label="Sekce nastavení">
               {SETTINGS_SECTIONS.map(([key, label]) => (
                 <button
@@ -2045,31 +2283,31 @@ export default function App() {
         )}
       </main>
 
-      {/* Bottom navigation (mobile) */}
+      {/* Bottom navigation (mobile): the three groups; pages inside a
+          group are the chips under the breadcrumb / history tabs /
+          settings section chips, so nothing is lost. */}
       <nav
-        className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t border-line bg-surface/95 pb-[env(safe-area-inset-bottom)] backdrop-blur lg:hidden"
+        className="fixed inset-x-0 bottom-0 z-30 grid grid-cols-3 border-t border-line bg-surface/95 pb-[env(safe-area-inset-bottom)] backdrop-blur lg:hidden"
         aria-label="Hlavní navigace"
       >
         {(
           [
-            ["hud", cs.nav.hud, Activity],
-            ["agents", cs.nav.agents, Bot],
-            ["history", cs.nav.history, Archive],
-            ["monitors", cs.nav.monitors, Radio],
-            ["settings", cs.nav.settings, Settings],
-          ] as const
-        ).map(([key, label, Icon]) => (
+            ["overview", "hud", GROUP_LABEL.overview, Activity],
+            ["history", "history", GROUP_LABEL.history, Archive],
+            ["settings", "settings", GROUP_LABEL.settings, Settings],
+          ] as Array<[NavGroup, PageKey, string, any]>
+        ).map(([group, key, label, Icon]) => (
           <button
-            key={key}
+            key={group}
             onClick={() => setTab(key)}
-            aria-current={page === key ? "page" : undefined}
+            aria-current={PAGE_GROUP[page] === group ? "page" : undefined}
             className={`relative flex flex-col items-center gap-0.5 py-2 text-[11px] font-medium ${
-              page === key ? "text-accent" : "text-muted"
+              PAGE_GROUP[page] === group ? "text-accent" : "text-muted"
             }`}
           >
             <Icon className="h-5 w-5" />
             {label}
-            {key === "history" && agentRunning && (
+            {group === "history" && agentRunning && (
               <span className="ow-live-dot absolute right-[22%] top-1.5 h-2 w-2 rounded-full bg-emerald-400" />
             )}
           </button>

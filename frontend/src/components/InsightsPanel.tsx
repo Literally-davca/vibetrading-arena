@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { BookOpen, Play, Plus, RefreshCw, Trophy } from "lucide-react";
 import {
   apiFetch,
+  providerLabel,
   PROVIDER_OPTIONS,
   SeasonHud,
   STRATEGY_OPTIONS,
@@ -9,6 +10,7 @@ import {
   strategyLabel,
 } from "../api/client";
 import { CustomSelect, DetailContent, HelpTip } from "./ui";
+import { AgentDot, AgentStatusPill, agentColor, agentTint } from "./agentUi";
 import { AgentEconomyPanel } from "./AgentEconomyPanel";
 
 const RANGES = [
@@ -23,6 +25,18 @@ function fmtDate(iso: string) {
   const d = new Date(iso);
   return Number.isNaN(d.getTime()) ? iso : d.toLocaleString("cs-CZ");
 }
+
+const fmtDay = (iso?: string | null) => {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? iso : d.toLocaleDateString("cs-CZ");
+};
+const fmtKc = (v: string | number | null | undefined) =>
+  v === null || v === undefined || v === ""
+    ? "—"
+    : `${Number(v).toLocaleString("cs-CZ", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} Kč`;
+const agentIsActive = (a: any) =>
+  a.is_active ?? ["active", "paused"].includes(a.status);
 
 /** Per-strategy results; rendered only when the backend sends data. */
 export function StrategyAttributionTable({
@@ -117,6 +131,11 @@ export function InsightsPanel({
   const [history, setHistory] = useState<any>(null);
   const [diary, setDiary] = useState<any>(null);
   const [comparison, setComparison] = useState<any>(null);
+  const [agentFilter, setAgentFilter] = useState<"all" | "active" | "inactive">("all");
+  const [agentSort, setAgentSort] = useState<{ key: string; dir: 1 | -1 }>({
+    key: "pnl_pct",
+    dir: -1,
+  });
   const [cloneName, setCloneName] = useState("");
   const [cloneProvider, setCloneProvider] = useState("auto");
   const [cloneModel, setCloneModel] = useState("");
@@ -236,11 +255,24 @@ export function InsightsPanel({
       title: a.season_name,
       subtitle: "Konkurenční agent",
       rows: [
-        ["Hodnota", `${a.equity_czk} Kč`],
-        ["Zisk / ztráta", `${a.pnl_pct} %`],
+        ["Stav", agentIsActive(a) ? "Aktivní" : "Neaktivní (historie)"],
+        ["Období", `${fmtDay(a.started_at)} – ${fmtDay(a.ends_at)}`],
+        ["Hodnota", fmtKc(a.equity_czk)],
+        ["Zisk / ztráta", `${fmtKc(a.pnl_czk)} (${a.pnl_pct} %)`],
+        ["Běhů (živých / celkem)", `${a.runs_live ?? "—"} / ${a.runs_total ?? "—"}`],
+        ["Hard failů", String(a.hard_fails ?? "—")],
+        [
+          "Náklady na model (známé)",
+          `${fmtKc(a.model_cost_known_czk)}${
+            a.model_cost_unknown_calls ? ` + ${a.model_cost_unknown_calls} volání bez ceny` : ""
+          }`,
+        ],
         ["Obchodů", String(a.trades)],
         ["Úspěšnost", a.win_rate_pct ? `${a.win_rate_pct} %` : "—"],
-        ["Model", `${a.preferred_provider}${a.preferred_model ? ` / ${a.preferred_model}` : ""}`],
+        [
+          "Model",
+          `${providerLabel(a.preferred_provider)}${a.preferred_model ? ` / ${a.preferred_model}` : ""}`,
+        ],
         ["Strategie", strategyLabel(a.strategy)],
         ["Riziko", a.risk_appetite_label],
       ],
@@ -278,6 +310,37 @@ export function InsightsPanel({
 
   const markerColor = (a: string) =>
     a === "BUY" ? "#34d399" : a === "SELL" ? "#fb7185" : "#94a3b8";
+
+  // Patch 10: history of all agents — filter active/inactive, sortable.
+  const allAgents: any[] = comparison?.agents || [];
+  const shownAgents = allAgents
+    .filter((a) =>
+      agentFilter === "all" ? true : agentFilter === "active" ? agentIsActive(a) : !agentIsActive(a)
+    )
+    .slice()
+    .sort((x, y) => {
+      const vx = Number(x[agentSort.key] ?? 0);
+      const vy = Number(y[agentSort.key] ?? 0);
+      return (vx - vy) * agentSort.dir;
+    });
+  const sortHeader = (key: string, label: string) => (
+    <th key={key} className="py-2 pr-3">
+      <button
+        type="button"
+        onClick={() =>
+          setAgentSort((s) =>
+            s.key === key ? { key, dir: s.dir === 1 ? -1 : 1 } : { key, dir: -1 }
+          )
+        }
+        className={`font-semibold hover:text-accent ${agentSort.key === key ? "text-accent" : ""}`}
+        title={`Seřadit podle: ${label}`}
+        aria-label={`Seřadit podle ${label}${agentSort.key === key ? (agentSort.dir === -1 ? ", sestupně" : ", vzestupně") : ""}`}
+      >
+        {label}
+        {agentSort.key === key ? (agentSort.dir === -1 ? " ↓" : " ↑") : ""}
+      </button>
+    </th>
+  );
 
   return (
     <div className="space-y-6 ow-fade-in">
@@ -471,63 +534,143 @@ export function InsightsPanel({
       )}
       {section === "agents" && (
       <section id="agents-compare" className="ow-card scroll-mt-40 space-y-3 border border-line bg-surface">
-        <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold">
-          <Trophy className="h-4 w-4" /> Srovnání agentů (max {comparison?.max_agents ?? 3})
-        </h2>
-        {(comparison?.agents || []).length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <h2 className="inline-flex items-center gap-1.5 text-sm font-semibold">
+            <Trophy className="h-4 w-4" /> Historie a srovnání všech agentů
+            <HelpTip text="Všichni agenti včetně ukončených. Barva agenta je stejná jako v horním přepínači a v historii. Kliknutím na řádek otevřeš detail, kliknutím na nadpis sloupce řadíš. Náklady jsou jen známé ceny volání modelu; volání bez ceny se počítají zvlášť v detailu." />
+          </h2>
+          <span className="text-xs text-muted">
+            aktivních max {comparison?.max_agents ?? 3} · celkem {allAgents.length}
+          </span>
+          <div className="ml-auto inline-flex items-center gap-0.5 rounded-full border border-line bg-surface p-0.5" role="group" aria-label="Filtr agentů">
+            {(
+              [
+                ["all", "Všichni"],
+                ["active", "Aktivní"],
+                ["inactive", "Neaktivní"],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                aria-pressed={agentFilter === value}
+                onClick={() => setAgentFilter(value)}
+                className={`rounded-full px-3 py-1.5 text-xs font-medium ${
+                  agentFilter === value
+                    ? "bg-accent-soft text-accent"
+                    : "text-muted hover:bg-chip hover:text-ink"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+        {allAgents.length === 0 ? (
+          <p className="text-xs text-muted">Zatím žádní agenti.</p>
+        ) : shownAgents.length === 0 ? (
+          <p className="text-xs text-muted">
+            {agentFilter === "active"
+              ? "Žádný aktivní agent — přepni filtr na Všichni nebo Neaktivní."
+              : "Žádný neaktivní agent v historii."}
+          </p>
+        ) : (
           <>
           <div className="space-y-2 sm:hidden">
-            {comparison.agents.map((a: any) => (
+            {shownAgents.map((a: any) => (
               <button
                 key={a.season_id}
                 onClick={() => openAgentDetail(a)}
-                className="block w-full rounded-xl border border-line bg-inset px-3 py-2.5 text-left"
+                className="block w-full rounded-xl border bg-surface px-3 py-2.5 text-left"
+                style={{ borderLeftWidth: 4, borderLeftColor: agentColor(a.season_id), backgroundColor: agentTint(a.season_id) }}
               >
-                <span className="flex items-baseline justify-between gap-2">
-                  <span className="font-semibold">{a.season_name}</span>
+                <span className="flex items-center justify-between gap-2">
+                  <span className="inline-flex min-w-0 items-center gap-1.5 font-semibold">
+                    <AgentDot seasonId={a.season_id} size="h-2 w-2" />
+                    <span className="truncate">{a.season_name}</span>
+                  </span>
                   <span className={`font-mono-num text-sm font-bold ${Number(a.pnl_pct) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
                     {a.pnl_pct} %
                   </span>
                 </span>
-                <span className="mt-0.5 block whitespace-normal text-xs text-muted">
-                  {a.equity_czk} Kč · {a.trades} obchodů · {strategyLabel(a.strategy)} · riziko{" "}
-                  {a.risk_appetite_label}
+                <span className="mt-1 block">
+                  <AgentStatusPill season={a} size="sm" />
+                </span>
+                <span className="mt-1 block whitespace-normal text-xs text-muted">
+                  {fmtKc(a.equity_czk)} · PnL {fmtKc(a.pnl_czk)} · běhů {a.runs_live ?? "—"} ·
+                  hard failů {a.hard_fails ?? "—"} · náklady {fmtKc(a.model_cost_known_czk)} ·{" "}
+                  {providerLabel(a.preferred_provider)}
+                  {a.preferred_model ? ` / ${a.preferred_model}` : ""} · {strategyLabel(a.strategy)} ·{" "}
+                  {fmtDay(a.started_at)} – {fmtDay(a.ends_at)}
                 </span>
               </button>
             ))}
           </div>
           <div className="hidden overflow-x-auto sm:block">
             <table className="w-full text-xs text-left font-mono-num">
-              <thead className="text-slate-400 border-b border-slate-800">
+              <thead className="border-b border-line text-faint">
                 <tr>
                   <th className="py-2 pr-3">Agent</th>
+                  <th className="py-2 pr-3">Stav</th>
                   <th className="py-2 pr-3">Model</th>
                   <th className="py-2 pr-3">Strategie</th>
-                  <th className="py-2 pr-3">Riziko</th>
-                  <th className="py-2 pr-3">Hodnota</th>
-                  <th className="py-2 pr-3">Zisk / ztráta</th>
+                  <th className="py-2 pr-3">Období</th>
+                  {sortHeader("equity_czk", "Hodnota")}
+                  {sortHeader("pnl_pct", "PnL")}
+                  {sortHeader("runs_live", "Běhy")}
+                  {sortHeader("hard_fails", "Hard faily")}
+                  {sortHeader("model_cost_known_czk", "Náklady")}
                   <th className="py-2 pr-3">Obchodů</th>
                   <th className="py-2">Úspěšnost</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/60">
-                {comparison.agents.map((a: any) => (
+              <tbody className="divide-y divide-line">
+                {shownAgents.map((a: any) => (
                   <tr
                     key={a.season_id}
                     onClick={() => openAgentDetail(a)}
                     className="cursor-pointer hover:bg-chip/60"
                     title="Otevřít detail agenta"
+                    style={{ boxShadow: `inset 3px 0 0 ${agentColor(a.season_id)}` }}
                   >
-                    <td className="py-2 pr-3 font-semibold text-slate-200">{a.season_name}</td>
+                    <td className="whitespace-nowrap py-2 pl-2 pr-3 font-semibold text-ink">
+                      <span className="inline-flex items-center gap-1.5">
+                        <AgentDot seasonId={a.season_id} size="h-2 w-2" />
+                        {a.season_name}
+                      </span>
+                      <span className="block text-[11px] font-normal text-faint">
+                        sezóna {a.season_number} · riziko {a.risk_appetite_label}
+                      </span>
+                    </td>
                     <td className="py-2 pr-3">
-                      {a.preferred_provider}
+                      <AgentStatusPill season={a} size="sm" />
+                    </td>
+                    <td className="py-2 pr-3">
+                      {providerLabel(a.preferred_provider)}
                       {a.preferred_model ? ` / ${a.preferred_model}` : ""}
                     </td>
                     <td className="py-2 pr-3">{strategyLabel(a.strategy)}</td>
-                    <td className="py-2 pr-3">{a.risk_appetite_label}</td>
-                    <td className="py-2 pr-3">{a.equity_czk} Kč</td>
-                    <td className={`py-2 pr-3 ${Number(a.pnl_pct) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
-                      {a.pnl_pct} %
+                    <td className="whitespace-nowrap py-2 pr-3">
+                      {fmtDay(a.started_at)} – {fmtDay(a.ends_at)}
+                    </td>
+                    <td className="py-2 pr-3">{fmtKc(a.equity_czk)}</td>
+                    <td className={`py-2 pr-3 font-semibold ${Number(a.pnl_pct) >= 0 ? "text-emerald-400" : "text-rose-400"}`}>
+                      {fmtKc(a.pnl_czk)}
+                      <span className="block text-[11px] font-normal">{a.pnl_pct} %</span>
+                    </td>
+                    <td className="py-2 pr-3">
+                      {a.runs_live ?? "—"}
+                      <span className="block text-[11px] text-faint">celkem {a.runs_total ?? "—"}</span>
+                    </td>
+                    <td className={`py-2 pr-3 ${(a.hard_fails ?? 0) > 0 ? "font-semibold text-rose-400" : ""}`}>
+                      {a.hard_fails ?? "—"}
+                    </td>
+                    <td className="py-2 pr-3">
+                      {fmtKc(a.model_cost_known_czk)}
+                      {a.model_cost_unknown_calls ? (
+                        <span className="block text-[11px] text-faint">
+                          +{a.model_cost_unknown_calls} bez ceny
+                        </span>
+                      ) : null}
                     </td>
                     <td className="py-2 pr-3">{a.trades}</td>
                     <td className="py-2">{a.win_rate_pct ? `${a.win_rate_pct} %` : "—"}</td>
@@ -538,6 +681,7 @@ export function InsightsPanel({
           </div>
           </>
         )}
+        <h3 id="agents-add-heading" className="pt-2 text-sm font-semibold">Přidat konkurenčního agenta</h3>
         <form id="agents-add" onSubmit={handleClone} className="flex flex-wrap gap-2">
           <input
             value={cloneName}

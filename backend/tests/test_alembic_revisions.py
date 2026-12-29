@@ -72,3 +72,40 @@ def test_revision_chain_is_single_and_complete() -> None:
         seen.append(current)
         current = revisions[current]
     assert set(seen) == set(revisions), "revision chain does not cover all migrations"
+
+
+def test_migration_0011_upgrade_actually_runs(tmp_path) -> None:
+    """Regression: 0011 used inspector before assignment and crashed
+    production on startup. Run the real upgrade() against a database
+    shaped like production before patch 6, twice for idempotence."""
+    import importlib.util
+
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    engine = sa.create_engine(f"sqlite:///{tmp_path}/mig.db")
+    with engine.begin() as conn:
+        conn.execute(sa.text("CREATE TABLE users (id VARCHAR(36) PRIMARY KEY)"))
+        conn.execute(sa.text("CREATE TABLE arena_seasons (id VARCHAR(36) PRIMARY KEY)"))
+        conn.execute(sa.text("CREATE TABLE agent_runs (id VARCHAR(36) PRIMARY KEY)"))
+        conn.execute(sa.text("CREATE TABLE quota_usage_log (id VARCHAR(36) PRIMARY KEY)"))
+        conn.execute(sa.text("CREATE TABLE prompt_versions (id VARCHAR(36) PRIMARY KEY)"))
+
+    spec = importlib.util.spec_from_file_location(
+        "mig0011", VERSIONS_DIR / "0011_cost_prompt.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    for _ in range(2):
+        with engine.begin() as conn:
+            ctx = MigrationContext.configure(conn)
+            with Operations.context(ctx):
+                module.upgrade()
+
+    inspector = sa.inspect(engine)
+    assert "advisor" in {c["name"] for c in inspector.get_columns("agent_runs")}
+    assert "cost_usd" in {c["name"] for c in inspector.get_columns("quota_usage_log")}
+    assert "source" in {c["name"] for c in inspector.get_columns("prompt_versions")}
+    assert "prompt_proposals" in inspector.get_table_names()

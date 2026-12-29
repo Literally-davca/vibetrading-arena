@@ -28,6 +28,7 @@ def _columns(bind, table):
 
 def upgrade() -> None:
     bind = op.get_bind()
+    inspector = sa.inspect(bind)
     # agent_runs.advisor (impartial advisor record, patch 6)
     if "agent_runs" in inspector.get_table_names():
         run_cols = {c["name"] for c in inspector.get_columns("agent_runs")}
@@ -35,7 +36,6 @@ def upgrade() -> None:
             op.add_column(
                 "agent_runs", sa.Column("advisor", sa.JSON(), nullable=True)
             )
-    inspector = sa.inspect(bind)
     tables = inspector.get_table_names()
 
     cols = _columns(bind, "quota_usage_log")

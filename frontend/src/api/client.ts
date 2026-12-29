@@ -102,6 +102,7 @@ export interface ModelRouting {
     price_input_per_1m_usd?: string;
     price_output_per_1m_usd?: string;
     configured: boolean;
+    error?: string;
   }>;
 }
 
@@ -195,12 +196,23 @@ export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> 
     let detail = text;
     try {
       const parsed = JSON.parse(text);
-      detail =
-        typeof parsed?.detail === "string"
-          ? parsed.detail
-          : parsed?.detail
-            ? JSON.stringify(parsed.detail)
-            : parsed?.message || text;
+      if (typeof parsed?.detail === "string") {
+        detail = parsed.detail;
+      } else if (Array.isArray(parsed?.detail)) {
+        // FastAPI validation errors: [{loc: ["body", "price_..."], msg}]
+        // — show "pole: zpráva" instead of raw JSON.
+        detail = parsed.detail
+          .map((item: { loc?: unknown[]; msg?: string }) => {
+            const field = Array.isArray(item?.loc)
+              ? String(item.loc[item.loc.length - 1] ?? "")
+              : "";
+            return field ? `${field}: ${item?.msg ?? ""}` : item?.msg ?? "";
+          })
+          .filter(Boolean)
+          .join("; ");
+      } else {
+        detail = parsed?.message || text;
+      }
     } catch {
       // plain-text error body, keep as is
     }

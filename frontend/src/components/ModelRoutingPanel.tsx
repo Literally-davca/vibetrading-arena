@@ -350,7 +350,9 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
     };
     const needsKey = p.kind === "preset";
     const canSave =
-      p.kind === "custom" || p.kind === "local" ? !!input.baseUrl.trim() : !!input.apiKey.trim();
+      p.kind === "custom" || p.kind === "local"
+        ? !!input.baseUrl.trim()
+        : !!input.apiKey.trim() || p.configured;
     return (
       <div key={p.id} className="space-y-2 rounded-xl border border-line bg-inset p-3">
         <div className="flex items-center justify-between gap-2">
@@ -359,6 +361,9 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
             <Badge tone={p.configured ? "positive" : "neutral"}>
               {p.configured ? "nastaveno" : "nenastaveno"}
             </Badge>
+            {p.error && (
+              <p className="text-sm text-red-600 dark:text-red-400">{p.error}</p>
+            )}
             {p.configured && (
               <button
                 type="button"

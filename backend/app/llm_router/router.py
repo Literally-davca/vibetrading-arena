@@ -43,6 +43,213 @@ from app.agent_economics import parse_provider_usage, usd_czk_rate
 
 logger = logging.getLogger(__name__)
 
+# Reasoning models spend the same output budget on hidden thinking and on
+# the visible answer. A tiny connection-test budget (the old 64 tokens)
+# therefore returned HTTP 200 with empty content and
+# finish_reason="length" for models such as Qwen on custom gateways: the
+# key, address and model were fine, the answer simply never got a token.
+# Empty + length is its own failure class: retry with a materially larger
+# budget (never unchanged), and only then fail with a named, actionable
+# reason. The steps are caps, not forced generation lengths.
+_OUTPUT_BUDGET_STEPS = (1024, 4096, 8192, 16384)
+_LENGTH_FINISH_REASONS = {
+    "length",
+    "max_tokens",
+    "max_output_tokens",
+    "max_completion_tokens",
+    "incomplete",
+}
+_DIRECT_ANSWER_RETRY_NOTE = (
+    "\n\nRetry note: the previous attempt produced no visible answer "
+    "because reasoning consumed the whole output budget. Do not reason "
+    "step by step; return only the final answer immediately, in exactly "
+    "the format requested above."
+)
+
+
+def _next_output_budget(current: int) -> int | None:
+    # Materially larger, never a token gesture: 4000 -> 4096 would
+    # almost certainly burn the same reasoning and fail identically.
+    for step in _OUTPUT_BUDGET_STEPS:
+        if step > current and step >= current * 3 // 2:
+            return step
+    return None
+
+
+def _redact_secret(text: str, secret: str | None) -> str:
+    if not secret:
+        return text
+    if len(secret) >= 8:
+        return text.replace(secret, "<redacted>")
+    # A very short key must not redact every matching letter out of an
+    # otherwise readable Czech error message; redact it as a token.
+    return re.sub(
+        r"(?<![A-Za-z0-9])" + re.escape(secret) + r"(?![A-Za-z0-9])",
+        "<redacted>", text,
+    )
+
+
+def _content_text(value: Any) -> str:
+    """Visible text from the content shapes providers actually return."""
+    if isinstance(value, str):
+        return value.strip()
+    if isinstance(value, list):
+        parts: list[str] = []
+        for part in value:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                # Chat Completions parts use text; Responses-style parts
+                # use output_text. Reasoning/thinking parts are not the
+                # visible answer and must never be returned as one.
+                if part.get("type") in ("reasoning", "thinking"):
+                    continue
+                text = part.get("text") or part.get("output_text") or ""
+                if text:
+                    parts.append(str(text))
+        return "".join(parts).strip()
+    if isinstance(value, dict):
+        return _content_text(value.get("text") or value.get("output_text") or "")
+    return ""
+
+
+def _reasoning_tokens(usage: dict[str, Any]) -> int | None:
+    candidates: list[Any] = [usage.get("reasoning_tokens")]
+    for key in ("completion_tokens_details", "output_tokens_details"):
+        details = usage.get(key)
+        if isinstance(details, dict):
+            candidates.append(details.get("reasoning_tokens"))
+    for candidate in candidates:
+        try:
+            if candidate is not None:
+                return int(candidate)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _chat_completion_parts(
+    data: dict[str, Any],
+) -> tuple[str, str | None, int, str, str]:
+    """(content, finish_reason, reasoning_chars, refusal, provider_error).
+
+    Tolerates message/delta/text choices and Responses-style output_text.
+    Reasoning text is measured for diagnosis only; it is not an answer.
+    """
+    provider_error = ""
+    error = data.get("error")
+    if isinstance(error, dict):
+        provider_error = str(error.get("message") or error.get("code") or "").strip()
+    elif isinstance(error, str):
+        provider_error = error.strip()
+
+    choices = data.get("choices")
+    choice = choices[0] if isinstance(choices, list) and choices else {}
+    if not isinstance(choice, dict):
+        choice = {}
+    message = choice.get("message")
+    if not isinstance(message, dict):
+        message = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+    content = _content_text(message.get("content"))
+    if not content:
+        content = _content_text(choice.get("text"))
+    if not content:
+        content = _content_text(data.get("output_text"))
+    finish_reason = choice.get("finish_reason") or choice.get("stop_reason")
+    reasoning_chars = sum(
+        len(_content_text(message.get(key)))
+        for key in ("reasoning_content", "reasoning", "thinking")
+    )
+    refusal = _content_text(message.get("refusal"))
+    return (
+        content,
+        str(finish_reason) if finish_reason is not None else None,
+        reasoning_chars,
+        refusal,
+        provider_error,
+    )
+
+
+def _empty_content_is_length(
+    finish_reason: str | None,
+    *,
+    budget: int,
+    usage: dict[str, Any],
+    reasoning_chars: int = 0,
+) -> bool:
+    if (finish_reason or "").strip().lower() in _LENGTH_FINISH_REASONS:
+        return True
+    reasoning_tokens = _reasoning_tokens(usage)
+    if reasoning_tokens is not None and reasoning_tokens >= max(1, int(budget * 0.9)):
+        return True
+    completion_tokens = usage.get("completion_tokens") or usage.get("output_tokens")
+    try:
+        return bool(
+            reasoning_chars
+            and completion_tokens is not None
+            and int(completion_tokens) >= budget
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _empty_content_reason(
+    label: str,
+    model: str,
+    finish_reason: str | None,
+    *,
+    budget: int,
+    length: bool,
+    refusal: str = "",
+    provider_error: str = "",
+) -> str:
+    if provider_error:
+        return f"{label} returned an error in the response body (model={model}): {provider_error[:200]}"
+    if refusal:
+        return (
+            f"{label} odmítl odpovědět (model={model}, "
+            f"finish_reason={finish_reason}): {refusal[:200]}"
+        )
+    if length:
+        return (
+            f"{label} returned empty content (model={model}, "
+            f"finish_reason={finish_reason}): model spotřeboval celý "
+            f"limit {budget} tokenů na přemýšlení (reasoning/thinking) "
+            "a nevrátil viditelnou odpověď ani po zvýšení limitu. "
+            "Adresa a klíč odpověděly; zvol model bez reasoning/thinking, "
+            "nebo u providera thinking vypni či omez."
+        )
+    return (
+        f"{label} returned empty content (model={model}, "
+        f"finish_reason={finish_reason}): provider nevrátil žádný text "
+        f"ani při limitu {budget} tokenů a nešlo o vyčerpání limitu, "
+        "takže zvýšení limitu nepomůže. Zkontroluj zvolený model, "
+        "případně zkus jiný model u stejného providera."
+    )
+
+
+def _budget_limit_from_error(detail: str, current: int) -> int | None:
+    """Provider-named output cap from a 400, when it is below the request."""
+    low = detail.lower()
+    if not any(
+        marker in low
+        for marker in (
+            "max_tokens", "max_completion_tokens", "max output",
+            "maximum output", "output token",
+        )
+    ):
+        return None
+    if not any(
+        marker in low
+        for marker in ("too large", "too high", "exceed", "at most", "maximum", "<=", "must be less")
+    ):
+        return None
+    numbers = [int(n) for n in re.findall(r"\b\d{3,6}\b", detail)]
+    plausible = [n for n in numbers if 256 <= n < current]
+    if plausible:
+        return max(plausible)
+    return current // 2 if current > 512 else None
+
 # ---------------------------------------------------------------------------
 # Providers and per-action model routing
 #
@@ -1237,6 +1444,34 @@ def _merge_usage_sink(
     return merged
 
 
+def _safe_decrypt_credential(
+    cred: Any, provider: str
+) -> tuple[dict[str, Any], str]:
+    """Decrypt a stored provider credential; never raise into a run.
+
+    One unreadable record (damaged row / rotated ENCRYPTION_KEY) must
+    degrade to a named "not usable" reason for that provider, not an
+    unhandled exception that kills the test button or the agent cycle.
+    """
+    if cred is None:
+        return {}, ""
+    try:
+        payload = decrypt_secret_dict(cred.encrypted_payload)
+        if not isinstance(payload, dict):
+            raise ValueError("stored payload is not an object")
+        return payload, ""
+    except Exception as exc:
+        log_event(
+            logger, "CREDENTIAL_DECRYPT_FAILED", "error",
+            provider=provider, error_type=type(exc).__name__,
+        )
+        return {}, (
+            f"Uložený záznam providera {provider} se nepodařilo dešifrovat "
+            "(poškozený záznam nebo změněný šifrovací klíč); zadej údaje "
+            "znovu v Nastavení → Model a ulož."
+        )
+
+
 class LLMRouter:
     """Enforces 4 Antigravity quota thresholds, falls back to openrouter/free, runs hybrid Bear & Grounding Gate."""
 
@@ -1315,7 +1550,9 @@ class LLMRouter:
         if cred is None:
             return False, "Anthropic API key not configured", None, "claude-sonnet-4-5"
 
-        payload = decrypt_secret_dict(cred.encrypted_payload)
+        payload, decrypt_error = _safe_decrypt_credential(cred, "anthropic")
+        if decrypt_error:
+            return False, decrypt_error, None, "claude-sonnet-4-5"
         api_key = payload.get("api_key")
         model = str(payload.get("model") or "claude-sonnet-4-5").strip() or "claude-sonnet-4-5"
         if not api_key:
@@ -1331,43 +1568,93 @@ class LLMRouter:
         user_prompt: str,
         usage_sink: list[dict[str, Any]] | None = None,
     ) -> tuple[bool, str, str]:
-        """Call Anthropic Messages API and return (ok, text_content, concrete_model_id)."""
+        """Call Anthropic Messages API and return (ok, text, concrete_model).
+
+        An empty reply whose stop_reason is max_tokens (thinking blocks
+        only) retries with a larger output budget, like every other
+        provider; an empty reply for any other reason is named with its
+        stop_reason instead of a bare "empty content".
+        """
         headers = {
             "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json",
         }
-        payload = {
-            "model": model,
-            "max_tokens": 2048,
-            "system": system_prompt,
-            "messages": [{"role": "user", "content": user_prompt}],
-        }
+        budget = 2048
+        system = system_prompt
         try:
             async with httpx.AsyncClient(timeout=90.0) as client:
-                resp = await client.post(
-                    "https://api.anthropic.com/v1/messages",
-                    headers=headers,
-                    json=payload,
-                )
-                if resp.status_code >= 400:
-                    return False, "", f"Anthropic HTTP {resp.status_code}: {resp.text[:200]}"
-                data = resp.json()
-                concrete_model = str(data.get("model") or model)
-                if usage_sink is not None:
-                    usage_sink.append(
-                        parse_provider_usage("anthropic", concrete_model, data)
+                while True:
+                    payload = {
+                        "model": model,
+                        "max_tokens": budget,
+                        "system": system,
+                        "messages": [{"role": "user", "content": user_prompt}],
+                    }
+                    resp = await client.post(
+                        "https://api.anthropic.com/v1/messages",
+                        headers=headers,
+                        json=payload,
                     )
-                blocks = data.get("content") or []
-                text_parts = [
-                    str(b.get("text", ""))
-                    for b in blocks
-                    if isinstance(b, dict) and b.get("type") == "text"
-                ]
-                content = "\n".join(text_parts).strip()
-                if not content:
-                    return False, "", f"Anthropic returned empty content ({concrete_model})"
-                return True, content, concrete_model
+                    if resp.status_code == 400:
+                        capped = _budget_limit_from_error(resp.text[:1000], budget)
+                        if capped is not None and capped < budget:
+                            budget = capped
+                            continue
+                    if resp.status_code >= 400:
+                        return False, "", f"Anthropic HTTP {resp.status_code}: {resp.text[:200]}"
+                    data = resp.json()
+                    if not isinstance(data, dict):
+                        data = {}
+                    concrete_model = str(data.get("model") or model)
+                    if usage_sink is not None:
+                        usage_sink.append(
+                            parse_provider_usage("anthropic", concrete_model, data)
+                        )
+                    blocks = data.get("content") or []
+                    text_parts = [
+                        str(b.get("text", ""))
+                        for b in blocks
+                        if isinstance(b, dict) and b.get("type") == "text"
+                    ]
+                    thinking_chars = sum(
+                        len(str(b.get("thinking") or ""))
+                        for b in blocks
+                        if isinstance(b, dict) and b.get("type") == "thinking"
+                    )
+                    content = "\n".join(text_parts).strip()
+                    if content:
+                        return True, content, concrete_model
+                    stop_reason = data.get("stop_reason")
+                    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                    length = _empty_content_is_length(
+                        str(stop_reason) if stop_reason is not None else None,
+                        budget=budget, usage=usage,
+                        reasoning_chars=thinking_chars,
+                    )
+                    next_budget = _next_output_budget(budget) if length else None
+                    if next_budget is not None:
+                        log_event(
+                            logger, "MODEL_CALL_RETRY", "warning",
+                            provider="anthropic", model=concrete_model,
+                            reason="empty content length",
+                            finish_reason=stop_reason,
+                            from_max_tokens=budget, to_max_tokens=next_budget,
+                        )
+                        budget = next_budget
+                        if _DIRECT_ANSWER_RETRY_NOTE not in system:
+                            system += _DIRECT_ANSWER_RETRY_NOTE
+                        continue
+                    error = data.get("error")
+                    provider_error = ""
+                    if isinstance(error, dict):
+                        provider_error = str(error.get("message") or "")
+                    return False, "", _empty_content_reason(
+                        "Anthropic", concrete_model,
+                        str(stop_reason) if stop_reason is not None else None,
+                        budget=budget, length=length,
+                        provider_error=provider_error,
+                    )
         except Exception as exc:
             return False, "", f"Anthropic error: {exc}"
 
@@ -1389,7 +1676,10 @@ class LLMRouter:
         if cred is None:
             return False, "OpenRouter API key not configured", None
 
-        api_key = decrypt_secret_dict(cred.encrypted_payload).get("api_key")
+        payload, decrypt_error = _safe_decrypt_credential(cred, "openrouter")
+        if decrypt_error:
+            return False, decrypt_error, None
+        api_key = payload.get("api_key")
         if not api_key:
             return False, "Empty OpenRouter API key", None
 
@@ -1420,97 +1710,130 @@ class LLMRouter:
         system_prompt: str,
         user_prompt: str,
         log_context: dict[str, Any] | None = None,
-        _retry_empty: bool = True,
         model: str = "openrouter/free",
         usage_sink: list[dict[str, Any]] | None = None,
+        max_tokens: int = 4000,
     ) -> tuple[bool, str, str]:
-        """Call openrouter/free auto-router and return the CONCRETE model ID returned by OpenRouter."""
+        """Call OpenRouter and return the CONCRETE model ID it reports.
+
+        Reasoning is excluded from the response, but it still counts
+        against the output budget on the provider side. An empty reply
+        with finish_reason="length" therefore retries with a larger
+        budget instead of the old unchanged retry, which could only
+        fail the same way again.
+        """
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
             "HTTP-Referer": "https://vibetrading-arena.local",
             "X-Title": "VibeTrading Arena",
         }
-        payload = {
-            "model": model or "openrouter/free",
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "response_format": {"type": "json_object"},
-            "temperature": 0.2,
-            # Reasoning free models (e.g. recursive/flint) burned the old
-            # 2000-token budget on hidden thinking and returned empty
-            # content with finish_reason="length" after ~90s.
-            "max_tokens": 4000,
-            "reasoning": {"exclude": True},
-            # Ask OpenRouter to return the real cost of the call
-            # (usage.cost) so a paid model is priced by the provider,
-            # not guessed.
-            "usage": {"include": True},
-        }
+        budget = max_tokens
+        system = system_prompt
         started = time.monotonic()
         context = log_context or {}
         try:
             async with httpx.AsyncClient(timeout=60.0) as client:
-                resp = await client.post(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    headers=headers,
-                    json=payload,
-                )
-                duration_ms = round((time.monotonic() - started) * 1000)
-                if resp.status_code >= 400:
-                    detail = resp.text[:500]
+                while True:
+                    payload = {
+                        "model": model or "openrouter/free",
+                        "messages": [
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "response_format": {"type": "json_object"},
+                        "temperature": 0.2,
+                        "max_tokens": budget,
+                        "reasoning": {"exclude": True},
+                        # Ask OpenRouter to return the real cost of the
+                        # call (usage.cost) so a paid model is priced by
+                        # the provider, not guessed.
+                        "usage": {"include": True},
+                    }
+                    attempt_started = time.monotonic()
+                    resp = await client.post(
+                        "https://openrouter.ai/api/v1/chat/completions",
+                        headers=headers,
+                        json=payload,
+                    )
+                    duration_ms = round((time.monotonic() - attempt_started) * 1000)
+                    if resp.status_code == 400:
+                        capped = _budget_limit_from_error(resp.text[:1000], budget)
+                        if capped is not None and capped < budget:
+                            budget = capped
+                            continue
+                    if resp.status_code >= 400:
+                        detail = resp.text[:500]
+                        log_event(
+                            logger,
+                            "MODEL_HTTP_RESPONSE",
+                            "error",
+                            provider="openrouter",
+                            http_status=resp.status_code,
+                            duration_ms=duration_ms,
+                            detail=detail,
+                            **context,
+                        )
+                        return False, "", f"OpenRouter HTTP {resp.status_code}: {detail[:200]}"
+                    data = resp.json()
+                    if not isinstance(data, dict):
+                        data = {}
+                    concrete_model = str(data.get("model") or "openrouter/free")
+                    content, finish_reason, reasoning_chars, refusal, provider_error = (
+                        _chat_completion_parts(data)
+                    )
+                    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                    if usage_sink is not None:
+                        usage_sink.append(
+                            parse_provider_usage("openrouter", concrete_model, data)
+                        )
                     log_event(
                         logger,
                         "MODEL_HTTP_RESPONSE",
-                        "error",
+                        "ok" if content else "warning",
                         provider="openrouter",
+                        model=concrete_model,
                         http_status=resp.status_code,
                         duration_ms=duration_ms,
-                        detail=detail,
+                        finish_reason=finish_reason,
+                        response_id=data.get("id"),
+                        prompt_tokens=usage.get("prompt_tokens"),
+                        completion_tokens=usage.get("completion_tokens"),
+                        total_tokens=usage.get("total_tokens"),
+                        reasoning_tokens=_reasoning_tokens(usage),
+                        max_tokens=budget,
+                        output=text_fingerprint(content),
                         **context,
                     )
-                    return False, "", f"OpenRouter HTTP {resp.status_code}: {detail[:200]}"
-                data = resp.json()
-                concrete_model = str(data.get("model") or "openrouter/free")
-                choice = (data.get("choices") or [{}])[0]
-                content = choice.get("message", {}).get("content") or ""
-                usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-                if usage_sink is not None:
-                    usage_sink.append(
-                        parse_provider_usage("openrouter", concrete_model, data)
+                    if content:
+                        return True, content, concrete_model
+                    length = _empty_content_is_length(
+                        finish_reason, budget=budget, usage=usage,
+                        reasoning_chars=reasoning_chars,
                     )
-                log_event(
-                    logger,
-                    "MODEL_HTTP_RESPONSE",
-                    "ok" if content else "warning",
-                    provider="openrouter",
-                    model=concrete_model,
-                    http_status=resp.status_code,
-                    duration_ms=duration_ms,
-                    finish_reason=choice.get("finish_reason"),
-                    response_id=data.get("id"),
-                    prompt_tokens=usage.get("prompt_tokens"),
-                    completion_tokens=usage.get("completion_tokens"),
-                    total_tokens=usage.get("total_tokens"),
-                    output=text_fingerprint(content),
-                    **context,
-                )
-                if not content and _retry_empty:
-                    log_event(logger, "MODEL_CALL_RETRY", "warning", provider="openrouter",
-                              model=concrete_model, reason="empty content", **context)
-                    return await self._call_openrouter_free(
-                        api_key, system_prompt, user_prompt,
-                        log_context=log_context, _retry_empty=False,
-                        model=model, usage_sink=usage_sink,
+                    next_budget = (
+                        _next_output_budget(budget)
+                        if length and not refusal and not provider_error
+                        else None
                     )
-                if not content:
-                    return False, "", (
-                        f"OpenRouter returned empty content "
-                        f"(model={concrete_model}, finish_reason={choice.get('finish_reason')})"
+                    if next_budget is not None:
+                        log_event(
+                            logger, "MODEL_CALL_RETRY", "warning",
+                            provider="openrouter", model=concrete_model,
+                            reason="empty content length",
+                            finish_reason=finish_reason,
+                            from_max_tokens=budget, to_max_tokens=next_budget,
+                            **context,
+                        )
+                        budget = next_budget
+                        if _DIRECT_ANSWER_RETRY_NOTE not in system:
+                            system += _DIRECT_ANSWER_RETRY_NOTE
+                        continue
+                    return False, "", _empty_content_reason(
+                        "OpenRouter", concrete_model, finish_reason,
+                        budget=budget, length=length, refusal=refusal,
+                        provider_error=provider_error,
                     )
-                return True, content, concrete_model
         except Exception as exc:
             log_event(
                 logger,
@@ -1554,7 +1877,7 @@ class LLMRouter:
                 )
             )
         ).scalar_one_or_none()
-        payload = decrypt_secret_dict(cred.encrypted_payload) if cred else {}
+        payload, decrypt_error = _safe_decrypt_credential(cred, provider)
         if is_custom_provider(provider):
             label = str(payload.get("label") or "Vlastní provider")
             base_url = str(payload.get("base_url") or "")
@@ -1598,6 +1921,9 @@ class LLMRouter:
             "default_model": default_model, "key_url": key_url,
             "configured": configured, "allowed": False, "reason": "",
         }
+        if decrypt_error and not (api_key_override and base_url_override):
+            descriptor["reason"] = decrypt_error
+            return descriptor
         try:
             descriptor["base_url"] = normalize_provider_base_url(base_url)
         except ValueError as exc:
@@ -1664,6 +1990,13 @@ class LLMRouter:
         detail/log line — it must never reach the log. Redirects are
         never followed: a model endpoint has no reason to redirect, and
         following one would re-open the SSRF hole for custom addresses.
+
+        Reasoning models (Qwen/DeepSeek/GLM and friends, including on
+        custom gateways) spend this same budget on hidden thinking. An
+        empty reply with finish_reason="length" is therefore retried
+        with a materially larger budget and a direct-answer note, never
+        unchanged; only when even the largest budget comes back empty
+        does the call fail, with the cause and the remedy named.
         """
         if descriptor is None:
             meta = OPENAI_COMPATIBLE_PROVIDERS.get(provider)
@@ -1691,127 +2024,171 @@ class LLMRouter:
         headers = {"Content-Type": "application/json"}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        payload = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_prompt},
-            ],
-            "temperature": 0.2,
-            # Reasoning models must not burn the whole answer budget on
-            # hidden thinking and return empty content.
-            "max_tokens": max_tokens,
-        }
+        budget = max_tokens
+        system = system_prompt
+        # Parameter adaptations learned from the provider's own 400s are
+        # kept across budget retries: a model that wants
+        # max_completion_tokens wants it at every budget.
+        budget_key = "max_tokens"
+        send_temperature = True
         started = time.monotonic()
         context = log_context or {}
 
         def _redact(text: str) -> str:
-            return text.replace(api_key, "<redacted>") if api_key else text
+            return _redact_secret(text, api_key)
 
         try:
             async with httpx.AsyncClient(
                 timeout=90.0, follow_redirects=False
             ) as client:
-                resp = await client.post(
-                    f"{base_url}/chat/completions", headers=headers, json=payload
-                )
-                # Newer models reject max_tokens (want
-                # max_completion_tokens) or a fixed temperature; the
-                # provider names the parameter, so adapt once per named
-                # parameter instead of failing the whole call.
-                for _ in range(2):
-                    if resp.status_code != 400:
-                        break
-                    detail_low = resp.text[:1000].lower()
-                    adapted = dict(payload)
-                    if "max_tokens" in detail_low and "max_tokens" in adapted:
-                        adapted["max_completion_tokens"] = adapted.pop("max_tokens")
-                    elif "temperature" in detail_low and "temperature" in adapted:
-                        adapted.pop("temperature")
-                    else:
-                        break
-                    payload = adapted
+                while True:
+                    payload: dict[str, Any] = {
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": system},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        budget_key: budget,
+                    }
+                    if send_temperature:
+                        payload["temperature"] = 0.2
+                    attempt_started = time.monotonic()
                     resp = await client.post(
                         f"{base_url}/chat/completions",
                         headers=headers, json=payload,
                     )
-                duration_ms = round((time.monotonic() - started) * 1000)
-                if 300 <= resp.status_code < 400:
-                    detail = (
-                        f"{label} vrátil přesměrování (HTTP {resp.status_code}); "
-                        "zkontroluj adresu API."
+                    # Newer models reject max_tokens (want
+                    # max_completion_tokens) or a fixed temperature, and
+                    # a raised budget can exceed a model's output cap;
+                    # the provider names the parameter, so adapt instead
+                    # of failing the whole call.
+                    for _ in range(4):
+                        if resp.status_code != 400:
+                            break
+                        detail_low = resp.text[:1000].lower()
+                        capped = _budget_limit_from_error(resp.text[:1000], budget)
+                        if capped is not None and capped < budget:
+                            budget = capped
+                        elif (
+                            "max_tokens" in detail_low
+                            and budget_key == "max_tokens"
+                            and (
+                                "max_completion_tokens" in detail_low
+                                or "unsupported" in detail_low
+                                or "not supported" in detail_low
+                            )
+                        ):
+                            budget_key = "max_completion_tokens"
+                        elif "temperature" in detail_low and send_temperature:
+                            send_temperature = False
+                        else:
+                            break
+                        payload = {
+                            "model": model,
+                            "messages": [
+                                {"role": "system", "content": system},
+                                {"role": "user", "content": user_prompt},
+                            ],
+                            budget_key: budget,
+                        }
+                        if send_temperature:
+                            payload["temperature"] = 0.2
+                        resp = await client.post(
+                            f"{base_url}/chat/completions",
+                            headers=headers, json=payload,
+                        )
+                    duration_ms = round((time.monotonic() - attempt_started) * 1000)
+                    if 300 <= resp.status_code < 400:
+                        detail = (
+                            f"{label} vrátil přesměrování (HTTP {resp.status_code}); "
+                            "zkontroluj adresu API."
+                        )
+                        log_event(
+                            logger, "MODEL_HTTP_RESPONSE", "error",
+                            provider=provider, model=model,
+                            http_status=resp.status_code,
+                            duration_ms=duration_ms, detail=detail, **context,
+                        )
+                        return False, "", detail
+                    if resp.status_code >= 400:
+                        detail = _redact(resp.text[:500])
+                        log_event(
+                            logger,
+                            "MODEL_HTTP_RESPONSE",
+                            "error",
+                            provider=provider,
+                            model=model,
+                            http_status=resp.status_code,
+                            duration_ms=duration_ms,
+                            detail=detail,
+                            **context,
+                        )
+                        return False, "", f"{label} HTTP {resp.status_code}: {detail[:200]}"
+                    data = resp.json()
+                    if not isinstance(data, dict):
+                        data = {}
+                    concrete_model = str(data.get("model") or model)
+                    content, finish_reason, reasoning_chars, refusal, provider_error = (
+                        _chat_completion_parts(data)
                     )
-                    log_event(
-                        logger, "MODEL_HTTP_RESPONSE", "error",
-                        provider=provider, model=model,
-                        http_status=resp.status_code,
-                        duration_ms=duration_ms, detail=detail, **context,
-                    )
-                    return False, "", detail
-                if resp.status_code >= 400:
-                    detail = _redact(resp.text[:500])
+                    usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                    if usage_sink is not None:
+                        usage_sink.append(
+                            parse_provider_usage(
+                                provider, concrete_model, data,
+                                pricing={
+                                    "price_input_per_1m_usd": (descriptor or {}).get("price_input_per_1m_usd"),
+                                    "price_output_per_1m_usd": (descriptor or {}).get("price_output_per_1m_usd"),
+                                },
+                            )
+                        )
                     log_event(
                         logger,
                         "MODEL_HTTP_RESPONSE",
-                        "error",
+                        "ok" if content else "warning",
                         provider=provider,
-                        model=model,
+                        model=concrete_model,
                         http_status=resp.status_code,
                         duration_ms=duration_ms,
-                        detail=detail,
+                        finish_reason=finish_reason,
+                        response_id=data.get("id"),
+                        prompt_tokens=usage.get("prompt_tokens"),
+                        completion_tokens=usage.get("completion_tokens"),
+                        total_tokens=usage.get("total_tokens"),
+                        reasoning_tokens=_reasoning_tokens(usage),
+                        max_tokens=budget,
+                        output=text_fingerprint(content),
                         **context,
                     )
-                    return False, "", f"{label} HTTP {resp.status_code}: {detail[:200]}"
-                data = resp.json()
-                concrete_model = str(data.get("model") or model)
-                choice = (data.get("choices") or [{}])[0]
-                if not isinstance(choice, dict):
-                    choice = {}
-                message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
-                raw_content = message.get("content")
-                if isinstance(raw_content, list):
-                    # Some providers return content parts instead of a string.
-                    content = "".join(
-                        str(part.get("text", ""))
-                        for part in raw_content
-                        if isinstance(part, dict)
-                    ).strip()
-                else:
-                    content = str(raw_content or "").strip()
-                usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-                if usage_sink is not None:
-                    usage_sink.append(
-                        parse_provider_usage(
-                            provider, concrete_model, data,
-                            pricing={
-                                "price_input_per_1m_usd": (descriptor or {}).get("price_input_per_1m_usd"),
-                                "price_output_per_1m_usd": (descriptor or {}).get("price_output_per_1m_usd"),
-                            },
+                    if content:
+                        return True, content, concrete_model
+                    length = _empty_content_is_length(
+                        finish_reason, budget=budget, usage=usage,
+                        reasoning_chars=reasoning_chars,
+                    )
+                    next_budget = (
+                        _next_output_budget(budget)
+                        if length and not refusal and not provider_error
+                        else None
+                    )
+                    if next_budget is not None:
+                        log_event(
+                            logger, "MODEL_CALL_RETRY", "warning",
+                            provider=provider, model=concrete_model,
+                            reason="empty content length",
+                            finish_reason=finish_reason,
+                            from_max_tokens=budget, to_max_tokens=next_budget,
+                            **context,
                         )
-                    )
-                log_event(
-                    logger,
-                    "MODEL_HTTP_RESPONSE",
-                    "ok" if content else "warning",
-                    provider=provider,
-                    model=concrete_model,
-                    http_status=resp.status_code,
-                    duration_ms=duration_ms,
-                    finish_reason=choice.get("finish_reason"),
-                    response_id=data.get("id"),
-                    prompt_tokens=usage.get("prompt_tokens"),
-                    completion_tokens=usage.get("completion_tokens"),
-                    total_tokens=usage.get("total_tokens"),
-                    output=text_fingerprint(content),
-                    **context,
-                )
-                if not content:
-                    return False, "", (
-                        f"{label} returned empty content "
-                        f"(model={concrete_model}, "
-                        f"finish_reason={choice.get('finish_reason')})"
-                    )
-                return True, content, concrete_model
+                        budget = next_budget
+                        if _DIRECT_ANSWER_RETRY_NOTE not in system:
+                            system += _DIRECT_ANSWER_RETRY_NOTE
+                        continue
+                    return False, "", _redact(_empty_content_reason(
+                        label, concrete_model, finish_reason,
+                        budget=budget, length=length, refusal=refusal,
+                        provider_error=provider_error,
+                    ))
         except Exception as exc:
             detail = _redact(str(exc))
             log_event(
@@ -1901,7 +2278,15 @@ class LLMRouter:
     async def test_provider(
         self, descriptor: dict[str, Any]
     ) -> dict[str, Any]:
-        """One tiny chat call; named success/failure for the settings UI."""
+        """One tiny chat call; named success/failure for the settings UI.
+
+        The budget is a cap, not a target: a normal model answers in a
+        few tokens, while a reasoning model gets room to think and
+        still answer. The old 64-token cap failed every reasoning
+        model with empty content / finish_reason="length" even though
+        key, address and model were all correct; empty+length retries
+        inside _call_openai_compatible raise it further.
+        """
         started = time.monotonic()
         ok, out, model_or_error = await self._call_openai_compatible(
             str(descriptor.get("provider") or ""),
@@ -1910,7 +2295,7 @@ class LLMRouter:
             "You are a connection test. Reply with exactly: OK",
             "OK",
             descriptor=descriptor,
-            max_tokens=64,
+            max_tokens=1024,
         )
         return {
             "ok": ok,
@@ -3176,7 +3561,7 @@ class LLMRouter:
         ).scalar_one_or_none()
         if cred is None:
             return {}
-        payload = decrypt_secret_dict(cred.encrypted_payload)
+        payload, _decrypt_error = _safe_decrypt_credential(cred, provider)
         return {
             "price_input_per_1m_usd": payload.get("price_input_per_1m_usd"),
             "price_output_per_1m_usd": payload.get("price_output_per_1m_usd"),

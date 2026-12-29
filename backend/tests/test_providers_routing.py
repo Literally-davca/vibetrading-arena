@@ -516,8 +516,10 @@ def test_credential_payload_new_providers(provider):
         CredentialUpsertRequest(
             provider=provider, payload={"api_key": "k", "surprise": 1}
         )
-    with pytest.raises(ValidationError):
-        CredentialUpsertRequest(provider=provider, payload={"api_key": "  "})
+    # Empty key = keep the stored one (model/price-only edit); the
+    # endpoint rejects a first save without a key by name.
+    req = CredentialUpsertRequest(provider=provider, payload={"api_key": "  "})
+    assert req.payload == {"api_key": "", "model": ""}
 
 
 @pytest.mark.asyncio

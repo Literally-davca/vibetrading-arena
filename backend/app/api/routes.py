@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from sqlalchemy import delete as sa_delete
 from sqlalchemy import update as sa_update
 from sqlalchemy import desc, func, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agy_bridge.bridge import agy_login_manager, get_agy_usage
@@ -116,6 +116,103 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["arena"])
 
 MAX_AGENTS_PER_USER = 3
+
+
+def _clean_provider_text(value: Any, *, field: str, allow_spaces: bool = False) -> str:
+    """Provider form text: scalars only, no control characters.
+
+    The old ``str(value)`` coercion happily stored lists/dicts as their
+    repr and let NUL/newlines through to encryption/PostgreSQL, where
+    they surfaced as an unnamed HTTP 500 instead of a form error.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        raise ValueError(f"{field} musí být text")
+    text = str(value).strip()
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        raise ValueError(f"{field} nesmí obsahovat řídicí znaky")
+    if not allow_spaces and any(ch.isspace() for ch in text):
+        raise ValueError(f"{field} nesmí obsahovat mezery")
+    return text
+
+
+def _decrypt_credential_payload(
+    cred: EncryptedCredential | None, provider: str
+) -> tuple[dict[str, Any], str]:
+    """Decrypt one stored credential without letting it break the page.
+
+    A single unreadable record (damaged row, key rotated without
+    re-encryption, non-dict payload) used to raise out of
+    ``_provider_summaries`` — which create/update called *after* the
+    commit — so saving a brand-new provider returned HTTP 500 even
+    though it was already stored, and Settings → Model would not load
+    at all. Return a named error for that card instead.
+    """
+    if cred is None:
+        return {}, ""
+    try:
+        payload = decrypt_secret_dict(cred.encrypted_payload)
+        if not isinstance(payload, dict):
+            raise ValueError("stored payload is not an object")
+        return payload, ""
+    except Exception as exc:
+        log_event(
+            logger, "CREDENTIAL_DECRYPT_FAILED", "error",
+            user_id=cred.user_id, provider=provider,
+            error_type=type(exc).__name__,
+        )
+        return {}, (
+            "Uložený záznam tohoto providera se nepodařilo dešifrovat "
+            "(poškozený záznam nebo změněný šifrovací klíč). Zadej údaje "
+            "znovu a ulož, nebo providera smaž."
+        )
+
+
+def _encrypt_credential_payload(payload: dict[str, Any]) -> str:
+    try:
+        return encrypt_secret_dict(payload)
+    except Exception as exc:
+        log_event(
+            logger, "CREDENTIAL_ENCRYPT_FAILED", "error",
+            error_type=type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Providera se nepodařilo zašifrovat pro uložení; zkontroluj "
+                "ENCRYPTION_KEY na serveru a zkus to znovu."
+            ),
+        ) from exc
+
+
+async def _commit_credential(db: AsyncSession, *, action: str) -> None:
+    try:
+        await db.commit()
+    except IntegrityError as exc:
+        await db.rollback()
+        log_event(
+            logger, "CREDENTIAL_SAVE_CONFLICT", "error",
+            action=action, error_type=type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=409,
+            detail="Provider se mezitím změnil; obnov stránku a zkus uložení znovu.",
+        ) from exc
+    except SQLAlchemyError as exc:
+        await db.rollback()
+        log_event(
+            logger, "CREDENTIAL_SAVE_FAILED", "error",
+            action=action, error_type=type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Providera se nepodařilo uložit do databáze. Zkus to znovu; "
+                "pokud se po obnovení stránky objeví v seznamu, uložení "
+                "proběhlo a není třeba ho přidávat podruhé."
+            ),
+        ) from exc
 
 
 def _validate_http_url(value: str, *, field: str) -> str:
@@ -244,21 +341,31 @@ class _PricingFields(BaseModel):
     @field_validator("price_input_per_1m_usd", "price_output_per_1m_usd", mode="before")
     @classmethod
     def _clean_price(cls, v: Any) -> Any:
-        return None if v is None or (isinstance(v, str) and not v.strip()) else v
+        if v is None or (isinstance(v, str) and not v.strip()):
+            return None
+        if isinstance(v, str):
+            # Czech form input: "0,048" and "1 000,50" are prices, not
+            # validation errors. Normalise to a Decimal string.
+            text = "".join(v.split()).replace("\u00a0", "")
+            if "," in text and "." in text:
+                text = text.replace(".", "").replace(",", ".")
+            elif "," in text:
+                text = text.replace(",", ".")
+            return text
+        return v
 
 
 class _ApiKeyPayload(_PricingFields):
     model_config = ConfigDict(extra="forbid")
 
-    api_key: str = Field(min_length=1, max_length=1024)
+    api_key: str = Field(default="", max_length=1024)
 
-    @field_validator("api_key")
+    @field_validator("api_key", mode="before")
     @classmethod
-    def _strip_key(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("api_key must not be empty")
-        return v
+    def _strip_key(cls, v: Any) -> str:
+        # Empty = keep the stored key (price-only edit); the endpoint
+        # names a first save without a key.
+        return _clean_provider_text(v, field="api_key")
 
 
 class _T212CredentialPayload(BaseModel):
@@ -287,16 +394,21 @@ class _T212CredentialPayload(BaseModel):
 class _AnthropicPayload(_PricingFields):
     model_config = ConfigDict(extra="forbid")
 
-    api_key: str = Field(min_length=1, max_length=1024)
+    api_key: str = Field(default="", max_length=1024)
     model: str = Field(default="claude-sonnet-4-5", min_length=1, max_length=128)
 
-    @field_validator("api_key", "model")
+    @field_validator("api_key", mode="before")
     @classmethod
-    def _strip_non_empty(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("value must not be empty")
-        return v
+    def _clean_key(cls, v: Any) -> str:
+        return _clean_provider_text(v, field="api_key")
+
+    @field_validator("model", mode="before")
+    @classmethod
+    def _clean_model(cls, v: Any) -> str:
+        text = _clean_provider_text(v, field="model")
+        if not text:
+            raise ValueError("model must not be empty")
+        return text
 
 
 class _ApiKeyModelPayload(_PricingFields):
@@ -306,21 +418,18 @@ class _ApiKeyModelPayload(_PricingFields):
 
     model_config = ConfigDict(extra="forbid")
 
-    api_key: str = Field(min_length=1, max_length=512)
+    api_key: str = Field(default="", max_length=512)
     model: str = Field(default="", max_length=128)
 
-    @field_validator("api_key")
+    @field_validator("api_key", mode="before")
     @classmethod
-    def _strip_key(cls, v: str) -> str:
-        v = v.strip()
-        if not v:
-            raise ValueError("api_key must not be empty")
-        return v
+    def _strip_key(cls, v: Any) -> str:
+        return _clean_provider_text(v, field="api_key")
 
     @field_validator("model", mode="before")
     @classmethod
-    def _clean_model(cls, v: Any) -> Any:
-        return "" if v is None else str(v).strip()
+    def _clean_model(cls, v: Any) -> str:
+        return _clean_provider_text(v, field="model")
 
 
 class _DiscordPayload(BaseModel):
@@ -381,8 +490,8 @@ class _LocalProviderPayload(_PricingFields):
 
     @field_validator("model", "api_key", mode="before")
     @classmethod
-    def _clean_text(cls, v: Any) -> Any:
-        return "" if v is None else str(v).strip()
+    def _clean_text(cls, v: Any, info: Any) -> Any:
+        return _clean_provider_text(v, field=info.field_name)
 
 
 class CustomProviderRequest(_PricingFields):
@@ -397,13 +506,17 @@ class CustomProviderRequest(_PricingFields):
 
     @field_validator("label", "model", "api_key", mode="before")
     @classmethod
-    def _clean_text(cls, v: Any) -> Any:
-        return "" if v is None else str(v).strip()
+    def _clean_text(cls, v: Any, info: Any) -> Any:
+        return _clean_provider_text(
+            v, field=info.field_name, allow_spaces=info.field_name == "label"
+        )
 
     @field_validator("base_url", mode="before")
     @classmethod
     def _clean_base_url(cls, v: Any) -> Any:
-        return normalize_provider_base_url(str(v or ""))
+        if v is not None and not isinstance(v, str):
+            raise ValueError("base_url musí být text")
+        return normalize_provider_base_url(v or "")
 
 
 class ProviderProbeRequest(BaseModel):
@@ -424,8 +537,10 @@ class ProviderProbeRequest(BaseModel):
 
     @field_validator("label", "api_key", "model", mode="before")
     @classmethod
-    def _clean_text(cls, v: Any) -> Any:
-        return "" if v is None else str(v).strip()
+    def _clean_text(cls, v: Any, info: Any) -> Any:
+        return _clean_provider_text(
+            v, field=info.field_name, allow_spaces=info.field_name == "label"
+        )
 
     @field_validator("base_url", mode="before")
     @classmethod
@@ -1859,23 +1974,25 @@ async def upsert_credential(
     if payload.get("api_key") == "" and req.provider not in LOCAL_PROVIDERS:
         # Model-only edit: keep the stored key; a first save needs one.
         # (Local providers legitimately run without a key.)
-        stored = (
-            decrypt_secret_dict(cred.encrypted_payload).get("api_key")
-            if cred is not None else ""
+        stored_payload, decrypt_error = _decrypt_credential_payload(
+            cred, req.provider
         )
+        stored = stored_payload.get("api_key")
+        if decrypt_error:
+            raise HTTPException(status_code=409, detail=decrypt_error)
         if not stored:
             raise HTTPException(
                 status_code=422,
                 detail=f"API klíč pro {req.provider} nesmí být prázdný.",
             )
         payload["api_key"] = str(stored)
-    enc = encrypt_secret_dict(payload)
+    enc = _encrypt_credential_payload(payload)
     if cred is None:
         cred = EncryptedCredential(user_id=user.id, provider=req.provider, encrypted_payload=enc)
         db.add(cred)
     else:
         cred.encrypted_payload = enc
-    await db.commit()
+    await _commit_credential(db, action="upsert_credential")
     return {"status": "saved", "provider": req.provider}
 
 
@@ -1996,7 +2113,7 @@ async def _provider_summaries(db: AsyncSession, user: User) -> list[dict[str, An
     for provider in [*DEFAULT_PROVIDER_ORDER, *LOCAL_PROVIDERS]:
         meta = PROVIDER_METADATA[provider]
         cred = by_provider.get(provider)
-        payload = decrypt_secret_dict(cred.encrypted_payload) if cred else {}
+        payload, decrypt_error = _decrypt_credential_payload(cred, provider)
         summaries.append(
             {
                 "id": provider,
@@ -2017,10 +2134,13 @@ async def _provider_summaries(db: AsyncSession, user: User) -> list[dict[str, An
                 "configured": (
                     agy_configured if provider == "agy" else cred is not None
                 ),
+                "error": decrypt_error,
             }
         )
     for provider in sorted(p for p in by_provider if is_custom_provider(p)):
-        payload = decrypt_secret_dict(by_provider[provider].encrypted_payload)
+        payload, decrypt_error = _decrypt_credential_payload(
+            by_provider[provider], provider
+        )
         summaries.append(
             {
                 "id": provider,
@@ -2039,6 +2159,7 @@ async def _provider_summaries(db: AsyncSession, user: User) -> list[dict[str, An
                     if payload.get("price_output_per_1m_usd") is not None else ""
                 ),
                 "configured": True,
+                "error": decrypt_error,
             }
         )
     return summaries
@@ -2100,6 +2221,36 @@ async def update_model_routing(
     return await _model_routing_response(db, user)
 
 
+def _custom_provider_summary(
+    provider: str, payload: dict[str, Any]
+) -> dict[str, Any]:
+    """Summary built from the just-saved payload.
+
+    Create/update used to rebuild *all* summaries after the commit
+    (decrypting every credential and probing agy usage), so an
+    unrelated broken record turned a successful save into HTTP 500.
+    """
+    return {
+        "id": provider,
+        "label": str(payload.get("label") or "Vlastní provider"),
+        "kind": "custom",
+        "default_model": "",
+        "key_url": "",
+        "base_url": str(payload.get("base_url") or ""),
+        "model": str(payload.get("model") or ""),
+        "price_input_per_1m_usd": (
+            str(payload["price_input_per_1m_usd"])
+            if payload.get("price_input_per_1m_usd") is not None else ""
+        ),
+        "price_output_per_1m_usd": (
+            str(payload["price_output_per_1m_usd"])
+            if payload.get("price_output_per_1m_usd") is not None else ""
+        ),
+        "configured": True,
+        "error": "",
+    }
+
+
 @router.post("/settings/model-providers/custom")
 async def create_custom_provider(
     req: CustomProviderRequest,
@@ -2123,16 +2274,16 @@ async def create_custom_provider(
     provider = f"custom-{secrets.token_hex(4)}"
     while provider in existing:
         provider = f"custom-{secrets.token_hex(4)}"
+    payload = req.model_dump(mode="json", exclude_none=True)
     db.add(
         EncryptedCredential(
             user_id=user.id,
             provider=provider,
-            encrypted_payload=encrypt_secret_dict(req.model_dump(mode="json", exclude_none=True)),
+            encrypted_payload=_encrypt_credential_payload(payload),
         )
     )
-    await db.commit()
-    summaries = await _provider_summaries(db, user)
-    return next(p for p in summaries if p["id"] == provider)
+    await _commit_credential(db, action="create_custom_provider")
+    return _custom_provider_summary(provider, payload)
 
 
 @router.put("/settings/model-providers/custom/{provider}")
@@ -2157,14 +2308,23 @@ async def update_custom_provider(
         raise HTTPException(status_code=404, detail="Vlastní provider nenalezen.")
     payload = req.model_dump(mode="json", exclude_none=True)
     if not payload["api_key"]:
-        # Empty key in the edit form means "keep the stored one".
-        payload["api_key"] = str(
-            decrypt_secret_dict(cred.encrypted_payload).get("api_key") or ""
+        # Empty key in the edit form means "keep the stored one". A
+        # record that no longer decrypts cannot keep its key: name it
+        # (409) instead of HTTP 500; entering a new key overwrites it.
+        stored_payload, decrypt_error = _decrypt_credential_payload(
+            cred, provider
         )
-    cred.encrypted_payload = encrypt_secret_dict(payload)
-    await db.commit()
-    summaries = await _provider_summaries(db, user)
-    return next(p for p in summaries if p["id"] == provider)
+        if decrypt_error:
+            raise HTTPException(status_code=409, detail=decrypt_error)
+        payload["api_key"] = str(stored_payload.get("api_key") or "")
+        if not payload["api_key"]:
+            raise HTTPException(
+                status_code=422,
+                detail="API klíč vlastního providera nesmí být prázdný.",
+            )
+    cred.encrypted_payload = _encrypt_credential_payload(payload)
+    await _commit_credential(db, action="update_custom_provider")
+    return _custom_provider_summary(provider, payload)
 
 
 async def _probe_descriptor(

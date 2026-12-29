@@ -35,6 +35,15 @@ from app.db.models import (
     VirtualPosition,
     utcnow,
 )
+from app.agent_economics import (
+    assess_economy,
+    advisor_summary,
+    best_prompt,
+    detect_anomalies,
+    prompt_performance,
+    summarize_cost_rows,
+)
+from app.db.models import PromptProposal, QuotaUsageLog
 from app.evaluator.nightly import generate_post_mortem_lessons
 from app.observability import log_event
 
@@ -178,6 +187,38 @@ async def collect_metrics(db: AsyncSession, season: ArenaSeason) -> dict[str, An
         if str(o.status_code) not in ("200", "OK", "ok")
     ]
 
+    cost_rows = list(
+        (
+            await db.execute(
+                select(QuotaUsageLog)
+                .where(QuotaUsageLog.season_id == season.id)
+                .order_by(QuotaUsageLog.created_at.asc())
+            )
+        ).scalars().all()
+    )
+    cost_summary = summarize_cost_rows(cost_rows)
+    performance = prompt_performance(runs, theses_rows, cost_rows)
+    anomalies = detect_anomalies(
+        runs=runs, orders=orders, cost_rows=cost_rows, season_active=False
+    )
+    # Last recorded equity (HUD snapshot of the latest run); unknown stays
+    # unknown instead of a reconstructed guess.
+    equity_czk = None
+    for run in reversed(runs):
+        snap = run.input_snapshot or {}
+        hud = snap.get("hud") if isinstance(snap, dict) else None
+        if isinstance(hud, dict) and hud.get("equity_czk") is not None:
+            try:
+                equity_czk = Decimal(str(hud["equity_czk"]))
+            except Exception:
+                equity_czk = None
+            break
+    pnl_czk = (
+        equity_czk - Decimal(season.initial_budget_czk)
+        if equity_czk is not None
+        else None
+    )
+
     started = season.started_at
     if started is not None and started.tzinfo is None:
         started = started.replace(tzinfo=timezone.utc)
@@ -260,6 +301,23 @@ async def collect_metrics(db: AsyncSession, season: ArenaSeason) -> dict[str, An
             for c in cash
         ],
         "lessons": [str(x) for x in (season.post_mortem_lessons or [])],
+        # Patch 6: model-run cost as its own report item + goal, prompt
+        # versions judged from data, anomalies named.
+        "model_costs": cost_summary,
+        "economy": assess_economy(
+            pnl_czk=pnl_czk,
+            cost_czk=Decimal(cost_summary["known_cost_czk"]),
+            unknown_cost_calls=cost_summary["unknown_cost_calls"],
+            live_runs=len(live_runs),
+            days_elapsed=days_run,
+            duration_days=int(season.duration_days or 0),
+        ),
+        "equity_czk": _f(equity_czk) if equity_czk is not None else None,
+        "pnl_czk": _f(pnl_czk) if pnl_czk is not None else None,
+        "prompt_performance": performance,
+        "best_prompt": best_prompt(performance),
+        "anomalies": anomalies,
+        "advisor": advisor_summary(runs, theses_rows, cost_rows),
     }
 
 
@@ -369,6 +427,48 @@ def deterministic_report(metrics: dict[str, Any], trigger: str) -> dict[str, Any
         system_problems.append(
             f"Po ukončení zůstávají otevřené pozice ({tickers}); agent už je "
             "neřídí, SL/TP hlídače sezóny neběží — rozhodnout ručně."
+        )
+
+    costs = metrics.get("model_costs") or {}
+    economy = metrics.get("economy") or {}
+    if costs.get("calls"):
+        system_problems.append(
+            f"Cena běhů modelů (samostatná položka, neodečítá se z hotovosti): "
+            f"{costs.get('known_cost_czk')} Kč za {costs.get('calls')} volání"
+            + (f", z toho {costs.get('free_calls')} free" if costs.get("free_calls") else "")
+            + (f", {costs.get('unknown_cost_calls')} s neznámou cenou" if costs.get("unknown_cost_calls") else "")
+            + f". {economy.get('reason_cs', '')}"
+        )
+        if not economy.get("covering_cost"):
+            system_recs.append(
+                "Agent cenu běhů nepokrývá: rutinní kontroly se škrtí a práh "
+                "jistoty roste (rizikovost pozic se nemění); zvážit levnější/free "
+                "model pro rutinní akce nebo zadat ceník providera."
+            )
+    advisor = metrics.get("advisor") or {}
+    if advisor.get("invoked"):
+        what_worked.append(
+            f"Nestranný rádce vyvolán {advisor['invoked']}× "
+            f"(rad {advisor['advised']}, přeskočeno {advisor['skipped']}), "
+            f"agent radu následoval {advisor['followed']}× a ignoroval "
+            f"{advisor['ignored']}×"
+            + (f", z toho {advisor['ignored_without_reason']}× bez důvodu"
+               if advisor.get("ignored_without_reason") else "")
+            + f". Cena rádce zvlášť: {advisor['cost_czk']} Kč"
+            + (f" ({advisor['unknown_cost_calls']} volání s neznámou cenou)"
+               if advisor.get("unknown_cost_calls") else "")
+            + f". {advisor['verdict_cs']}"
+        )
+    best = metrics.get("best_prompt")
+    if best:
+        what_worked.append(
+            f"Nejlepší prompt podle dat: {best['version_tag']} "
+            f"(skóre {best['score']}, {best['live_runs']} živých běhů). "
+            f"{best.get('caveat_cs', '')}".strip()
+        )
+    for anomaly in metrics.get("anomalies") or []:
+        system_problems.append(
+            f"Neobvyklé chování: {anomaly['title_cs']} — {anomaly['detail_cs']}"
         )
 
     summary = (
@@ -548,6 +648,38 @@ async def finish_season(
     else:
         model_error = "model reflection disabled for this finish"
 
+    # Prompt recommendations are a proposal only (patch 6): stored pending
+    # for the owner's approval, never applied by the agent/system itself.
+    prompt_recs = [str(x) for x in (report.get("prompt_recommendations") or []) if str(x).strip()]
+    if prompt_recs:
+        existing_proposal = (
+            await db.execute(
+                select(PromptProposal).where(
+                    PromptProposal.season_id == season.id,
+                    PromptProposal.source == "final_evaluation",
+                )
+            )
+        ).scalars().first()
+        if existing_proposal is None:
+            current_tag = ""
+            if season.prompt_version_id:
+                from app.db.models import PromptVersion as _PV
+
+                _pv = await db.get(_PV, season.prompt_version_id)
+                current_tag = _pv.version_tag if _pv else ""
+            db.add(
+                PromptProposal(
+                    user_id=season.user_id,
+                    season_id=season.id,
+                    parent_version_tag=current_tag,
+                    title="Návrh úprav promptu ze závěrečného vyhodnocení",
+                    reason=report.get("summary", "")[:2000],
+                    suggested_change="\n".join(f"- {item}" for item in prompt_recs)[:8000],
+                    source="final_evaluation",
+                    status="pending",
+                )
+            )
+
     evaluation = SeasonFinalEvaluation(
         season_id=season.id,
         user_id=season.user_id,
@@ -638,6 +770,59 @@ def evaluation_markdown(season: ArenaSeason, evaluation: SeasonFinalEvaluation) 
         lines += ["", f"## {heading}", ""]
         items = r.get(key) or []
         lines += [f"- {item}" for item in items] or ["- (nic)"]
+    advisor = m.get("advisor") or {}
+    if advisor.get("invoked"):
+        lines += [
+            "",
+            "## Nestranný rádce",
+            f"- Vyvolán {advisor['invoked']}×, rad {advisor['advised']}, "
+            f"přeskočeno {advisor['skipped']} (jiný model nedostupný), "
+            f"následováno {advisor['followed']}×, ignorováno "
+            f"{advisor['ignored']}×"
+            + (f" (bez důvodu {advisor['ignored_without_reason']}×)"
+               if advisor.get("ignored_without_reason") else ""),
+            f"- Cena rádce zvlášť v ceně běhu: {advisor['cost_czk']} Kč"
+            + (f", {advisor['unknown_cost_calls']} volání s neznámou cenou"
+               if advisor.get("unknown_cost_calls") else ""),
+            f"- Pomáhaly rady: {advisor['verdict_cs']}",
+        ]
+        for rec in advisor.get("records", []):
+            if rec.get("status") == "advised":
+                lines.append(
+                    f"  - {rec.get('created_at', '')} {rec.get('provider')}/"
+                    f"{rec.get('model')}: {rec.get('stance')} "
+                    f"(jistota {rec.get('confidence')}) "
+                    f"{rec.get('recommendation') or rec.get('reason')} — "
+                    + ("agent následoval" if rec.get("followed")
+                       else "agent ignoroval")
+                    + (f": {rec['follow_reason']}" if rec.get("follow_reason") else "")
+                )
+    costs = m.get("model_costs") or {}
+    economy = m.get("economy") or {}
+    if costs.get("calls"):
+        lines += [
+            "",
+            "## Cena běhů modelů",
+            "",
+            f"- Známá cena: {costs.get('known_cost_czk')} Kč "
+            f"({costs.get('known_cost_usd')} USD) za {costs.get('calls')} volání; "
+            f"free {costs.get('free_calls')}, neznámá cena "
+            f"{costs.get('unknown_cost_calls')} volání.",
+            f"- Čistý výsledek po ceně běhů: "
+            f"{economy.get('net_after_model_cost_czk')} Kč. "
+            f"{economy.get('reason_cs', '')}",
+            "- Cena běhů je samostatná položka reportu; z hotovosti se neodečítala.",
+        ]
+    best = m.get("best_prompt")
+    if best:
+        lines += [
+            "",
+            "## Nejlepší prompt podle dat",
+            "",
+            f"- {best.get('version_tag')} (skóre {best.get('score')}, "
+            f"{best.get('live_runs')} živých běhů). {best.get('criteria_cs', '')} "
+            f"{best.get('caveat_cs', '')}",
+        ]
     if evaluation.model_error:
         lines += ["", f"_Reflexe modelu nedostupná: {evaluation.model_error}_"]
     elif evaluation.provider:

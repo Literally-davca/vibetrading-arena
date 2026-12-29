@@ -28,7 +28,9 @@ from app.db.models import (
     OrderAuditLog,
     PendingOrder,
     PollTier,
+    PromptProposal,
     PromptVersion,
+    QuotaUsageLog,
     QuotaPolicy,
     ScheduledWakeup,
     SeasonFinalEvaluation,
@@ -56,6 +58,14 @@ from app.final_evaluation import (
     evaluation_markdown,
     finish_season,
     get_final_evaluation,
+)
+from app.agent_economics import (
+    daily_summary_sentence,
+    detect_anomalies,
+    prompt_history,
+    proposal_dict,
+    season_economy,
+    summarize_cost_rows,
 )
 from app.insights import BENCHMARK_CHOICES, build_diary, build_history, normalize_range
 from app.llm_router.router import (
@@ -224,7 +234,20 @@ class BlacklistAddRequest(BaseModel):
     reason: str = Field(min_length=1, max_length=500)
 
 
-class _ApiKeyPayload(BaseModel):
+class _PricingFields(BaseModel):
+    """User-entered provider price (USD per 1M tokens) for the real run
+    cost. Empty = price unknown, never invented (patch 6)."""
+
+    price_input_per_1m_usd: Decimal | None = Field(default=None, ge=0, le=100000)
+    price_output_per_1m_usd: Decimal | None = Field(default=None, ge=0, le=100000)
+
+    @field_validator("price_input_per_1m_usd", "price_output_per_1m_usd", mode="before")
+    @classmethod
+    def _clean_price(cls, v: Any) -> Any:
+        return None if v is None or (isinstance(v, str) and not v.strip()) else v
+
+
+class _ApiKeyPayload(_PricingFields):
     model_config = ConfigDict(extra="forbid")
 
     api_key: str = Field(min_length=1, max_length=1024)
@@ -261,7 +284,7 @@ class _T212CredentialPayload(BaseModel):
         return v or None
 
 
-class _AnthropicPayload(BaseModel):
+class _AnthropicPayload(_PricingFields):
     model_config = ConfigDict(extra="forbid")
 
     api_key: str = Field(min_length=1, max_length=1024)
@@ -276,7 +299,7 @@ class _AnthropicPayload(BaseModel):
         return v
 
 
-class _ApiKeyModelPayload(BaseModel):
+class _ApiKeyModelPayload(_PricingFields):
     """OpenAI-compatible providers: api_key + optional model override;
     empty model means the provider default, empty api_key on an already
     configured provider keeps the stored key (model-only edit)."""
@@ -341,7 +364,7 @@ class _TelegramPayload(BaseModel):
 
 
 
-class _LocalProviderPayload(BaseModel):
+class _LocalProviderPayload(_PricingFields):
     """Ollama / LM Studio: address + model, key optional (usually none)."""
 
     model_config = ConfigDict(extra="forbid")
@@ -362,7 +385,7 @@ class _LocalProviderPayload(BaseModel):
         return "" if v is None else str(v).strip()
 
 
-class CustomProviderRequest(BaseModel):
+class CustomProviderRequest(_PricingFields):
     """One user-defined OpenAI-compatible provider."""
 
     model_config = ConfigDict(extra="forbid")
@@ -451,7 +474,7 @@ class CredentialUpsertRequest(BaseModel):
                     f"{'.'.join(str(p) for p in e['loc'])}: {e['msg']}" for e in exc.errors()
                 )
             ) from exc
-        self.payload = typed.model_dump()
+        self.payload = typed.model_dump(mode="json", exclude_none=True)
         return self
 
 
@@ -1753,6 +1776,7 @@ async def get_agent_runs(
                 "grounding_notes": r.grounding_notes,
                 "decision": r.decision,
                 "devil_advocate": r.devil_advocate,
+                "advisor": r.advisor,
                 "execution": r.execution,
                 "events": r.events or [],
                 "started_at": r.started_at.isoformat() if r.started_at else None,
@@ -1982,6 +2006,14 @@ async def _provider_summaries(db: AsyncSession, user: User) -> list[dict[str, An
                 "key_url": meta["key_url"],
                 "base_url": str(payload.get("base_url") or meta.get("base_url") or ""),
                 "model": str(payload.get("model") or ""),
+                "price_input_per_1m_usd": (
+                    str(payload["price_input_per_1m_usd"])
+                    if payload.get("price_input_per_1m_usd") is not None else ""
+                ),
+                "price_output_per_1m_usd": (
+                    str(payload["price_output_per_1m_usd"])
+                    if payload.get("price_output_per_1m_usd") is not None else ""
+                ),
                 "configured": (
                     agy_configured if provider == "agy" else cred is not None
                 ),
@@ -1998,6 +2030,14 @@ async def _provider_summaries(db: AsyncSession, user: User) -> list[dict[str, An
                 "key_url": "",
                 "base_url": str(payload.get("base_url") or ""),
                 "model": str(payload.get("model") or ""),
+                "price_input_per_1m_usd": (
+                    str(payload["price_input_per_1m_usd"])
+                    if payload.get("price_input_per_1m_usd") is not None else ""
+                ),
+                "price_output_per_1m_usd": (
+                    str(payload["price_output_per_1m_usd"])
+                    if payload.get("price_output_per_1m_usd") is not None else ""
+                ),
                 "configured": True,
             }
         )
@@ -2087,7 +2127,7 @@ async def create_custom_provider(
         EncryptedCredential(
             user_id=user.id,
             provider=provider,
-            encrypted_payload=encrypt_secret_dict(req.model_dump()),
+            encrypted_payload=encrypt_secret_dict(req.model_dump(mode="json", exclude_none=True)),
         )
     )
     await db.commit()
@@ -2115,7 +2155,7 @@ async def update_custom_provider(
     ).scalar_one_or_none()
     if cred is None:
         raise HTTPException(status_code=404, detail="Vlastní provider nenalezen.")
-    payload = req.model_dump()
+    payload = req.model_dump(mode="json", exclude_none=True)
     if not payload["api_key"]:
         # Empty key in the edit form means "keep the stored one".
         payload["api_key"] = str(
@@ -2252,6 +2292,8 @@ async def list_prompt_versions(
             "devil_advocate_prompt": pv.devil_advocate_prompt,
             "is_active": pv.is_active,
             "is_system": pv.user_id is None,
+            "source": getattr(pv, "source", "user") or "user",
+            "parent_version_tag": getattr(pv, "parent_version_tag", "") or "",
             "created_at": pv.created_at.isoformat(),
         }
         for pv in res.scalars().all()
@@ -2295,6 +2337,7 @@ async def create_prompt_version(
         bootstrap_prompt=req.bootstrap_prompt,
         devil_advocate_prompt=req.devil_advocate_prompt,
         is_active=True,
+        source="user",
     )
     db.add(pv)
     try:
@@ -2318,7 +2361,27 @@ async def get_quotas(user: User = Depends(get_current_user), db: AsyncSession = 
         await db.refresh(policy)
 
     agy_usage = await get_agy_usage(user.id)
+    usage_rows = list(
+        (
+            await db.execute(
+                select(QuotaUsageLog)
+                .where(QuotaUsageLog.user_id == user.id)
+                .order_by(QuotaUsageLog.created_at.desc())
+                .limit(2000)
+            )
+        ).scalars().all()
+    )
+    day_start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+    openrouter_today = 0
+    for r in usage_rows:
+        created = r.created_at
+        if created is not None and created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        if r.provider == "openrouter" and created is not None and created >= day_start:
+            openrouter_today += 1
     return {
+        "model_costs": summarize_cost_rows(usage_rows),
+        "openrouter_used_today": openrouter_today,
         "policy": {
             "floor_5h_pct": str(policy.floor_5h_pct),
             "floor_weekly_pct": str(policy.floor_weekly_pct),
@@ -2826,3 +2889,263 @@ async def generate_diary_narrative(
     )
     await db.commit()
     return await build_diary(db, season, parsed)
+
+
+# --- Patch 6: model costs, prompt history, proposals -----------------------
+
+
+@router.get("/seasons/{season_id}/economy")
+async def get_season_economy(
+    season_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Run costs + coverage goal + anomalies + today's one-sentence summary."""
+    season = await _get_user_season(db, user, season_id)
+    hud = await build_season_hud(db, season)
+    economy = await season_economy(
+        db, season, equity_czk=Decimal(hud["equity_czk"])
+    )
+    runs = list(
+        (
+            await db.execute(
+                select(AgentRun)
+                .where(AgentRun.season_id == season.id)
+                .order_by(AgentRun.created_at.desc())
+                .limit(60)
+            )
+        ).scalars().all()
+    )
+    orders = list(
+        (
+            await db.execute(
+                select(OrderAuditLog)
+                .where(OrderAuditLog.season_id == season.id)
+                .order_by(OrderAuditLog.created_at.desc())
+                .limit(100)
+            )
+        ).scalars().all()
+    )
+    cost_rows = list(
+        (
+            await db.execute(
+                select(QuotaUsageLog).where(QuotaUsageLog.season_id == season.id)
+            )
+        ).scalars().all()
+    )
+    anomalies = detect_anomalies(
+        runs=runs, orders=orders, cost_rows=cost_rows,
+        season_active=season.status == SeasonStatus.ACTIVE.value,
+    )
+    day_start = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+
+    def _today(row) -> bool:
+        created = row.created_at
+        if created is None:
+            return False
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=timezone.utc)
+        return created >= day_start
+
+    today_costs = [r for r in cost_rows if _today(r)]
+    summary_sentence = daily_summary_sentence(
+        season_name=season.name,
+        day_runs=[r for r in runs if _today(r)],
+        day_orders=[o for o in orders if _today(o)],
+        day_cost_czk=sum(
+            (Decimal(r.cost_czk) for r in today_costs if r.cost_czk is not None),
+            Decimal("0"),
+        ),
+        unknown_cost_calls=sum(1 for r in today_costs if r.cost_usd is None),
+        pnl_czk=Decimal(hud["pnl_czk"]),
+        anomalies=anomalies,
+    )
+    advisor_runs = list(
+        (
+            await db.execute(
+                select(AgentRun)
+                .where(
+                    AgentRun.season_id == season.id,
+                    AgentRun.advisor.is_not(None),
+                )
+                .order_by(AgentRun.created_at)
+            )
+        ).scalars().all()
+    )
+    advised = [
+        r for r in advisor_runs if (r.advisor or {}).get("status") == "advised"
+    ]
+    advisor_cost = economy["costs"]["by_call_kind"].get("advisor", {})
+    return {
+        "season_id": season.id,
+        "equity_czk": hud["equity_czk"],
+        "pnl_czk": hud["pnl_czk"],
+        "advisor": {
+            "invoked": len(advisor_runs),
+            "advised": len(advised),
+            "skipped": len(advisor_runs) - len(advised),
+            "followed": sum(
+                1 for r in advised if (r.advisor or {}).get("followed")
+            ),
+            "ignored": sum(
+                1 for r in advised if not (r.advisor or {}).get("followed")
+            ),
+            "ignored_without_reason": sum(
+                1 for r in advised
+                if (r.advisor or {}).get("ignored_without_reason")
+            ),
+            # Advisor price separately visible inside the run cost.
+            "cost_czk": advisor_cost.get("cost_czk"),
+            "cost_usd": advisor_cost.get("cost_usd"),
+            "unknown_cost_calls": advisor_cost.get("unknown_cost_calls", 0),
+            "records": [
+                {
+                    "run_id": r.id,
+                    "created_at": r.created_at.isoformat() if r.created_at else None,
+                    **(r.advisor or {}),
+                }
+                for r in advisor_runs[-20:]
+            ],
+        },
+        **economy,
+        "anomalies": anomalies,
+        "daily_summary_sentence": summary_sentence,
+    }
+
+
+@router.get("/seasons/{season_id}/prompt-history")
+async def get_prompt_history(
+    season_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    season = await _get_user_season(db, user, season_id)
+    return await prompt_history(db, season)
+
+
+class ProposalDecisionRequest(BaseModel):
+    assign_to_season: bool = True
+
+
+async def _get_owned_proposal(
+    db: AsyncSession, user: User, season_id: str, proposal_id: str
+) -> PromptProposal:
+    season = await _get_user_season(db, user, season_id)
+    proposal = (
+        await db.execute(
+            select(PromptProposal).where(
+                PromptProposal.id == proposal_id,
+                PromptProposal.season_id == season.id,
+                PromptProposal.user_id == user.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if proposal is None:
+        raise HTTPException(status_code=404, detail="Návrh promptu nenalezen.")
+    return proposal
+
+
+@router.post("/seasons/{season_id}/prompt-proposals/{proposal_id}/approve")
+async def approve_prompt_proposal(
+    season_id: str,
+    proposal_id: str,
+    req: ProposalDecisionRequest | None = None,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Owner approval creates a NEW prompt version (old one untouched).
+
+    The agent only proposed; nothing applied before this call. With
+    assign_to_season the season switches to the new version at once.
+    """
+    season = await _get_user_season(db, user, season_id)
+    proposal = await _get_owned_proposal(db, user, season_id, proposal_id)
+    if proposal.status != "pending":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Návrh už je rozhodnutý ({proposal.status}).",
+        )
+    parent = None
+    if proposal.parent_version_tag:
+        parent = (
+            await db.execute(
+                select(PromptVersion).where(
+                    PromptVersion.version_tag == proposal.parent_version_tag,
+                    or_(
+                        PromptVersion.user_id == user.id,
+                        PromptVersion.user_id.is_(None),
+                    ),
+                )
+            )
+        ).scalars().first()
+    if parent is None:
+        parent = await ensure_default_prompt_version(db)
+    system_prompt = proposal.proposed_system_prompt.strip()
+    if not system_prompt:
+        system_prompt = (
+            parent.system_prompt.rstrip()
+            + "\n\n=== SCHVÁLENÁ ÚPRAVA OD AGENTA (návrh "
+            + proposal.id[:8]
+            + ") ===\n"
+            + proposal.suggested_change.strip()
+            + "\n"
+        )
+    base_tag = f"{parent.version_tag}-agent-{proposal.id[:6]}"[:64]
+    tag = base_tag
+    suffix = 2
+    while (
+        await db.execute(
+            select(PromptVersion.id).where(
+                PromptVersion.version_tag == tag,
+                or_(
+                    PromptVersion.user_id == user.id,
+                    PromptVersion.user_id.is_(None),
+                ),
+            )
+        )
+    ).scalars().first() is not None:
+        tag = f"{base_tag}-{suffix}"[:64]
+        suffix += 1
+    version = PromptVersion(
+        user_id=user.id,
+        version_tag=tag,
+        system_prompt=system_prompt[:20000],
+        bootstrap_prompt=parent.bootstrap_prompt,
+        devil_advocate_prompt=parent.devil_advocate_prompt,
+        is_active=True,
+        source="agent_proposal",
+        parent_version_tag=parent.version_tag,
+    )
+    db.add(version)
+    await db.flush()
+    proposal.status = "approved"
+    proposal.resulting_version_tag = tag
+    proposal.decided_at = utcnow()
+    assigned = bool(req.assign_to_season) if req is not None else True
+    if assigned:
+        season.prompt_version_id = version.id
+    await db.commit()
+    return {
+        "proposal": proposal_dict(proposal),
+        "version_tag": tag,
+        "assigned_to_season": assigned,
+    }
+
+
+@router.post("/seasons/{season_id}/prompt-proposals/{proposal_id}/reject")
+async def reject_prompt_proposal(
+    season_id: str,
+    proposal_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    proposal = await _get_owned_proposal(db, user, season_id, proposal_id)
+    if proposal.status != "pending":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Návrh už je rozhodnutý ({proposal.status}).",
+        )
+    proposal.status = "rejected"
+    proposal.decided_at = utcnow()
+    await db.commit()
+    return {"proposal": proposal_dict(proposal)}

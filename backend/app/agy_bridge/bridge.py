@@ -421,6 +421,7 @@ async def run_agy_headless(
     mcp_token: str,
     json_schema: dict[str, Any] | None = None,
     timeout_seconds: int = 120,
+    usage_sink: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, str, str]:
     """Run headless agy with per-run MCP token passed strictly via subprocess env."""
     settings = get_settings()
@@ -441,6 +442,18 @@ async def run_agy_headless(
     )
     if code != 0:
         return False, "", stderr.strip() or f"agy exited with {code}"
+    if usage_sink is not None:
+        # Envelope usage (tokens) for the run-cost report; agy price is
+        # quota-included/unknown, never invented as zero (patch 6).
+        try:
+            _data = json.loads(stdout)
+        except (json.JSONDecodeError, ValueError):
+            _data = {}
+        from app.agent_economics import parse_provider_usage
+
+        usage_sink.append(
+            parse_provider_usage("agy", "agy-default", _data if isinstance(_data, dict) else {})
+        )
     ok, payload = unwrap_agy_envelope(stdout)
     if not ok:
         log_event(logger, "AGY_ENVELOPE_ERROR", "error", user_id=user_id, detail=payload)

@@ -9,6 +9,7 @@ import {
   strategyLabel,
 } from "../api/client";
 import { CustomSelect, DetailContent, HelpTip } from "./ui";
+import { AgentEconomyPanel } from "./AgentEconomyPanel";
 
 const RANGES = [
   ["all", "Celé období"],
@@ -419,6 +420,7 @@ export function InsightsPanel({
       </section>
 
       <StrategyAttributionTable rows={activeSeason.strategy_attribution} />
+      <AgentEconomyPanel seasonId={activeSeason.season_id} setStatusMsg={setStatusMsg} />
       </>
       )}
       {section === "diary" && (
@@ -443,6 +445,16 @@ export function InsightsPanel({
             </div>
           </div>
         )}
+        {diary?.daily_summary_sentence && (
+          <p className="rounded-lg border border-line bg-inset px-3 py-2 text-sm text-slate-200">
+            {diary.daily_summary_sentence}
+          </p>
+        )}
+        {(diary?.anomalies || []).map((a: any) => (
+          <p key={a.code} className="rounded-lg border border-amber-500/40 px-3 py-2 text-xs text-amber-200">
+            <span className="font-semibold">{a.title_cs}:</span> {a.detail_cs}
+          </p>
+        ))}
         <pre className="whitespace-pre-wrap text-xs leading-relaxed text-slate-400">
           {diary?.deterministic || "Deník se načítá…"}
         </pre>
@@ -599,6 +611,9 @@ const EVENT_LABELS: Record<string, string> = {
   trade: "Nákup / prodej",
   loss_budget: "Vyčerpání rozpočtu na ztrátu",
   run_failed: "Selhání běhu",
+  daily_summary: "Denní souhrn jednou větou",
+  anomaly: "Neobvyklé chování agenta",
+  prompt_proposal: "Návrh úpravy promptu ke schválení",
 };
 const BENCHMARKS = ["VWCE.DE", "SXR8.DE", "EUNL.DE", "^GSPC", "^STOXX50E", "SPY", "QQQ"];
 

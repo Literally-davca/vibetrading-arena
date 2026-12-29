@@ -63,6 +63,20 @@ export function FinalEvaluationPanel({ seasonId }: { seasonId: string }) {
     ["Objednávky", String(orders.total ?? 0)],
     ["FX poplatky", `${orders.fx_fees_czk ?? 0} Kč`],
     ["Otevřené pozice", String((m.open_positions || []).length)],
+    [
+      "Cena běhů modelů",
+      m.model_costs ? `${m.model_costs.known_cost_czk} Kč` : "—",
+    ],
+    [
+      "Čistý výsledek po ceně běhů",
+      m.economy?.net_after_model_cost_czk != null
+        ? `${m.economy.net_after_model_cost_czk} Kč`
+        : "—",
+    ],
+    [
+      "Nejlepší prompt (z dat)",
+      m.best_prompt ? m.best_prompt.version_tag : "—",
+    ],
   ];
 
   return (
@@ -123,6 +137,41 @@ export function FinalEvaluationPanel({ seasonId }: { seasonId: string }) {
         </div>
       ))}
 
+      {m.best_prompt && (
+        <p className="text-xs text-muted">
+          Nejlepší prompt podle dat:{" "}
+          <span className="font-mono font-semibold">{m.best_prompt.version_tag}</span>{" "}
+          (skóre {m.best_prompt.score}). {m.best_prompt.criteria_cs}{" "}
+          {m.best_prompt.caveat_cs} Doporučení úprav promptu výše jsou jen
+          návrh — platí až po tvém schválení v Přehledu.
+        </p>
+      )}
+      {m.advisor?.invoked > 0 && (
+        <p className="text-xs text-muted">
+          Nestranný rádce vyvolán {m.advisor.invoked}× (rad{" "}
+          {m.advisor.advised}, přeskočeno {m.advisor.skipped}), agent radu
+          následoval {m.advisor.followed}× a ignoroval {m.advisor.ignored}×
+          {m.advisor.ignored_without_reason
+            ? `, z toho ${m.advisor.ignored_without_reason}× bez důvodu`
+            : ""}
+          . Cena rádce zvlášť: {m.advisor.cost_czk} Kč.{" "}
+          {m.advisor.verdict_cs}
+        </p>
+      )}
+      {m.model_costs?.calls > 0 && (
+        <p className="text-xs text-muted">
+          Cena běhů je samostatná položka reportu a z hotovosti se
+          neodečítala: {m.model_costs.known_cost_czk} Kč za{" "}
+          {m.model_costs.calls} volání
+          {m.model_costs.free_calls
+            ? `, z toho ${m.model_costs.free_calls} free`
+            : ""}
+          {m.model_costs.unknown_cost_calls
+            ? `, ${m.model_costs.unknown_cost_calls} s neznámou cenou`
+            : ""}
+          . {m.economy?.reason_cs}
+        </p>
+      )}
       <p className="text-[11px] text-faint">
         {evaluation.model_error
           ? `Reflexe modelu nedostupná: ${evaluation.model_error}. Report stojí na deterministických datech.`

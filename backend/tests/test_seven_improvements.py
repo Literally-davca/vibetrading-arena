@@ -258,13 +258,14 @@ async def test_season_post_mortem_keeps_closed_trade_lessons(db_session, seeded_
 def test_normalize_preferences_shapes(channels, events, exp_ch, exp_ev):
     ch, ev = normalize_preferences(channels, events)
     assert set(ch) == {"in_app", "discord", "telegram", "email"}
-    assert set(ev) == {"trade", "loss_budget", "run_failed"}
+    assert set(ev) == {"trade", "loss_budget", "run_failed", "daily_summary", "anomaly", "prompt_proposal"}
 
 
 def test_normalize_preferences_list_means_only_these():
     ch, ev = normalize_preferences(["discord"], ["selhani"])
     assert ch == {"in_app": False, "discord": True, "telegram": False, "email": False}
-    assert ev == {"trade": False, "loss_budget": False, "run_failed": True}
+    assert ev == {"trade": False, "loss_budget": False, "run_failed": True,
+                  "daily_summary": False, "anomaly": False, "prompt_proposal": False}
 
 
 @pytest.mark.asyncio
@@ -289,7 +290,8 @@ async def test_notification_settings_email_unavailable_named(db_session, seeded_
     user, _season = seeded_season
     out = await get_notification_settings(user=user, db=db_session)
     assert out["channels"]["in_app"] is True
-    assert out["events"] == {"trade": True, "loss_budget": True, "run_failed": True}
+    assert out["events"] == {"trade": True, "loss_budget": True, "run_failed": True,
+                             "daily_summary": True, "anomaly": True, "prompt_proposal": True}
     if not out["email_available"]:
         assert "SMTP" in out["email_unavailable_reason"]
 

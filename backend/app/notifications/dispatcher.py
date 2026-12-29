@@ -127,6 +127,11 @@ DEFAULT_EVENTS: dict[str, bool] = {
     "trade": True,
     "loss_budget": True,
     "run_failed": True,
+    # Patch 6: one-sentence daily summary, unusual-behaviour alerts and
+    # agent prompt proposals waiting for approval.
+    "daily_summary": True,
+    "anomaly": True,
+    "prompt_proposal": True,
 }
 _CHANNEL_ALIASES = {
     "in_app": "in_app", "inapp": "in_app", "app": "in_app", "aplikace": "in_app",
@@ -137,6 +142,9 @@ _EVENT_ALIASES = {
     "trade": "trade", "trades": "trade", "obchod": "trade", "obchody": "trade",
     "loss_budget": "loss_budget", "rozpocet": "loss_budget", "ztrata": "loss_budget",
     "run_failed": "run_failed", "failure": "run_failed", "selhani": "run_failed",
+    "daily_summary": "daily_summary", "denni_souhrn": "daily_summary",
+    "anomaly": "anomaly", "anomalie": "anomaly", "neobvykle": "anomaly",
+    "prompt_proposal": "prompt_proposal", "navrh_promptu": "prompt_proposal",
 }
 
 

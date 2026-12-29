@@ -345,7 +345,7 @@ def test_resolve_chain_preferred_first_and_unknown_provider_degrades_to_auto():
 def test_normalize_assignments_fills_all_actions():
     normalized = normalize_assignments({"decision": {"primary": {"provider": "zai"}}})
     assert set(normalized) == {
-        "decision", "devil_advocate", "diary_narrative", "post_mortem",
+        "decision", "devil_advocate", "advisor", "diary_narrative", "post_mortem",
     }
     assert normalized["decision"]["primary"] == {"provider": "zai", "model": ""}
     assert normalized["diary_narrative"] == {
@@ -564,7 +564,7 @@ async def test_model_routing_get_defaults_and_shape(
     assert set(body) == {"assignments", "global_fallback", "actions", "providers"}
     assert body["global_fallback"] == {"provider": "auto", "model": ""}
     assert [a["id"] for a in body["actions"]] == [
-        "decision", "devil_advocate", "diary_narrative", "post_mortem",
+        "decision", "devil_advocate", "advisor", "diary_narrative", "post_mortem",
     ]
     for action in body["actions"]:
         assert action["label_cs"] and action["recommendation_cs"]

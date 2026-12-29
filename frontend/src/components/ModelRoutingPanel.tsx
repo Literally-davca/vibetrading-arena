@@ -27,11 +27,12 @@ import { Badge, CustomSelect, HelpTip } from "./ui";
  */
 
 type Provider = ModelRouting["providers"][number];
-type ProviderInput = { label: string; baseUrl: string; apiKey: string; model: string };
+type ProviderInput = { label: string; baseUrl: string; apiKey: string; model: string; priceIn: string; priceOut: string };
 
 const ACTION_FALLBACK: ModelRouting["actions"] = [
   { id: "decision", label_cs: "Rozhodnutí agenta", recommendation_cs: "", recommended_providers: [] },
   { id: "devil_advocate", label_cs: "Devil's Advocate", recommendation_cs: "", recommended_providers: [] },
+  { id: "advisor", label_cs: "Nestranný rádce", recommendation_cs: "Druhý názor na jiném modelu než agent; jen radí, rozhodnutí je na agentovi.", recommended_providers: [] },
   { id: "diary_narrative", label_cs: "Deník", recommendation_cs: "", recommended_providers: [] },
   { id: "post_mortem", label_cs: "Post-mortem", recommendation_cs: "", recommended_providers: [] },
 ];
@@ -78,6 +79,8 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
     baseUrl: "",
     apiKey: "",
     model: "",
+    priceIn: "",
+    priceOut: "",
   });
   const [busy, setBusy] = useState("");
   const [showAll, setShowAll] = useState(false);
@@ -104,6 +107,8 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
             baseUrl: prev[p.id]?.baseUrl ?? p.base_url ?? "",
             apiKey: prev[p.id]?.apiKey ?? "",
             model: prev[p.id]?.model ?? p.model ?? "",
+            priceIn: prev[p.id]?.priceIn ?? p.price_input_per_1m_usd ?? "",
+            priceOut: prev[p.id]?.priceOut ?? p.price_output_per_1m_usd ?? "",
           };
         }
         return merged;
@@ -139,7 +144,7 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
   function patchInput(id: string, patch: Partial<ProviderInput>) {
     setInputs((prev) => {
       const base: ProviderInput = prev[id] || {
-        label: "", baseUrl: "", apiKey: "", model: "",
+        label: "", baseUrl: "", apiKey: "", model: "", priceIn: "", priceOut: "",
       };
       return { ...prev, [id]: { ...base, ...patch } };
     });
@@ -227,7 +232,11 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
   }
 
   async function handleSaveProvider(p: Provider) {
-    const input = inputs[p.id] || { label: p.label, baseUrl: p.base_url || "", apiKey: "", model: "" };
+    const input = inputs[p.id] || { label: p.label, baseUrl: p.base_url || "", apiKey: "", model: "", priceIn: "", priceOut: "" };
+    const pricing = {
+      price_input_per_1m_usd: input.priceIn.trim() || null,
+      price_output_per_1m_usd: input.priceOut.trim() || null,
+    };
     setBusy(`save:${p.id}`);
     try {
       if (p.kind === "custom") {
@@ -238,6 +247,7 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
             base_url: input.baseUrl,
             api_key: input.apiKey,
             model: input.model,
+            ...pricing,
           }),
         });
       } else if (p.kind === "local") {
@@ -245,7 +255,7 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
           method: "POST",
           body: JSON.stringify({
             provider: p.id,
-            payload: { base_url: input.baseUrl, model: input.model, api_key: input.apiKey },
+            payload: { base_url: input.baseUrl, model: input.model, api_key: input.apiKey, ...pricing },
           }),
         });
       } else if (p.id === "anthropic") {
@@ -254,18 +264,18 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
           method: "POST",
           body: JSON.stringify({
             provider: p.id,
-            payload: { api_key: input.apiKey.trim(), model: input.model.trim() || p.default_model },
+            payload: { api_key: input.apiKey.trim(), model: input.model.trim() || p.default_model, ...pricing },
           }),
         });
       } else if (p.id === "openrouter") {
         if (!input.apiKey.trim()) throw new Error("Zadej API klíč.");
         await apiFetch("/api/settings/credentials", {
           method: "POST",
-          body: JSON.stringify({ provider: p.id, payload: { api_key: input.apiKey.trim() } }),
+          body: JSON.stringify({ provider: p.id, payload: { api_key: input.apiKey.trim(), ...pricing } }),
         });
       } else {
         if (!input.apiKey.trim()) throw new Error("Zadej API klíč.");
-        const payload: Record<string, string> = { api_key: input.apiKey.trim() };
+        const payload: Record<string, unknown> = { api_key: input.apiKey.trim(), ...pricing };
         if (input.model.trim()) payload.model = input.model.trim();
         await apiFetch("/api/settings/credentials", {
           method: "POST",
@@ -307,9 +317,11 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
           base_url: newCustom.baseUrl,
           api_key: newCustom.apiKey,
           model: newCustom.model,
+          price_input_per_1m_usd: newCustom.priceIn.trim() || null,
+          price_output_per_1m_usd: newCustom.priceOut.trim() || null,
         }),
       });
-      setNewCustom({ label: "", baseUrl: "", apiKey: "", model: "" });
+      setNewCustom({ label: "", baseUrl: "", apiKey: "", model: "", priceIn: "", priceOut: "" });
       await load();
       setStatusMsg(`Vlastní provider '${created.label}' přidán, teď ho můžeš vybrat u akcí.`);
     } catch (err: any) {
@@ -333,6 +345,8 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
       baseUrl: p.base_url || "",
       apiKey: "",
       model: p.model || "",
+      priceIn: p.price_input_per_1m_usd || "",
+      priceOut: p.price_output_per_1m_usd || "",
     };
     const needsKey = p.kind === "preset";
     const canSave =
@@ -414,6 +428,29 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
             <option key={m} value={m} />
           ))}
         </datalist>
+        <div className="grid grid-cols-2 gap-2">
+          <input
+            value={input.priceIn}
+            onChange={(e) => patchInput(p.id, { priceIn: e.target.value })}
+            placeholder="Cena vstupu USD/1M tokenů"
+            aria-label={`Cena vstupu ${p.label} USD za milion tokenů`}
+            inputMode="decimal"
+            className={inputCls}
+          />
+          <input
+            value={input.priceOut}
+            onChange={(e) => patchInput(p.id, { priceOut: e.target.value })}
+            placeholder="Cena výstupu USD/1M tokenů"
+            aria-label={`Cena výstupu ${p.label} USD za milion tokenů`}
+            inputMode="decimal"
+            className={inputCls}
+          />
+        </div>
+        <p className="text-[11px] leading-relaxed text-muted">
+          Ceník providera pro reálnou cenu běhů. Prázdné = cena neznámá
+          (u free modelů a lokálních serverů je 0 automaticky, kvóty ale
+          platí dál).
+        </p>
         <div className="grid grid-cols-3 gap-2">
           <button
             type="button"
@@ -509,6 +546,22 @@ export function ModelRoutingPanel({ setStatusMsg }: { setStatusMsg: (m: string) 
                     <option key={m} value={m} />
                   ))}
                 </datalist>
+                <input
+                  value={newCustom.priceIn}
+                  onChange={(e) => setNewCustom((v) => ({ ...v, priceIn: e.target.value }))}
+                  placeholder="Cena vstupu USD/1M tokenů (volitelné)"
+                  aria-label="Cena vstupu vlastního providera"
+                  inputMode="decimal"
+                  className={inputCls}
+                />
+                <input
+                  value={newCustom.priceOut}
+                  onChange={(e) => setNewCustom((v) => ({ ...v, priceOut: e.target.value }))}
+                  placeholder="Cena výstupu USD/1M tokenů (volitelné)"
+                  aria-label="Cena výstupu vlastního providera"
+                  inputMode="decimal"
+                  className={inputCls}
+                />
               </div>
               <div className="grid grid-cols-3 gap-2">
                 <button

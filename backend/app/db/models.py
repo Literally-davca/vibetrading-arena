@@ -109,7 +109,39 @@ class PromptVersion(Base):
     bootstrap_prompt: Mapped[str] = mapped_column(Text)
     devil_advocate_prompt: Mapped[str] = mapped_column(Text)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # Provenance (patch 6): system seed / user-created / created by
+    # approving an agent proposal. Agent proposals themselves live in
+    # prompt_proposals and never become a version without approval.
+    source: Mapped[str] = mapped_column(String(32), default="user", server_default="user")
+    parent_version_tag: Mapped[str] = mapped_column(String(64), default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class PromptProposal(Base):
+    """Agent-proposed prompt change (patch 6). Proposal only: the agent
+    never applies it; the owner approves (creating a new PromptVersion)
+    or rejects it. ``suggested_change`` is the plain-words change,
+    ``proposed_system_prompt`` an optional full replacement text."""
+
+    __tablename__ = "prompt_proposals"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    season_id: Mapped[str | None] = mapped_column(
+        ForeignKey("arena_seasons.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    parent_version_tag: Mapped[str] = mapped_column(String(64), default="")
+    title: Mapped[str] = mapped_column(String(200), default="")
+    reason: Mapped[str] = mapped_column(Text, default="")
+    suggested_change: Mapped[str] = mapped_column(Text, default="")
+    proposed_system_prompt: Mapped[str] = mapped_column(Text, default="")
+    # agent_run | final_evaluation
+    source: Mapped[str] = mapped_column(String(32), default="agent_run")
+    # pending | approved | rejected
+    status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
+    resulting_version_tag: Mapped[str] = mapped_column(String(64), default="")
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
 class ArenaSeason(Base):
@@ -318,6 +350,26 @@ class QuotaUsageLog(Base):
     window_5h_reset_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     window_weekly_reset_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     priority: Mapped[str] = mapped_column(String(16), default="routine")
+    # Real model-call cost (patch 6). One row = one provider call.
+    # cost_* are NULL when the price is unknown — never an invented zero.
+    # Free models/local servers are an explicit 0 with cost_source naming
+    # why. Cost is a separate report item / season goal, never deducted
+    # from the arena cash.
+    season_id: Mapped[str | None] = mapped_column(
+        ForeignKey("arena_seasons.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    call_kind: Mapped[str] = mapped_column(String(32), default="", server_default="")
+    run_kind: Mapped[str] = mapped_column(String(16), default="live", server_default="live")
+    prompt_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    completion_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    total_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cost_usd: Mapped[Decimal | None] = mapped_column(Numeric(18, 8), nullable=True)
+    cost_czk: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True)
+    fx_usd_czk: Mapped[Decimal | None] = mapped_column(Numeric(18, 6), nullable=True)
+    # provider_reported | user_pricing | free_model | free_local |
+    # quota_included | unknown
+    cost_source: Mapped[str] = mapped_column(String(32), default="unknown", server_default="unknown")
+    cost_note: Mapped[str] = mapped_column(Text, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
 
 
@@ -490,6 +542,10 @@ class AgentRun(Base):
     grounding_notes: Mapped[str] = mapped_column(Text, default="")
     decision: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
     devil_advocate: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
+    # Impartial advisor record (patch 6): advice, stance, reason,
+    # confidence, whether the agent followed it and why. None = the
+    # agent did not invoke the advisor in this run (at most once/run).
+    advisor: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
     execution: Mapped[dict | None] = mapped_column(JSONVariant, nullable=True)
     # Ordered operational timeline: provider selection, every model call,
     # grounding, execution and scheduling. Contents are sanitized and never

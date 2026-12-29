@@ -99,6 +99,8 @@ export interface ModelRouting {
     key_url: string;
     base_url?: string;
     model?: string;
+    price_input_per_1m_usd?: string;
+    price_output_per_1m_usd?: string;
     configured: boolean;
   }>;
 }
@@ -146,6 +148,12 @@ export interface SeasonHud {
   loss_budget_remaining_czk: string;
   loss_floor_czk: string;
   target_end_equity_czk: string;
+  model_cost_known_czk?: string;
+  model_cost_unknown_calls?: number;
+  model_cost_free_calls?: number;
+  net_after_model_cost_czk?: string | null;
+  economy_level?: string;
+  economy_reason_cs?: string;
   cash_pockets: Array<{ currency: string; amount: string; reserved_amount: string; free: string }>;
   positions: Array<{
     t212_ticker: string;

@@ -39,6 +39,7 @@ from app.notifications.dispatcher import send_notification
 from app.observability import log_event, record_event, text_fingerprint
 from app.risk_policy import RiskProfile, derive_risk_profile, profile_for
 from app.prompts.builder import DEFAULT_DEVIL_ADVOCATE_PROMPT_V1
+from app.agent_economics import parse_provider_usage, usd_czk_rate
 
 logger = logging.getLogger(__name__)
 
@@ -343,6 +344,18 @@ MODEL_ACTIONS: list[dict[str, Any]] = [
         "recommended_providers": ["agy", "anthropic", "nvidia", "groq"],
     },
     {
+        "id": "advisor",
+        "label_cs": "Nestranný rádce",
+        "recommendation_cs": (
+            "Druhý názor, který si agent může dobrovolně vyvolat před "
+            "obchodem. Vždy běží na jiném modelu než rozhodovací agent "
+            "(stejný model se přeskočí), má vlastní podklady a má "
+            "kritizovat a nabízet alternativy, ne potvrzovat. Rozhodnutí "
+            "zůstává na agentovi."
+        ),
+        "recommended_providers": ["anthropic", "nvidia", "groq", "openrouter"],
+    },
+    {
         "id": "diary_narrative",
         "label_cs": "Deníkový zápis",
         "recommendation_cs": (
@@ -465,12 +478,14 @@ def get_season_run_lock(user_id: str, season_id: str) -> asyncio.Lock:
 
 
 DECISION_JSON_CONTRACT = """VÝSTUPNÍ JSON — PŘESNÝ TVAR (žádné další klíče, žádné vnořené decision, žádný markdown):
-{"action":"HOLD","t212_ticker":"","yf_ticker":"","amount_czk":null,"sell_quantity":null,"entry_price":null,"stop_loss":null,"take_profit":null,"horizon_days":7,"confidence":0.5,"bull_case":["..."],"bear_case":["..."],"invalidation_reason":"...","journal_summary":"...","monitors_to_upsert":[],"wakeups_to_schedule":[],"tickers_to_track":[],"blacklist_to_add":[]}
+{"action":"HOLD","t212_ticker":"","yf_ticker":"","amount_czk":null,"sell_quantity":null,"entry_price":null,"stop_loss":null,"take_profit":null,"horizon_days":7,"confidence":0.5,"bull_case":["..."],"bear_case":["..."],"invalidation_reason":"...","journal_summary":"...","monitors_to_upsert":[],"wakeups_to_schedule":[],"tickers_to_track":[],"blacklist_to_add":[],"prompt_proposal":null,"advisor_request":null}
 action je vždy na nejvyšší úrovni. bull_case a bear_case jsou vždy pole stringů, nikdy jeden string. Buď stručný, ať JSON není useknutý. Když MARKET SNAPSHOTS chybí, vrať action HOLD.
 Sledované tickery: co není na blacklistu arény, smíš si sám přidat do sledování přes tickers_to_track, například [{"ticker":"NVDA","reason":"proč ho sledovat"}] (max 5 za běh). Ticker se ověří v katalogu Trading 212 a cenových datech; koupit ho půjde až v dalším běhu, kdy bude v MARKET SNAPSHOTS. Blacklist: přes blacklist_to_add smíš ticker jen PŘIDAT, vždy s krátkým důvodem, například [{"ticker":"XYZ","reason":"neověřená firma, pochybné výkazy"}]; z blacklistu nikdy nic neodebíráš, to smí jen uživatel. Blacklistovaný ticker nesleduj ani nekupuj.
 Další kontrolu plánuj jen jako objekt v wakeups_to_schedule, například:
 {"run_at_utc":"2026-12-23T14:30:00Z","focus":"Zkontrolovat, zda AAPL po otevření US trhu drží nad SMA20 a zda se změnilo riziko pozice.","context_note":"Po otevření US trhu","priority":"routine"}
-focus je volitelné hlavní zaměření příští kontroly. Příští běh se na něj zaměří primárně, ale stále musí zkontrolovat celé portfolio a rizika; focus tedy není jediný úkol. Neplánuj kontrolu do minulosti."""
+focus je volitelné hlavní zaměření příští kontroly. Příští běh se na něj zaměří primárně, ale stále musí zkontrolovat celé portfolio a rizika; focus tedy není jediný úkol. Neplánuj kontrolu do minulosti.
+Nestranného rádce (jiný model, vlastní podklady, kritika a alternativy) si smíš dobrovolně vyvolat polem advisor_request, například {"question":"Je nákup AAPL teď obhajitelný, nebo je lepší čekat/alternativa?"}; nemusíš. Rádce nerozhoduje — po jeho radě dostaneš šanci rozhodnutí potvrdit nebo změnit a konečné rozhodnutí je tvoje.
+Úpravu vlastního systémového promptu smíš jen NAVRHNOUT přes prompt_proposal, například {"reason":"proč","suggested_change":"konkrétní změna"}; návrh se uplatní až po schválení uživatelem, nikdy sám. Bez konkrétního důvodu nech prompt_proposal null."""
 
 
 DEVIL_JSON_CONTRACT = """VÝSTUPNÍ JSON ĎÁBLOVA ADVOKÁTA — PŘESNÝ TVAR (žádné další klíče, žádný markdown):
@@ -584,6 +599,66 @@ class AgentDecisionSchema(BaseModel):
     # "NVDA", {"ticker": "NVDA", "reason": "..."}, aliases below.
     tickers_to_track: list[dict[str, Any]] = Field(default_factory=list)
     blacklist_to_add: list[dict[str, Any]] = Field(default_factory=list)
+    # Agent may only PROPOSE a prompt change; it applies only after the
+    # owner approves it (patch 6). {reason, suggested_change,
+    # proposed_system_prompt?} — anything else is dropped.
+    prompt_proposal: dict[str, Any] | None = None
+    # Voluntary impartial-advisor call (patch 6): {question} / true / text.
+    # The advisor always runs on a different model; the agent decides.
+    advisor_request: dict[str, Any] | None = None
+    # After an advisor consultation the agent declares whether it followed
+    # the advice and why (ignoring advice must be recorded with a reason).
+    advisor_response: dict[str, Any] | None = None
+
+    @field_validator("prompt_proposal", mode="before")
+    @classmethod
+    def _clean_prompt_proposal(cls, v: Any) -> Any:
+        if v is None:
+            return None
+        if isinstance(v, str):
+            return {"reason": "", "suggested_change": v.strip()} if v.strip() else None
+        if isinstance(v, dict):
+            cleaned = {
+                key: str(v.get(key) or "").strip()
+                for key in ("title", "reason", "suggested_change", "proposed_system_prompt")
+            }
+            if not cleaned["suggested_change"]:
+                cleaned["suggested_change"] = str(
+                    v.get("change") or v.get("proposal") or ""
+                ).strip()
+            return cleaned if (cleaned["suggested_change"] or cleaned["proposed_system_prompt"]) else None
+        return None
+
+    @field_validator("advisor_request", mode="before")
+    @classmethod
+    def _clean_advisor_request(cls, v: Any) -> Any:
+        if v is None or v is False:
+            return None
+        if v is True:
+            return {"question": ""}
+        if isinstance(v, str):
+            return {"question": v.strip()[:1000]} if v.strip() else None
+        if isinstance(v, dict):
+            question = str(
+                v.get("question") or v.get("focus") or v.get("topic") or ""
+            ).strip()[:1000]
+            return {"question": question}
+        return None
+
+    @field_validator("advisor_response", mode="before")
+    @classmethod
+    def _clean_advisor_response(cls, v: Any) -> Any:
+        if not isinstance(v, dict):
+            return None
+        followed = v.get("followed")
+        if isinstance(followed, str):
+            followed = followed.strip().lower() in {
+                "true", "yes", "ano", "1", "followed", "poslechl",
+            }
+        reason = str(v.get("reason") or v.get("why") or "").strip()[:1000]
+        if followed is None and not reason:
+            return None
+        return {"followed": bool(followed), "reason": reason}
 
     @field_validator("action", mode="before")
     @classmethod
@@ -769,6 +844,10 @@ class RouterRunResult:
     # Provider that actually reviewed the BUY (may differ from `provider`,
     # which is the decision provider, when devil_advocate is routed else).
     devil_provider: str = ""
+    # Impartial advisor record (patch 6) when the agent invoked it:
+    # {status, provider, model, stance, recommendation, risks,
+    #  alternatives, followed, ...}; None when not invoked.
+    advisor: dict[str, Any] | None = None
     grounding_status: str = GroundingStatus.PASSED.value
     grounding_notes: str = ""
     raw_outputs: list[str] = field(default_factory=list)
@@ -896,6 +975,125 @@ def parse_devil_advocate(raw: str) -> DevilAdvocateSchema:
     return DevilAdvocateSchema.model_validate(_normalize_devil_payload(parsed))
 
 
+class AdvisorSchema(BaseModel):
+    """Impartial advisor advice: stance, reason and confidence required
+    in substance; the advisor only advises, it never trades or changes
+    settings (it gets no trading tools)."""
+
+    stance: str = "caution"  # agree | disagree | caution | alternative
+    recommendation: str = ""
+    reason: str = ""
+    confidence: float = 0.5
+    risks: list[str] = Field(default_factory=list)
+    alternatives: list[str] = Field(default_factory=list)
+    what_would_change_mind: str = ""
+
+    @field_validator("stance", mode="before")
+    @classmethod
+    def _clean_stance(cls, v: Any) -> Any:
+        text = str(v or "").strip().lower()
+        aliases = {
+            "agree": "agree", "approve": "agree", "approved": "agree",
+            "souhlas": "agree", "souhlasim": "agree", "souhlasím": "agree",
+            "disagree": "disagree", "reject": "disagree",
+            "nesouhlas": "disagree", "nesouhlasim": "disagree",
+            "nesouhlasím": "disagree", "against": "disagree",
+            "caution": "caution", "careful": "caution",
+            "opatrnost": "caution", "opatrně": "caution",
+            "alternative": "alternative", "alternativa": "alternative",
+        }
+        return aliases.get(text, "caution")
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _clean_confidence(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            text = v.strip().rstrip("%").replace(",", ".")
+            try:
+                v = float(text)
+            except ValueError:
+                return {"high": 0.8, "vysoká": 0.8, "medium": 0.5,
+                        "střední": 0.5, "low": 0.3, "nízká": 0.3}.get(
+                            text.lower(), 0.5)
+        try:
+            value = float(v)
+        except (TypeError, ValueError):
+            return 0.5
+        if value > 1:  # percent shape
+            value = value / 100
+        return max(0.0, min(1.0, value))
+
+    @field_validator("risks", "alternatives", mode="before")
+    @classmethod
+    def _clean_list(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return [v] if v.strip() else []
+        if isinstance(v, list):
+            out = []
+            for item in v:
+                if isinstance(item, dict):
+                    text = next(
+                        (str(item[k]) for k in
+                         ("risk", "alternative", "text", "description", "ticker")
+                         if item.get(k)), "")
+                    out.append(text or json.dumps(item, ensure_ascii=False))
+                elif item is not None:
+                    out.append(str(item))
+            return [i for i in out if i.strip()]
+        return []
+
+    @field_validator(
+        "recommendation", "reason", "what_would_change_mind", mode="before"
+    )
+    @classmethod
+    def _clean_text(cls, v: Any) -> Any:
+        return "" if v is None else str(v)
+
+
+def parse_advisor(raw: str) -> AdvisorSchema:
+    """Parse advisor advice tolerantly; raises if unusable.
+
+    Shapes seen from free models: nested {advice:{...}}, Czech keys,
+    stance as verdict, risks as one string, confidence as percent/text.
+    Advice without a reason is rejected by name by the caller.
+    """
+    parsed = json.loads(_extract_json_object(raw))
+    if isinstance(parsed, dict):
+        for key in ("advice", "advisor", "recommendation_obj", "result"):
+            nested = parsed.get(key)
+            if isinstance(nested, dict) and nested:
+                parsed = nested
+                break
+    if not isinstance(parsed, dict):
+        raise ValueError("advisor odpověď není JSON objekt")
+    normalized = dict(parsed)
+    aliases = {
+        "stance": ("verdict", "postoj", "position", "view"),
+        "recommendation": ("doporučení", "doporuceni", "advice_text",
+                           "summary", "shrnutí", "conclusion"),
+        "reason": ("důvod", "duvod", "rationale", "why", "explanation",
+                   "zdůvodnění", "argument"),
+        "confidence": ("jistota", "certainty", "confidence_pct"),
+        "risks": ("rizika", "concerns", "warnings", "critical_flaws"),
+        "alternatives": ("alternativy", "options", "other_options"),
+        "what_would_change_mind": ("co_by_zmenilo_nazor",
+                                   "what_changes_mind", "invalidation"),
+    }
+    for canonical, names in aliases.items():
+        if not normalized.get(canonical):
+            for name in names:
+                if normalized.get(name):
+                    normalized[canonical] = normalized[name]
+                    break
+    if isinstance(normalized.get("recommendation"), dict):
+        normalized["recommendation"] = json.dumps(
+            normalized["recommendation"], ensure_ascii=False)
+    return AdvisorSchema.model_validate(
+        {k: normalized[k] for k in AdvisorSchema.model_fields
+         if k in normalized}
+    )
+
+
 def validate_grounding(
     raw_json_str: str,
     snapshots_by_yf: dict[str, dict[str, Any]],
@@ -1011,6 +1209,34 @@ def _extract_narrative(raw: str) -> str:
     return text
 
 
+def _merge_usage_sink(
+    sink: list[dict[str, Any]], provider: str, model: str
+) -> dict[str, Any]:
+    """Sum usage entries of one logical call (e.g. OpenRouter empty-retry
+    is two real calls billed as one row). No entry = the provider/fake
+    returned no usage: tokens and price unknown, named as such — except
+    free/local/agy where the source is known without usage."""
+    if not sink:
+        return parse_provider_usage(provider, model, {})
+    if len(sink) == 1:
+        return sink[0]
+    def _sum(key: str) -> int | None:
+        values = [e.get(key) for e in sink if e.get(key) is not None]
+        return sum(values) if values else None
+    costs = [e["cost_usd"] for e in sink if e.get("cost_usd") is not None]
+    merged = dict(sink[-1])
+    merged.update(
+        prompt_tokens=_sum("prompt_tokens"),
+        completion_tokens=_sum("completion_tokens"),
+        total_tokens=_sum("total_tokens"),
+        cost_usd=sum(costs, Decimal("0")) if len(costs) == len(sink) else None,
+    )
+    if merged["cost_usd"] is None and costs:
+        merged["cost_source"] = "unknown"
+        merged["cost_note"] = "Část volání nemá známou cenu; součet je neznámý."
+    return merged
+
+
 class LLMRouter:
     """Enforces 4 Antigravity quota thresholds, falls back to openrouter/free, runs hybrid Bear & Grounding Gate."""
 
@@ -1103,6 +1329,7 @@ class LLMRouter:
         model: str,
         system_prompt: str,
         user_prompt: str,
+        usage_sink: list[dict[str, Any]] | None = None,
     ) -> tuple[bool, str, str]:
         """Call Anthropic Messages API and return (ok, text_content, concrete_model_id)."""
         headers = {
@@ -1127,6 +1354,10 @@ class LLMRouter:
                     return False, "", f"Anthropic HTTP {resp.status_code}: {resp.text[:200]}"
                 data = resp.json()
                 concrete_model = str(data.get("model") or model)
+                if usage_sink is not None:
+                    usage_sink.append(
+                        parse_provider_usage("anthropic", concrete_model, data)
+                    )
                 blocks = data.get("content") or []
                 text_parts = [
                     str(b.get("text", ""))
@@ -1191,6 +1422,7 @@ class LLMRouter:
         log_context: dict[str, Any] | None = None,
         _retry_empty: bool = True,
         model: str = "openrouter/free",
+        usage_sink: list[dict[str, Any]] | None = None,
     ) -> tuple[bool, str, str]:
         """Call openrouter/free auto-router and return the CONCRETE model ID returned by OpenRouter."""
         headers = {
@@ -1212,6 +1444,10 @@ class LLMRouter:
             # content with finish_reason="length" after ~90s.
             "max_tokens": 4000,
             "reasoning": {"exclude": True},
+            # Ask OpenRouter to return the real cost of the call
+            # (usage.cost) so a paid model is priced by the provider,
+            # not guessed.
+            "usage": {"include": True},
         }
         started = time.monotonic()
         context = log_context or {}
@@ -1241,6 +1477,10 @@ class LLMRouter:
                 choice = (data.get("choices") or [{}])[0]
                 content = choice.get("message", {}).get("content") or ""
                 usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                if usage_sink is not None:
+                    usage_sink.append(
+                        parse_provider_usage("openrouter", concrete_model, data)
+                    )
                 log_event(
                     logger,
                     "MODEL_HTTP_RESPONSE",
@@ -1263,6 +1503,7 @@ class LLMRouter:
                     return await self._call_openrouter_free(
                         api_key, system_prompt, user_prompt,
                         log_context=log_context, _retry_empty=False,
+                        model=model, usage_sink=usage_sink,
                     )
                 if not content:
                     return False, "", (
@@ -1350,6 +1591,10 @@ class LLMRouter:
         descriptor: dict[str, Any] = {
             "provider": provider, "label": label, "kind": kind,
             "base_url": "", "api_key": api_key, "model": model,
+            # User-entered provider price (USD per 1M tokens) for the
+            # real run cost; empty = price unknown, never invented.
+            "price_input_per_1m_usd": payload.get("price_input_per_1m_usd"),
+            "price_output_per_1m_usd": payload.get("price_output_per_1m_usd"),
             "default_model": default_model, "key_url": key_url,
             "configured": configured, "allowed": False, "reason": "",
         }
@@ -1409,6 +1654,7 @@ class LLMRouter:
         log_context: dict[str, Any] | None = None,
         descriptor: dict[str, Any] | None = None,
         max_tokens: int = 4000,
+        usage_sink: list[dict[str, Any]] | None = None,
     ) -> tuple[bool, str, str]:
         """One chat/completions call (preset, local or custom provider).
 
@@ -1533,6 +1779,16 @@ class LLMRouter:
                 else:
                     content = str(raw_content or "").strip()
                 usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+                if usage_sink is not None:
+                    usage_sink.append(
+                        parse_provider_usage(
+                            provider, concrete_model, data,
+                            pricing={
+                                "price_input_per_1m_usd": (descriptor or {}).get("price_input_per_1m_usd"),
+                                "price_output_per_1m_usd": (descriptor or {}).get("price_output_per_1m_usd"),
+                            },
+                        )
+                    )
                 log_event(
                     logger,
                     "MODEL_HTTP_RESPONSE",
@@ -2034,6 +2290,7 @@ class LLMRouter:
             usr_p: str,
             call_kind: str,
             json_schema: dict[str, Any] | None = None,
+            allow_tools: bool = True,
         ) -> tuple[bool, str, str]:
             """One real provider call = one QuotaUsageLog row, logged immediately.
 
@@ -2073,12 +2330,19 @@ class LLMRouter:
             out = ""
             model = ""
             call_error = ""
+            usage_sink: list[dict[str, Any]] = []
             try:
                 if call_provider == "agy":
+                    _agy_kwargs: dict[str, Any] = {}
+                    if agy_run_fn is None:
+                        _agy_kwargs["usage_sink"] = usage_sink
                     ok, out, model = await agy_exec(
                         user_id=season.user_id,
                         prompt=f"{sys_p}\n\n{usr_p}",
-                        mcp_token=mcp_token,
+                        # The impartial advisor only advises: no trading
+                        # tools, no settings changes.
+                        mcp_token=mcp_token if allow_tools else "",
+                        **_agy_kwargs,
                         # Schema must match the call: forcing the decision
                         # schema on the Devil's Advocate made agy return a
                         # BUY decision instead of a review (no approve_trade),
@@ -2086,9 +2350,30 @@ class LLMRouter:
                         json_schema=json_schema or AgentDecisionSchema.model_json_schema(),
                     )
                 elif call_provider == "anthropic":
-                    ok, out, model = await ant_exec(
-                        info["key"], effective_model, sys_p, usr_p
-                    )
+                    if anthropic_fn is None:
+                        ok, out, model = await self._call_anthropic(
+                            info["key"], effective_model, sys_p, usr_p,
+                            usage_sink=usage_sink,
+                        )
+                        # Anthropic returns tokens but no price; price it
+                        # from the user's entered pricing when present.
+                        if usage_sink and usage_sink[-1].get("cost_usd") is None:
+                            _pricing = await self._provider_pricing(
+                                db, season.user_id, "anthropic"
+                            )
+                            if _pricing.get("price_input_per_1m_usd") is not None:
+                                usage_sink[-1] = parse_provider_usage(
+                                    "anthropic", model or effective_model,
+                                    {"usage": {
+                                        "input_tokens": usage_sink[-1].get("prompt_tokens"),
+                                        "output_tokens": usage_sink[-1].get("completion_tokens"),
+                                    }},
+                                    pricing=_pricing,
+                                )
+                    else:
+                        ok, out, model = await ant_exec(
+                            info["key"], effective_model, sys_p, usr_p
+                        )
                 elif call_provider == "openrouter":
                     if openrouter_fn is None:
                         ok, out, model = await self._call_openrouter_free(
@@ -2102,6 +2387,7 @@ class LLMRouter:
                                 "run_kind": run_kind,
                             },
                             model=effective_model or "openrouter/free",
+                            usage_sink=usage_sink,
                         )
                     else:
                         ok, out, model = await or_exec(info["key"], sys_p, usr_p)
@@ -2120,6 +2406,7 @@ class LLMRouter:
                                 "call_kind": call_kind,
                                 "run_kind": run_kind,
                             },
+                            usage_sink=usage_sink,
                         )
                     else:
                         ok, out, model = await openai_compatible_fn(
@@ -2142,6 +2429,7 @@ class LLMRouter:
             # On failure providers return the human-readable reason in either
             # the output or model slot depending on the bridge.
             failure_detail = call_error or ("" if ok else (out or model))
+            _usage = _merge_usage_sink(usage_sink, call_provider, model or effective_model)
             record(
                 "MODEL_CALL_FINISHED",
                 "ok" if ok else "error",
@@ -2151,11 +2439,17 @@ class LLMRouter:
                 duration_ms=duration_ms,
                 output=text_fingerprint(out),
                 detail=failure_detail or None,
+                prompt_tokens=_usage.get("prompt_tokens"),
+                completion_tokens=_usage.get("completion_tokens"),
+                total_tokens=_usage.get("total_tokens"),
+                cost_usd=str(_usage["cost_usd"]) if _usage.get("cost_usd") is not None else None,
+                cost_source=_usage.get("cost_source"),
             )
             try:
                 await self._log_quota_call(
                     db, season.user_id, call_provider, model, priority,
                     usage_before_call, usage_fn, call_kind, run_kind,
+                    season_id=season.id, usage=_usage,
                 )
                 record(
                     "MODEL_QUOTA_LOGGED",
@@ -2184,6 +2478,8 @@ class LLMRouter:
             call_kind: str,
             raw_outputs: list[str],
             json_schema: dict[str, Any] | None = None,
+            exclude_identity: tuple[str, str] | None = None,
+            allow_tools: bool = True,
         ) -> tuple[bool, str, str, str]:
             """Try the action's routing chain until a call succeeds.
 
@@ -2197,10 +2493,40 @@ class LLMRouter:
             candidates = [
                 c for c in _chain(action) if provider_info[c["provider"]]["allowed"]
             ]
+            if exclude_identity is not None:
+                # Advisor rule: always a different model than the deciding
+                # agent. Same provider+model candidates are named and
+                # skipped; the chain falls through to a different model.
+                ex_provider, ex_model = exclude_identity
+                kept = []
+                for c in candidates:
+                    cand_model = c["model"] or provider_info[c["provider"]]["model"]
+                    same = (
+                        c["provider"] == ex_provider
+                        and (
+                            not cand_model or not ex_model
+                            or cand_model.strip().lower() == ex_model.strip().lower()
+                        )
+                    )
+                    if same:
+                        record(
+                            "ADVISOR_SKIPPED_SAME_MODEL", "warning",
+                            action=action, call_kind=call_kind,
+                            provider=c["provider"], model=cand_model or None,
+                            detail=(
+                                "Rádce přeskočen: stejný model jako "
+                                f"rozhodovací agent ({ex_provider}/{ex_model or 'výchozí'}); "
+                                "zkouší se další model v řetězci."
+                            ),
+                        )
+                    else:
+                        kept.append(c)
+                candidates = kept
             ok, out, model, used_provider = False, "", "", provider
             for index, candidate in enumerate(candidates):
                 ok, out, model = await _invoke_one(
-                    candidate, sys_p, usr_p, call_kind, json_schema=json_schema
+                    candidate, sys_p, usr_p, call_kind,
+                    json_schema=json_schema, allow_tools=allow_tools,
                 )
                 raw_outputs.append(out)
                 used_provider = candidate["provider"]
@@ -2391,6 +2717,202 @@ class LLMRouter:
                 }
             )
 
+        # --- Impartial advisor (patch 6), at most once per run, only when
+        # the agent voluntarily asks. Different model enforced in _invoke;
+        # same market data as the agent but NOT the agent's reasoning;
+        # advice only (no tools); the agent then confirms or revises its
+        # decision and declares whether it followed the advice and why.
+        advisor_record: dict[str, Any] | None = None
+        if decision.advisor_request is not None:
+            question = str(decision.advisor_request.get("question") or "")
+            original = decision
+            advisor_system = (
+                "Jsi nestranný rádce obchodního agenta. Jen radíš: "
+                "neobchoduješ, neměníš nastavení a nemáš žádné nástroje. "
+                "Dostáváš stejná tržní data, pozice a riziko jako agent, "
+                "ale NE jeho zdůvodnění — posuď situaci samostatně. "
+                "Nepotvrzuj automaticky navrženou akci; hledej kritiku, "
+                "protiargumenty a alternativy (včetně nedělat nic). "
+                "Odpověz POUZE JSON objektem: "
+                '{"stance":"agree|disagree|caution|alternative",'
+                '"recommendation":"...","reason":"důvod rady",'
+                '"confidence":0.0,"risks":["..."],'
+                '"alternatives":["..."],'
+                '"what_would_change_mind":"..."}. '
+                "Rada musí mít důvod a jistotu 0-1."
+            )
+            advisor_user = (
+                f"Otázka agenta: {question or '(bez konkrétní otázky)'}\n"
+                f"Navržená akce (bez agentova zdůvodnění): "
+                f"{original.action} {original.yf_ticker or ''} "
+                f"částka {original.amount_czk if original.amount_czk is not None else '-'} Kč, "
+                f"jistota agenta {original.confidence:.2f}.\n\n"
+                f"Stejná data, pozice a riziko jako agent:\n{context_prompt}"
+            )
+            record(
+                "ADVISOR_INVOKED", provider=provider,
+                model=model_used or None, detail=question or None,
+            )
+            adv_ok, adv_out, adv_model, adv_provider = await _invoke(
+                "advisor", advisor_system, advisor_user, "advisor",
+                raw_outputs, json_schema=AdvisorSchema.model_json_schema(),
+                exclude_identity=(provider, model_used),
+                allow_tools=False,
+            )
+            advice: AdvisorSchema | None = None
+            adv_error = ""
+            if adv_ok:
+                try:
+                    advice = parse_advisor(adv_out)
+                    if not advice.reason.strip() and not advice.recommendation.strip():
+                        adv_error = "rada bez důvodu i doporučení"
+                        advice = None
+                except Exception as exc:
+                    adv_error = f"nečitelná rada: {exc}"
+            else:
+                adv_error = (
+                    "žádný jiný model než agent není dostupný"
+                    if not adv_out and not adv_model
+                    else f"volání rádce selhalo: {adv_out or adv_model}"
+                )
+            if advice is None:
+                advisor_record = {
+                    "status": "skipped", "question": question,
+                    "provider": adv_provider or None,
+                    "model": adv_model or None,
+                    "reason": adv_error,
+                    "agent_action_before": original.action,
+                    "agent_action_after": original.action,
+                    "followed": None,
+                }
+                record(
+                    "ADVISOR_SKIPPED", "warning",
+                    provider=adv_provider or provider,
+                    detail=adv_error,
+                )
+            else:
+                record(
+                    "ADVISOR_ADVICE", provider=adv_provider,
+                    model=adv_model or None, stance=advice.stance,
+                    confidence=advice.confidence,
+                    detail=advice.recommendation or advice.reason,
+                )
+                revision_user = (
+                    f"{context_prompt}\n\n"
+                    "[NESTRANNÝ RÁDCE — jiný model, stejná data, bez tvého "
+                    "zdůvodnění]\n"
+                    f"Postoj: {advice.stance}; doporučení: "
+                    f"{advice.recommendation}; důvod: {advice.reason}; "
+                    f"jistota rádce: {advice.confidence:.2f}; rizika: "
+                    f"{'; '.join(advice.risks) or '-'}; alternativy: "
+                    f"{'; '.join(advice.alternatives) or '-'}; co by "
+                    f"změnilo jeho názor: {advice.what_would_change_mind or '-'}.\n"
+                    "Rádce jen radí, rozhodnutí je tvoje. Vrať konečné "
+                    "rozhodnutí ve stejném JSON tvaru jako předtím, "
+                    "advisor_request nech null (rádce nejvýš jednou za běh) "
+                    'a přidej "advisor_response":{"followed":true/false,'
+                    '"reason":"proč radu následuješ, nebo proč ji '
+                    'ignoruješ"} — ignorování rady musí mít důvod.'
+                )
+                rev_ok, rev_out, rev_model, rev_provider = await _invoke(
+                    "decision", f"{system_prompt}\n\n{DECISION_JSON_CONTRACT}",
+                    revision_user, "advisor_revision", raw_outputs,
+                )
+                revised: AgentDecisionSchema | None = None
+                if rev_ok:
+                    g_ok, candidate_decision, g_notes = validate_grounding(
+                        rev_out, snapshots_by_yf,
+                        blacklist_t212=blacklist_t212,
+                        blacklist_yf=blacklist_yf,
+                        held_t212=held_t212,
+                    )
+                    if g_ok and candidate_decision is not None:
+                        revised = candidate_decision
+                    else:
+                        record(
+                            "ADVISOR_REVISION_REJECTED", "warning",
+                            detail=f"revize neprošla Grounding Gate: {g_notes}",
+                        )
+                if revised is not None:
+                    # At most once per run: a second advisor request in
+                    # the revision is dropped, named in the record.
+                    second_request = revised.advisor_request is not None
+                    decision = revised.model_copy(
+                        update={"advisor_request": None}
+                    )
+                    if decision.action == "BUY" and (
+                        decision.confidence < risk_profile.min_buy_confidence
+                    ):
+                        decision = decision.model_copy(update={
+                            "action": "HOLD", "amount_czk": None,
+                            "journal_summary": (
+                                "BUY po radě rádce zamítnut rizikovým "
+                                f"prahem {risk_profile.min_buy_confidence:.2f}. "
+                                + decision.journal_summary
+                            ),
+                        })
+                else:
+                    second_request = False
+                    record(
+                        "ADVISOR_REVISION_FAILED", "warning",
+                        detail="agent po radě neodpověděl použitelně; "
+                               "platí původní rozhodnutí",
+                    )
+                declared = decision.advisor_response or {}
+                changed = (
+                    decision.action != original.action
+                    or (decision.yf_ticker or "") != (original.yf_ticker or "")
+                    or decision.amount_czk != original.amount_czk
+                )
+                if declared:
+                    followed = bool(declared.get("followed"))
+                    follow_reason = str(declared.get("reason") or "")
+                    follow_source = "agent_declared"
+                elif advice.stance == "agree":
+                    followed = not changed
+                    follow_reason = ""
+                    follow_source = "inferred"
+                else:
+                    followed = changed
+                    follow_reason = ""
+                    follow_source = "inferred"
+                advisor_record = {
+                    "status": "advised",
+                    "question": question,
+                    "provider": adv_provider,
+                    "model": adv_model or None,
+                    "agent_provider": provider,
+                    "agent_model": model_used or None,
+                    "stance": advice.stance,
+                    "recommendation": advice.recommendation,
+                    "reason": advice.reason,
+                    "confidence": advice.confidence,
+                    "risks": advice.risks,
+                    "alternatives": advice.alternatives,
+                    "what_would_change_mind": advice.what_would_change_mind,
+                    "agent_action_before": original.action,
+                    "agent_ticker_before": original.yf_ticker,
+                    "agent_action_after": decision.action,
+                    "agent_ticker_after": decision.yf_ticker,
+                    "decision_changed": changed,
+                    "followed": followed,
+                    "follow_reason": follow_reason,
+                    "follow_source": follow_source,
+                    "ignored_without_reason": (
+                        not followed and not follow_reason
+                    ),
+                    "second_request_dropped": second_request,
+                }
+                record(
+                    "ADVISOR_FOLLOWED" if followed else "ADVISOR_IGNORED",
+                    "ok" if followed else "warning",
+                    provider=adv_provider, stance=advice.stance,
+                    detail=follow_reason or (
+                        "agent radu ignoroval bez uvedeného důvodu"
+                        if not followed else "agent radu následoval"
+                    ),
+                )
+
         devil_result: DevilAdvocateSchema | None = None
         devil_provider = ""
 
@@ -2485,6 +3007,7 @@ class LLMRouter:
             decision=decision,
             devil_advocate=devil_result,
             devil_provider=devil_provider,
+            advisor=advisor_record,
             grounding_status=grounding_status,
             grounding_notes=notes,
             raw_outputs=raw_outputs,
@@ -2532,6 +3055,7 @@ class LLMRouter:
             ok = False
             out = ""
             model = ""
+            usage_sink: list[dict[str, Any]] = []
             if provider == "agy":
                 allowed, reason = await self.check_agy_allowed(db, season.user_id, usage)
                 if not allowed:
@@ -2542,11 +3066,13 @@ class LLMRouter:
                     "properties": {"narrative": {"type": "string"}},
                     "required": ["narrative"],
                 }
+                _agy_kwargs = {"usage_sink": usage_sink} if agy_run_fn is None else {}
                 ok, out, model = await agy_exec(
                     user_id=season.user_id,
                     prompt=f"{system_prompt}\n\n{user_prompt}",
                     mcp_token="",
                     json_schema=schema,
+                    **_agy_kwargs,
                 )
             elif provider == "anthropic":
                 allowed, reason, key, model_name = await self.check_anthropic_allowed(
@@ -2560,8 +3086,20 @@ class LLMRouter:
                     ok, out, model = await anthropic_fn(key, effective, system_prompt, user_prompt)
                 else:
                     ok, out, model = await self._call_anthropic(
-                        key, effective, system_prompt, user_prompt
+                        key, effective, system_prompt, user_prompt,
+                        usage_sink=usage_sink,
                     )
+                    if usage_sink and usage_sink[-1].get("cost_usd") is None:
+                        _pricing = await self._provider_pricing(db, season.user_id, "anthropic")
+                        if _pricing.get("price_input_per_1m_usd") is not None:
+                            usage_sink[-1] = parse_provider_usage(
+                                "anthropic", model or effective,
+                                {"usage": {
+                                    "input_tokens": usage_sink[-1].get("prompt_tokens"),
+                                    "output_tokens": usage_sink[-1].get("completion_tokens"),
+                                }},
+                                pricing=_pricing,
+                            )
             elif provider == "openrouter":
                 allowed, reason, key = await self.check_openrouter_allowed(db, season.user_id)
                 if not allowed or key is None:
@@ -2575,6 +3113,7 @@ class LLMRouter:
                         system_prompt,
                         user_prompt,
                         model=candidate["model"] or "openrouter/free",
+                        usage_sink=usage_sink,
                     )
             else:
                 descriptor = await self.resolve_provider_descriptor(
@@ -2593,6 +3132,7 @@ class LLMRouter:
                     ok, out, model = await self._call_openai_compatible(
                         provider, descriptor["api_key"] or None, effective,
                         system_prompt, user_prompt, descriptor=descriptor,
+                        usage_sink=usage_sink,
                     )
             if ok:
                 out = _extract_narrative(out)
@@ -2600,6 +3140,8 @@ class LLMRouter:
                 await self._log_quota_call(
                     db, season.user_id, provider, model, "routine",
                     usage, usage_fn, call_kind, "live",
+                    season_id=season.id,
+                    usage=_merge_usage_sink(usage_sink, provider, model),
                 )
             except Exception:
                 await db.rollback()
@@ -2620,6 +3162,26 @@ class LLMRouter:
                 )
         return False, "", "", "; ".join(reasons) or "no provider available"
 
+    async def _provider_pricing(
+        self, db: AsyncSession, user_id: str, provider: str
+    ) -> dict[str, Any]:
+        """User-entered price per 1M tokens from the provider credential."""
+        cred = (
+            await db.execute(
+                select(EncryptedCredential).where(
+                    EncryptedCredential.user_id == user_id,
+                    EncryptedCredential.provider == provider,
+                )
+            )
+        ).scalar_one_or_none()
+        if cred is None:
+            return {}
+        payload = decrypt_secret_dict(cred.encrypted_payload)
+        return {
+            "price_input_per_1m_usd": payload.get("price_input_per_1m_usd"),
+            "price_output_per_1m_usd": payload.get("price_output_per_1m_usd"),
+        }
+
     async def _log_quota_call(
         self,
         db: AsyncSession,
@@ -2631,6 +3193,8 @@ class LLMRouter:
         usage_fn: Callable[[str], Awaitable[AgyUsageSnapshot]],
         call_kind: str,
         run_kind: str,
+        season_id: str | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> None:
         """Persist exactly one QuotaUsageLog row for one real provider call.
 
@@ -2642,6 +3206,33 @@ class LLMRouter:
         """
         marker = call_kind if run_kind == "live" else f"{run_kind}:{call_kind}"
         logged_model = f"{model_used} [{marker}]" if marker != "attempt" else model_used
+        usage = usage or parse_provider_usage(provider, model_used, {})
+        cost_usd = usage.get("cost_usd")
+        fx_rate = await usd_czk_rate(db) if cost_usd is not None and cost_usd > 0 else None
+        cost_czk = None
+        cost_note = str(usage.get("cost_note") or "")
+        if cost_usd is not None:
+            if cost_usd == 0:
+                cost_czk = Decimal("0")
+            elif fx_rate is not None:
+                cost_czk = (Decimal(cost_usd) * fx_rate).quantize(Decimal("0.000001"))
+            else:
+                cost_note = (
+                    cost_note + " Kurz USD/CZK není v cache, cena v Kč je zatím neznámá."
+                ).strip()
+        cost_fields = {
+            "season_id": season_id,
+            "call_kind": call_kind[:32],
+            "run_kind": run_kind[:16],
+            "prompt_tokens": usage.get("prompt_tokens"),
+            "completion_tokens": usage.get("completion_tokens"),
+            "total_tokens": usage.get("total_tokens"),
+            "cost_usd": cost_usd,
+            "cost_czk": cost_czk,
+            "fx_usd_czk": fx_rate,
+            "cost_source": str(usage.get("cost_source") or "unknown")[:32],
+            "cost_note": cost_note,
+        }
         if provider == "agy":
             try:
                 usage_after = await usage_fn(user_id, force=True) if usage_fn is get_agy_usage else await usage_fn(user_id)
@@ -2661,6 +3252,7 @@ class LLMRouter:
                     window_5h_reset_at=usage_after.window_5h_reset_at or usage_before.window_5h_reset_at,
                     window_weekly_reset_at=usage_after.window_weekly_reset_at or usage_before.window_weekly_reset_at,
                     priority=priority,
+                    **cost_fields,
                 )
             )
         else:
@@ -2670,6 +3262,7 @@ class LLMRouter:
                     provider=provider,
                     model_used=logged_model[:128],
                     priority=priority,
+                    **cost_fields,
                 )
             )
         await db.commit()

@@ -27,6 +27,8 @@ from app.db.models import (
     VirtualPosition,
     utcnow,
 )
+from app.agent_economics import daily_summary_sentence, detect_anomalies
+from app.db.models import QuotaUsageLog
 from app.evaluator.nightly import _download_raw_bars_sync
 
 logger = logging.getLogger(__name__)
@@ -354,9 +356,37 @@ async def build_diary(
             "model_used": stored.hud_snapshot.get("narrative_model"),
             "generated_at": stored.created_at.isoformat(),
         }
+    cost_rows = list(
+        (
+            await db.execute(
+                select(QuotaUsageLog).where(
+                    QuotaUsageLog.season_id == season.id,
+                    QuotaUsageLog.created_at >= day_start,
+                    QuotaUsageLog.created_at < day_end,
+                )
+            )
+        ).scalars().all()
+    )
+    anomalies = detect_anomalies(
+        runs=list(runs), orders=list(audits), cost_rows=cost_rows,
+        season_active=False,
+    )
     return {
         "season_id": season.id,
         "date": day.isoformat(),
+        "daily_summary_sentence": daily_summary_sentence(
+            season_name=season.name,
+            day_runs=list(runs),
+            day_orders=list(audits),
+            day_cost_czk=sum(
+                (Decimal(r.cost_czk) for r in cost_rows if r.cost_czk is not None),
+                Decimal("0"),
+            ),
+            unknown_cost_calls=sum(1 for r in cost_rows if r.cost_usd is None),
+            pnl_czk=None,
+            anomalies=anomalies,
+        ),
+        "anomalies": anomalies,
         "deterministic": "\n".join(lines),
         "narrative": narrative,
         "narrative_meta": narrative_meta,

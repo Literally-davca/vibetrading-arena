@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace as _dc_replace
 import re
 import time
 import uuid
@@ -23,7 +24,9 @@ from app.db.models import (
     Notification,
     OrderAuditLog,
     PollTier,
+    PromptProposal,
     PromptVersion,
+    QuotaUsageLog,
     ScheduledWakeup,
     SeasonStatus,
     SurvivalJournal,
@@ -38,6 +41,11 @@ from app.evaluator.nightly import (
     generate_post_mortem_lessons,
     record_closed_trade_post_mortem,
     run_nightly_evaluation_and_retention,
+)
+from app.agent_economics import (
+    daily_summary_sentence,
+    detect_anomalies,
+    season_economy,
 )
 from app.final_evaluation import finish_season
 from app.llm_router.router import LLMRouter, RouterRunResult
@@ -426,6 +434,8 @@ async def build_season_hud(db: AsyncSession, season: ArenaSeason) -> dict[str, A
     attribution = strategy_attribution(
         [{"hud_snapshot": e.hud_snapshot or {}} for e in pm_res.scalars().all()]
     )
+    economy = await season_economy(db, season, equity_czk=equity_czk)
+    econ_assessment = economy["assessment"]
 
     return {
         "strategy": normalize_strategy(getattr(season, "strategy", None)),
@@ -467,6 +477,20 @@ async def build_season_hud(db: AsyncSession, season: ArenaSeason) -> dict[str, A
         **budget_state.as_dict(),
         "cash_pockets": cash_pockets,
         "positions": positions,
+        # Model-run cost: separate report item / season goal (patch 6).
+        "model_cost_known_czk": economy["costs"]["known_cost_czk"],
+        "model_cost_known_usd": economy["costs"]["known_cost_usd"],
+        "model_cost_unknown_calls": economy["costs"]["unknown_cost_calls"],
+        "model_cost_free_calls": economy["costs"]["free_calls"],
+        "model_cost_calls": economy["costs"]["calls"],
+        "net_after_model_cost_czk": econ_assessment["net_after_model_cost_czk"],
+        "cost_coverage_ratio": econ_assessment["coverage_ratio"],
+        "economy_level": econ_assessment["level"],
+        "economy_reason_cs": econ_assessment["reason_cs"],
+        "economy_confidence_bonus": econ_assessment["confidence_bonus"],
+        "economy_min_routine_run_interval_hours": econ_assessment[
+            "min_routine_run_interval_hours"
+        ],
     }
 
 
@@ -527,6 +551,126 @@ async def _after_execution_hooks(db, season, dec, execution_result, record) -> N
     except Exception as exc:
         logger.warning("after-execution hooks failed (%s)", type(exc).__name__)
         await db.rollback()
+
+
+def _economy_adjusted_profile(hud: dict[str, Any]):
+    """Risk profile with the economy confidence bonus applied.
+
+    Only the BUY confidence threshold rises when the agent long-term does
+    not cover its run cost; position sizing / risk ceilings are untouched
+    (David's rule, patch 6).
+    """
+    profile = profile_for(hud.get("risk_appetite"))
+    bonus = float(hud.get("economy_confidence_bonus") or 0)
+    if bonus <= 0:
+        return profile
+    return _dc_replace(
+        profile, min_buy_confidence=min(0.85, profile.min_buy_confidence + bonus)
+    )
+
+
+async def _persist_prompt_proposal(db, season, dec, prompt_tag: str, record) -> None:
+    """Store an agent prompt proposal for owner approval (never applied)."""
+    proposal = getattr(dec, "prompt_proposal", None)
+    if not isinstance(proposal, dict):
+        return
+    reason = str(proposal.get("reason") or "").strip()[:2000]
+    change = str(
+        proposal.get("suggested_change") or proposal.get("change") or ""
+    ).strip()[:8000]
+    full = str(proposal.get("proposed_system_prompt") or "").strip()[:20000]
+    if not reason or not (change or full):
+        record("PROMPT_PROPOSAL_REJECTED", "warning",
+               detail="Návrh promptu bez důvodu nebo konkrétní změny se neukládá.")
+        return
+    pending = (
+        await db.execute(
+            select(PromptProposal).where(
+                PromptProposal.season_id == season.id,
+                PromptProposal.status == "pending",
+            )
+        )
+    ).scalars().first()
+    if pending is not None:
+        record("PROMPT_PROPOSAL_REJECTED", "warning",
+               detail="Už čeká neschválený návrh promptu; další se neukládá, dokud o něm nerozhodneš.")
+        return
+    row = PromptProposal(
+        user_id=season.user_id,
+        season_id=season.id,
+        parent_version_tag=prompt_tag,
+        title=str(proposal.get("title") or "Návrh úpravy promptu od agenta")[:200],
+        reason=reason,
+        suggested_change=change,
+        proposed_system_prompt=full,
+        source="agent_run",
+        status="pending",
+    )
+    db.add(row)
+    await db.flush()
+    record("PROMPT_PROPOSAL_CREATED", proposal_id=row.id, detail=reason)
+    await notify_event(
+        db, season.user_id, "prompt_proposal",
+        f"Agent navrhuje úpravu promptu — {season.name}",
+        f"{reason} Návrh čeká na tvé schválení v Přehledu (Cena běhů a prompty); "
+        "sám se neuplatní.",
+    )
+
+
+async def _check_anomalies_and_notify(db, season, record=None) -> list[dict[str, Any]]:
+    """Deterministic unusual-behaviour check; notify once per code/day."""
+    runs = list(
+        (
+            await db.execute(
+                select(AgentRun)
+                .where(AgentRun.season_id == season.id)
+                .order_by(AgentRun.created_at.desc())
+                .limit(60)
+            )
+        ).scalars().all()
+    )
+    orders = list(
+        (
+            await db.execute(
+                select(OrderAuditLog)
+                .where(OrderAuditLog.season_id == season.id)
+                .order_by(OrderAuditLog.created_at.desc())
+                .limit(100)
+            )
+        ).scalars().all()
+    )
+    costs = list(
+        (
+            await db.execute(
+                select(QuotaUsageLog).where(QuotaUsageLog.season_id == season.id)
+            )
+        ).scalars().all()
+    )
+    anomalies = detect_anomalies(
+        runs=runs, orders=orders, cost_rows=costs,
+        season_active=season.status == SeasonStatus.ACTIVE.value,
+    )
+    today = utcnow().date().isoformat()
+    for anomaly in anomalies:
+        title = f"Neobvyklé chování agenta — {season.name}: {anomaly['title_cs']} ({today})"
+        recent = await db.execute(
+            select(Notification.id).where(
+                Notification.user_id == season.user_id,
+                Notification.title == title,
+                Notification.created_at >= utcnow() - timedelta(hours=24),
+            )
+        )
+        sent = False
+        if recent.scalar_one_or_none() is None:
+            result = await notify_event(
+                db, season.user_id, "anomaly", title, anomaly["detail_cs"],
+                level="warning" if anomaly["severity"] == "warning" else "info",
+            )
+            sent = bool(result.get("sent"))
+        if record is not None:
+            record("AGENT_ANOMALY", "warning" if anomaly["severity"] == "warning" else "ok",
+                   code=anomaly["code"], detail=anomaly["detail_cs"], notified=sent)
+    return anomalies
 
 
 async def run_agent_cycle(
@@ -855,6 +999,14 @@ async def _run_agent_cycle_inner(
         system_prompt=text_fingerprint(sys_prompt),
         context_prompt=text_fingerprint(context_prompt),
     )
+    if hud.get("economy_level") in ("throttled", "throttled_hard"):
+        record(
+            "ECONOMY_THROTTLE", "warning",
+            level=hud.get("economy_level"),
+            confidence_bonus=hud.get("economy_confidence_bonus"),
+            min_routine_run_interval_hours=hud.get("economy_min_routine_run_interval_hours"),
+            detail=hud.get("economy_reason_cs"),
+        )
     mcp_token = issue_scoped_mcp_token(season.user_id, season.id, run_id, dry_run=dry_run)
 
     if _live_run is not None:
@@ -890,7 +1042,7 @@ async def _run_agent_cycle_inner(
         focus=focus,
         trigger_reason=trigger_reason,
         market_data_issue=market_data_issue,
-        risk_profile=profile_for(hud.get("risk_appetite")),
+        risk_profile=_economy_adjusted_profile(hud),
         quota_override=quota_override,
     )
 
@@ -1239,6 +1391,12 @@ async def _run_agent_cycle_inner(
         )
         await db.commit()
         await _after_execution_hooks(db, season, dec, execution_result, record)
+        try:
+            await _persist_prompt_proposal(db, season, dec, pv.version_tag, record)
+            await db.commit()
+        except Exception as exc:
+            logger.warning("prompt proposal persist failed (%s)", type(exc).__name__)
+            await db.rollback()
 
     finished_at = utcnow()
     duration_ms = round((time.monotonic() - cycle_started) * 1000)
@@ -1253,6 +1411,14 @@ async def _run_agent_cycle_inner(
         detail=result.error or None,
         duration_ms=duration_ms,
     )
+
+    if not dry_run:
+        try:
+            await _check_anomalies_and_notify(db, season, record)
+            await db.commit()
+        except Exception as exc:
+            logger.warning("anomaly check failed (%s)", type(exc).__name__)
+            await db.rollback()
 
     if not dry_run and (not result.ok or result.grounding_status == "hard_fail"):
         try:
@@ -1299,6 +1465,7 @@ async def _run_agent_cycle_inner(
         grounding_notes=result.grounding_notes or "",
         decision=result.decision.model_dump() if result.decision else None,
         devil_advocate=result.devil_advocate.model_dump() if result.devil_advocate else None,
+        advisor=result.advisor,
         execution=execution_result,
         events=events,
         started_at=cycle_started_at,
@@ -1328,6 +1495,7 @@ async def _run_agent_cycle_inner(
         "grounding_notes": result.grounding_notes,
         "decision": result.decision.model_dump() if result.decision else None,
         "devil_advocate": result.devil_advocate.model_dump() if result.devil_advocate else None,
+        "advisor": result.advisor,
         "execution": execution_result,
         "error": result.error,
         "prompt_preview": context_prompt if dry_run else None,
@@ -1928,6 +2096,101 @@ async def ensure_watchdog_wakeup(db: AsyncSession, season: ArenaSeason, now: dat
     return True
 
 
+async def send_daily_summaries(db: AsyncSession, now: datetime | None = None) -> int:
+    """One-sentence daily summary + anomaly check per active season.
+
+    Runs from the nightly job; deduped by title per season per day, and
+    delivered only through the user's enabled notification channels/events.
+    """
+    now = now or utcnow()
+    # The owner's day is Europe/Prague; nightly runs 22:30 UTC, which is
+    # already the next Prague day in summer.
+    from zoneinfo import ZoneInfo
+
+    prague_now = now.astimezone(ZoneInfo("Europe/Prague"))
+    day_start = prague_now.replace(
+        hour=0, minute=0, second=0, microsecond=0
+    ).astimezone(timezone.utc)
+    summary_date = prague_now.date().isoformat()
+    seasons = list(
+        (
+            await db.execute(
+                select(ArenaSeason).where(
+                    ArenaSeason.status == SeasonStatus.ACTIVE.value
+                )
+            )
+        ).scalars().all()
+    )
+    sent = 0
+    for season in seasons:
+        try:
+            anomalies = await _check_anomalies_and_notify(db, season)
+            title = f"Denní souhrn — {season.name} ({summary_date})"
+            recent = await db.execute(
+                select(Notification.id).where(
+                    Notification.user_id == season.user_id,
+                    Notification.title == title,
+                )
+            )
+            if recent.scalar_one_or_none() is not None:
+                continue
+            runs = list(
+                (
+                    await db.execute(
+                        select(AgentRun).where(
+                            AgentRun.season_id == season.id,
+                            AgentRun.created_at >= day_start,
+                        )
+                    )
+                ).scalars().all()
+            )
+            orders = list(
+                (
+                    await db.execute(
+                        select(OrderAuditLog).where(
+                            OrderAuditLog.season_id == season.id,
+                            OrderAuditLog.created_at >= day_start,
+                        )
+                    )
+                ).scalars().all()
+            )
+            costs = list(
+                (
+                    await db.execute(
+                        select(QuotaUsageLog).where(
+                            QuotaUsageLog.season_id == season.id,
+                            QuotaUsageLog.created_at >= day_start,
+                        )
+                    )
+                ).scalars().all()
+            )
+            hud = await build_season_hud(db, season)
+            sentence = daily_summary_sentence(
+                season_name=season.name,
+                day_runs=runs,
+                day_orders=orders,
+                day_cost_czk=sum(
+                    (Decimal(r.cost_czk) for r in costs if r.cost_czk is not None),
+                    Decimal("0"),
+                ),
+                unknown_cost_calls=sum(1 for r in costs if r.cost_usd is None),
+                pnl_czk=Decimal(hud["pnl_czk"]),
+                anomalies=anomalies,
+            )
+            result = await notify_event(
+                db, season.user_id, "daily_summary", title, sentence
+            )
+            sent += 1 if result.get("sent") else 0
+            log_event(logger, "DAILY_SUMMARY", season_id=season.id,
+                      user_id=season.user_id, detail=sentence,
+                      sent=bool(result.get("sent")))
+        except Exception as exc:
+            logger.warning("daily summary failed for %s (%s)", season.id, type(exc).__name__)
+            await db.rollback()
+    await db.commit()
+    return sent
+
+
 class ArenaScheduler:
     def __init__(self) -> None:
         self.scheduler = AsyncIOScheduler(timezone="UTC")
@@ -2104,6 +2367,60 @@ class ArenaScheduler:
                         due = list(wu_res.scalars().all())
                         if due:
                             due_total += len(due)
+                            # Economy throttle (patch 6): when the agent
+                            # long-term does not cover its run cost, routine
+                            # checks run at most every 12/24 h. Critical,
+                            # monitor and scanner wakeups still run; manual
+                            # runs are never throttled. Position risk is
+                            # untouched.
+                            _urgent = any(
+                                w.priority == "critical"
+                                or (w.context_note or "").startswith(
+                                    ("Monitor triggered:", "Scanner:")
+                                )
+                                for w in due
+                            )
+                            if not _urgent and season.bootstrap_completed:
+                                _hud = await build_season_hud(db, season)
+                                _interval_h = int(
+                                    _hud.get("economy_min_routine_run_interval_hours") or 0
+                                )
+                                if _interval_h > 0:
+                                    _last = (
+                                        await db.execute(
+                                            select(AgentRun)
+                                            .where(
+                                                AgentRun.season_id == season.id,
+                                                AgentRun.dry_run.is_(False),
+                                            )
+                                            .order_by(AgentRun.created_at.desc())
+                                            .limit(1)
+                                        )
+                                    ).scalars().first()
+                                    _last_at = None
+                                    if _last is not None:
+                                        _last_at = _aware_utc(
+                                            _last.finished_at or _last.created_at
+                                        )
+                                    if _last_at is not None and now - _last_at < timedelta(hours=_interval_h):
+                                        _retry_at = _last_at + timedelta(hours=_interval_h)
+                                        for _w in due:
+                                            _w.status = "deferred"
+                                            _w.run_at_utc = _retry_at
+                                            if "economy throttle" not in (_w.context_note or ""):
+                                                _w.context_note = (
+                                                    (_w.context_note or "")
+                                                    + f" [economy throttle: {_hud.get('economy_reason_cs')}]"
+                                                ).strip()[:2000]
+                                        await db.commit()
+                                        log_event(
+                                            logger, "ECONOMY_RUN_THROTTLED", "warning",
+                                            season_id=season.id, user_id=season.user_id,
+                                            level=_hud.get("economy_level"),
+                                            retry_at_utc=_retry_at.isoformat(),
+                                            detail=_hud.get("economy_reason_cs"),
+                                        )
+                                        continue
                             # Several checks missed while the server was off
                             # become ONE catch-up run. Running each stale
                             # check separately would burn quota and could
@@ -2362,6 +2679,7 @@ class ArenaScheduler:
                 if tickers:
                     await fetch_and_cache_batch(db, tickers, refresh_daily=True)
                 summary = await run_nightly_evaluation_and_retention(db)
+                summary = {**summary, "daily_summaries_sent": await send_daily_summaries(db)}
             log_event(
                 logger,
                 "NIGHTLY_JOB_FINISHED",

@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import { apiFetch, confirmAction, SeasonHud, STRATEGY_OPTIONS } from "../api/client";
 import { ModelRoutingPanel } from "./ModelRoutingPanel";
+import { AgentEconomyPanel } from "./AgentEconomyPanel";
 import { CustomSelect, HelpTip } from "./ui";
 
 const ADDED_BY_LABELS: Record<string, string> = {
@@ -1316,6 +1317,18 @@ export function SettingsPanel({
               ]}
             />
           </label>
+          {quotasData?.model_costs && (
+            <p className="text-[11px] leading-relaxed text-slate-400">
+              OpenRouter dnes: {quotasData.openrouter_used_today ?? 0} / {orLimit} volání
+              (free modely stojí 0 Kč, ale kvóta platí). Celkem známá cena
+              všech volání: {quotasData.model_costs.known_cost_czk} Kč za{" "}
+              {quotasData.model_costs.calls} volání
+              {quotasData.model_costs.unknown_cost_calls
+                ? `, ${quotasData.model_costs.unknown_cost_calls} s neznámou cenou`
+                : ""}
+              .
+            </p>
+          )}
           <button type="submit" disabled={busy} className="w-full py-2 rounded-lg bg-sky-500/20 border border-sky-500/40 text-sky-300 font-semibold text-xs">
             Uložit kvóty
           </button>
@@ -1400,6 +1413,10 @@ export function SettingsPanel({
       </div>
       )}
 
+      {show("model", "model kvóty cena běhů náklady tokeny") && activeSeason && (
+        <AgentEconomyPanel seasonId={activeSeason.season_id} setStatusMsg={setStatusMsg} />
+      )}
+
       {/* Prompty */}
       {show("prompts", "prompty verze systémový prompt devil") && (
       <section className="ow-card space-y-4 border border-line bg-surface">
@@ -1409,8 +1426,11 @@ export function SettingsPanel({
         </h2>
         <div className="flex flex-wrap gap-2 text-xs">
           {promptVersions.map((pv) => (
-            <span key={pv.id} className="px-2.5 py-1 rounded bg-slate-950 border border-slate-700 font-mono text-emerald-300">
+            <span key={pv.id} className="px-2.5 py-1 rounded bg-slate-950 border border-slate-700 font-mono text-emerald-300" title={pv.parent_version_tag ? `vychází z ${pv.parent_version_tag}` : undefined}>
               {pv.version_tag}
+              <span className="ml-1 text-[10px] text-slate-400">
+                {pv.is_system ? "systémová" : pv.source === "agent_proposal" ? "schválený návrh agenta" : "tvoje"}
+              </span>
             </span>
           ))}
         </div>
@@ -1457,6 +1477,9 @@ export function SettingsPanel({
           </button>
         </div>
       </section>
+      )}
+      {show("prompts", "prompty historie vliv návrhy schválení") && activeSeason && (
+        <AgentEconomyPanel seasonId={activeSeason.season_id} setStatusMsg={setStatusMsg} />
       )}
     </div>
   );

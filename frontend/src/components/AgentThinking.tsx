@@ -88,6 +88,7 @@ interface AgentRun {
   bullCase?: unknown[];
   bearCase?: unknown[];
   devilAdvocate?: AnyObj | string;
+  advisor?: AnyObj;
   execution?: unknown;
   executed?: boolean;
 }
@@ -158,6 +159,7 @@ function normalizeRun(raw: AnyObj, source: string, fallbackKey: string): AgentRu
     bullCase: asArray(raw.bull_case ?? decision?.bull_case),
     bearCase: asArray(raw.bear_case ?? decision?.bear_case),
     devilAdvocate: pick(raw, ["devil_advocate", "devil_advocate_verdict"]),
+    advisor: raw.advisor || undefined,
     execution: pick(raw, ["execution", "execution_result"]),
     executed: raw.executed,
   };
@@ -322,6 +324,7 @@ function RunDetail({
   const hardFail = run.groundingStatus === "hard_fail";
   const hold = run.decision?.action === "HOLD";
   const devil = run.devilAdvocate;
+  const advisor = run.advisor;
   const hasInput = run.hud || run.budgets || run.marketSnapshots || run.messages;
   const attempts: Array<{ label: string; body: unknown; error?: string }> = [
     ...(run.rawOutputs || []).map((body, i) => ({
@@ -667,6 +670,60 @@ function RunDetail({
         ) : (
           <EmptyState>
             Ďáblův advokát se k tomuto běhu nevyjádřil (u HOLD se nevolá).
+          </EmptyState>
+        )}
+      </Section>
+
+      <Section title="Nestranný rádce" icon={<Scale className="h-4 w-4 text-accent" />}>
+        {advisor ? (
+          advisor.status === "skipped" ? (
+            <p className="text-xs leading-relaxed text-ink-2">
+              Agent rádce vyvolal, ale rada nevznikla: {advisor.reason}
+              {advisor.question ? ` Otázka: ${advisor.question}` : ""}
+            </p>
+          ) : (
+            <div className="space-y-2">
+              <div className="flex flex-wrap gap-2">
+                <Badge tone={advisor.stance === "agree" ? "positive" : advisor.stance === "disagree" ? "danger" : "neutral"}>
+                  {advisor.stance} · jistota {Math.round(Number(advisor.confidence || 0) * 100)} %
+                </Badge>
+                <Badge tone={advisor.followed ? "positive" : "danger"}>
+                  {advisor.followed ? "agent radu následoval" : "agent radu ignoroval"}
+                </Badge>
+                <span className="text-[11px] text-muted">
+                  {advisor.provider}/{advisor.model} (jiný model než agent{" "}
+                  {advisor.agent_provider}/{advisor.agent_model})
+                </span>
+              </div>
+              {advisor.question && (
+                <p className="text-xs text-muted">Otázka agenta: {advisor.question}</p>
+              )}
+              {advisor.recommendation && (
+                <p className="text-xs leading-relaxed text-ink-2">{advisor.recommendation}</p>
+              )}
+              {advisor.reason && (
+                <p className="text-xs leading-relaxed text-ink-2">
+                  <span className="font-semibold">Důvod:</span> {advisor.reason}
+                </p>
+              )}
+              <CaseList items={asArray(advisor.risks)} empty="Rádce neuvedl rizika." />
+              <CaseList items={asArray(advisor.alternatives)} empty="Rádce neuvedl alternativy." />
+              <p className="text-xs text-muted">
+                Rozhodnutí před radou: {advisor.agent_action_before}{" "}
+                {advisor.agent_ticker_before || ""} → po radě:{" "}
+                {advisor.agent_action_after} {advisor.agent_ticker_after || ""}
+                {advisor.follow_reason
+                  ? `. ${advisor.followed ? "Důvod následování" : "Důvod ignorování"}: ${advisor.follow_reason}`
+                  : advisor.followed
+                    ? "."
+                    : ". Ignorování bez uvedeného důvodu."}
+              </p>
+            </div>
+          )
+        ) : (
+          <EmptyState>
+            Agent si v tomto běhu rádce nevyvolal (může, nemusí; nejvýš
+            jednou za běh, vždy jiný model, jen radí).
           </EmptyState>
         )}
       </Section>

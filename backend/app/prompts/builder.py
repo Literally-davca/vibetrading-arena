@@ -54,6 +54,7 @@ async def ensure_default_prompt_version(db: AsyncSession) -> PromptVersion:
             bootstrap_prompt=DEFAULT_BOOTSTRAP_PROMPT_V1,
             devil_advocate_prompt=DEFAULT_DEVIL_ADVOCATE_PROMPT_V1,
             is_active=True,
+            source="system",
         )
         db.add(pv)
         await db.commit()
@@ -153,6 +154,24 @@ async def build_hygienic_context(
             remaining_czk=Decimal(str(hud.get("loss_budget_remaining_czk") or "0")),
         )
     parts.extend([risk_context_cs(season, budget_state, hud.get("risk_derivation")), ""])
+    # Model-run cost goal (patch 6): separate report item, never deducted
+    # from cash. Numbers come from the HUD the scheduler computed.
+    if hud.get("model_cost_known_czk") is not None:
+        parts.extend([
+            "=== CENA BĚHŮ MODELŮ A CÍL ===",
+            (
+                f"Běhy modelů zatím stály {hud.get('model_cost_known_czk')} Kč"
+                + (f" (+{hud.get('model_cost_unknown_calls')} volání s neznámou cenou)"
+                   if hud.get("model_cost_unknown_calls") else "")
+                + f"; zisk/ztráta sezóny je {hud.get('pnl_czk')} Kč, čistý výsledek "
+                f"po ceně běhů {hud.get('net_after_model_cost_czk')} Kč. "
+                "Cíl v rámci rozpočtu sezóny je vydělat víc, než běhy stojí. "
+                "Cena běhů je samostatná položka reportu a neodečítá se z hotovosti; "
+                "neznamená to povinnost obchodovat ani větší riziko pozic. "
+                f"{hud.get('economy_reason_cs') or ''}"
+            ),
+            "",
+        ])
     parts.extend([
         strategy_prompt_cs(getattr(season, "strategy", "balanced")),
         (
